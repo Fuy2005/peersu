@@ -10,6 +10,7 @@ using osu.Framework.Audio.Sample;
 using osu.Framework.Extensions.LocalisationExtensions;
 using osu.Framework.Graphics.Sprites;
 using osu.Framework.Localisation;
+using osu.Framework.Logging;
 using osu.Framework.Screens;
 using osu.Game.Beatmaps;
 using osu.Game.Database;
@@ -178,7 +179,9 @@ namespace osu.Game.Screens.Select
         /// <summary>
         /// Peersu!: acquire the real .osz for an online-preview beatmap the host selected but this
         /// client does not own. The download pipeline only needs the online set id (title/artist feed
-        /// the download notification); the standard mirror-chain download + import runs from here.
+        /// the download notification); the standard mirror-chain download + import runs from here. The
+        /// host's exact target is remembered so the freshly imported set can be resolved back to the
+        /// right difficulty before gameplay starts (see <see cref="resolvePeersuPendingStart"/>).
         /// </summary>
         private void acquirePeersuOnlineBeatmap()
         {
@@ -187,6 +190,17 @@ namespace osu.Game.Screens.Select
 
             if (setInfo == null || setInfo.OnlineID <= 0)
                 return;
+
+            // remember the host's exact target so the freshly imported set can be resolved back to the
+            // right difficulty; prefer the md5 passed with the start packet, falling back to the live
+            // song-select selection state when it wasn't provided (e.g. the main-menu auto-start path).
+            peersuPendingStartSetOnlineId = setInfo.OnlineID;
+
+            if (string.IsNullOrEmpty(peersuPendingStartMD5Hash))
+                peersuPendingStartMD5Hash = peersuSongSelectSync?.State?.Value?.BeatmapMD5Hash;
+
+            // watch for the import to complete so gameplay can be (re)started against the real map.
+            armPeersuPendingStartResolution();
 
             peersuBeatmapDownloader.Download(new APIBeatmapSet
             {
@@ -201,17 +215,122 @@ namespace osu.Game.Screens.Select
             });
         }
 
+        private void armPeersuPendingStartResolution()
+        {
+            if (peersuPendingStartResolutionArmed)
+                return;
+
+            peersuPendingStartResolutionArmed = true;
+            peersuBeatmapDownloader.ImportCompleted += onPeersuBeatmapImportCompleted;
+        }
+
+        private void disarmPeersuPendingStartResolution()
+        {
+            if (!peersuPendingStartResolutionArmed)
+                return;
+
+            peersuPendingStartResolutionArmed = false;
+            peersuBeatmapDownloader.ImportCompleted -= onPeersuBeatmapImportCompleted;
+        }
+
+        /// <summary>
+        /// Peersu!: import-completion callback (raised on the import worker thread). Ignores sets other
+        /// than the pending one, then marshals the resolution onto the update thread.
+        /// </summary>
+        private void onPeersuBeatmapImportCompleted(IBeatmapSetInfo importedSet)
+        {
+            if (importedSet?.OnlineID != peersuPendingStartSetOnlineId)
+                return;
+
+            // one-shot: stop watching so later imports of other sets don't re-trigger this.
+            disarmPeersuPendingStartResolution();
+
+            Schedule(() => resolvePeersuPendingStart());
+        }
+
+        /// <summary>
+        /// Peersu!: resolve the freshly imported set back to the host's exact difficulty and (re)enter
+        /// gameplay so the ready handshake can complete. Runs on the update thread.
+        /// </summary>
+        private void resolvePeersuPendingStart()
+        {
+            int setOnlineId = peersuPendingStartSetOnlineId;
+            string? targetMD5Hash = peersuPendingStartMD5Hash;
+            int targetOnlineBeatmapId = peersuPendingStartOnlineBeatmapId;
+
+            // clear the pending target so a re-entrant resolution doesn't redo the work.
+            peersuPendingStartSetOnlineId = 0;
+            peersuPendingStartMD5Hash = null;
+            peersuPendingStartOnlineBeatmapId = 0;
+
+            var liveSet = beatmaps.QueryBeatmapSet(s => s.OnlineID == setOnlineId && !s.DeletePending);
+
+            if (liveSet == null)
+            {
+                // the import didn't land (or failed); nothing to resolve — the client keeps the preview.
+                Logger.Log($"Peersu! pending start set {setOnlineId} was not queryable after import — keeping the preview.");
+                return;
+            }
+
+            var detachedSet = liveSet.PerformRead(s => s.Detach());
+
+            // prefer the host's exact beatmap (md5), then the online beatmap id, then fall back to the
+            // first difficulty so the client still enters gameplay even if the target is missing.
+            var beatmap = detachedSet?.Beatmaps.FirstOrDefault(b => b.MD5Hash == targetMD5Hash)
+                          ?? detachedSet?.Beatmaps.FirstOrDefault(b => b.OnlineID == targetOnlineBeatmapId)
+                          ?? detachedSet?.Beatmaps.FirstOrDefault();
+
+            if (beatmap == null)
+                return;
+
+            // refetch so the just-imported copy is loaded rather than a stale preview-era cache entry.
+            Beatmap.Value = beatmaps.GetWorkingBeatmap(beatmap, refetch: true);
+
+            Logger.Log($"Peersu! resolved pending start to \"{beatmap.DifficultyName}\" (md5 {beatmap.MD5Hash}) after import.");
+
+            // only push gameplay if this screen is still current (the user may have navigated away).
+            if (!this.IsCurrentScreen())
+                return;
+
+            OnStart();
+        }
+
+        protected override void Dispose(bool isDisposing)
+        {
+            // stop watching for the pending import if the screen goes away mid-download.
+            disarmPeersuPendingStartResolution();
+            base.Dispose(isDisposing);
+        }
+
         /// <summary>
         /// Peersu! client-side entry point: starts the globally-synced beatmap. Invoked from OsuGame
         /// when the host broadcasts a gameplay start while this screen is already the current one.
         /// </summary>
-        public void StartCoopGameplay()
+        /// <param name="beatmapOnlineId">online id of the host's chosen beatmap (fallback for the post-import resolution).</param>
+        /// <param name="beatmapHash">md5 hash of the host's chosen beatmap (primary key for the post-import resolution).</param>
+        public void StartCoopGameplay(int beatmapOnlineId = 0, string? beatmapHash = null)
         {
             peersuAutoStarted = true;
+
+            // remember the host's start target so the freshly imported set can be resolved back to the
+            // right difficulty after the download completes (see resolvePeersuPendingStart).
+            peersuPendingStartOnlineBeatmapId = beatmapOnlineId;
+            peersuPendingStartMD5Hash = beatmapHash;
+
             OnStart();
         }
 
         private bool peersuAutoStarted;
+
+        // Peersu!: pending co-op start target. When the host starts a map this client doesn't own, the
+        // .osz is downloaded + imported in the background; these fields remember the host's exact target
+        // (set online id + beatmap md5, with the online beatmap id as a fallback) so the freshly imported
+        // set can be resolved back to the right difficulty before gameplay starts (see
+        // resolvePeersuPendingStart). Cleared once resolved or when the screen is disposed.
+        private int peersuPendingStartSetOnlineId;
+        private string? peersuPendingStartMD5Hash;
+        private int peersuPendingStartOnlineBeatmapId;
+        private bool peersuPendingStartResolutionArmed;
 
         public override void OnEntering(ScreenTransitionEvent e)
         {

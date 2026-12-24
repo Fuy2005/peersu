@@ -9,7 +9,7 @@ This repository is **`Peersu!`**, a **fork of `ppy/osu` (`osu!lazer`)** modified
   - Instead of using gameplay mods for role selection, add a dedicated **sliding pill switch** directly in `osu!lazer`'s top HUD toolbar (`Toolbar`, alongside the Beatmap Listing / Downloads / Chat buttons) whenever a co-op session is active.
   - **Visual & Interaction Design:**
     - Two-sided pill switch with **`Aim`** on the left and **`Tap`** on the right, where a smooth sliding cover/thumb highlights the active side and covers/dims whichever side is inactive.
-    - Either player can click the switch at any time (in the menu or Song Select) to swap roles—sending a role-swap packet over `SteamNetworkingSockets` so the two players' switches are always **inverse mirrors** of each other (if Player 1 has **`Aim`** selected, Player 2's switch automatically slides to **`Tap`**, and vice versa).
+    - The Host can click the switch at any time (in the menu or Song Select) to swap roles—sending a role-swap packet over `SteamNetworkingSockets` so the two players' switches are always **inverse mirrors** of each other (if Player 1 has **`Aim`** selected, Player 2's switch automatically slides to **`Tap`**, and vice versa).
 - **Role Behavior (`Aim` vs. `Tap`):**
   - **Aim Player:** Controls cursor movement (`MousePosition` / cursor coordinates).
   - **Tap Player:** Controls clicking/tapping inputs (`OsuAction` key presses/releases: left/right click, K1/K2).
@@ -63,3 +63,16 @@ This repository is **`Peersu!`**, a **fork of `ppy/osu` (`osu!lazer`)** modified
 - **Main Thread Marshaling (`Schedule()`):** All Steamworks callbacks, matchmaking events, and `SteamNetworkingSockets` packet handlers arrive on background/callback threads. Always marshal state mutations, UI notifications, and gameplay input/state injection onto `osu!framework`'s main update thread via `Schedule(...)`.
 - **Zero Port Forwarding:** All P2P connections must route through Valve's Steam Datagram Relay (`SteamMatchmaking` + `SteamNetworkingSockets.CreateRelaySocket` / `ConnectRelay`).
 - **Build Verification:** Run `dotnet build osu.Desktop/osu.Desktop.csproj` and repackage `dist` after completing each milestone to verify zero compile errors. 
+
+## Autonomous Roadmap Loop (`GOALS.md`)
+- Active feature specifications live in `GOALS.md` in the repository root, ordered sequentially (`Part 1` through `Part 7`).
+- When told to work on or continue `GOALS.md`, find the **first unchecked Part (`[ ]`)**, read its full specification, and implement it completely.
+- After implementing a Part, run `dotnet build osu.Desktop` and verify **0 warnings and 0 errors**:
+  - **If the build passes:** Mark that Part `[x]` in `GOALS.md`, append a concise entry to `PROGRESS.md`, make a clean `git commit` for that Part (so progress is safely checkpointed), and **immediately proceed to the next unchecked Part without pausing or asking for confirmation**.
+  - **If the build fails:** Fix the compiler errors/warnings and re-run `dotnet build osu.Desktop` (up to 3 attempts). Only stop and report the blocker if the build still fails after 3 fix attempts or requires a missing external asset/decision.
+- Continue looping until all Parts in `GOALS.md` are marked `[x]` and final `package-release.ps1` verification succeeds.
+- Never stop to ask the user a direct question, or for any other reason
+
+## Speed & Tool Discipline
+- Think as thoroughly as needed for C# architecture and edge cases, but keep reasoning action-oriented—never repeat checks you already verified.
+- Batch target file reads in parallel in 1 turn, cap searches at 2 per Part, and write code immediately instead of over-exploring `reference-src/`.

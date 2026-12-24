@@ -22,7 +22,9 @@ namespace osu.Game.Beatmaps
     /// repository's <see cref="PeersuSongsFolder"/> — the only location co-op downloads write to;</description></item>
     /// <item><description><see cref="ImportFromPeersuSongsFolder"/> imports the folder's archives through the
     /// standard osu! import system on startup, so the game reads beatmaps from both the standard
-    /// library and the co-op folder.</description></item>
+    /// library and the co-op folder;</description></item>
+    /// <item><description><see cref="ImportCompleted"/> is raised after a downloaded <c>.osz</c> finishes
+    /// importing, letting co-op resolve the fresh set back to the host's chosen difficulty before gameplay.</description></item>
     /// </list>
     /// </summary>
     public class PeersuBeatmapDownloader : ModelDownloader<BeatmapSetInfo, IBeatmapSetInfo>
@@ -32,11 +34,22 @@ namespace osu.Game.Beatmaps
 
         public readonly Bindable<bool> PreferNoVideo = new Bindable<bool>();
 
+        /// <summary>
+        /// Peersu!: raised on the import worker thread after a downloaded <c>.osz</c> has been imported into
+        /// the local library (the set is now queryable). Co-op uses this to resolve a freshly downloaded map
+        /// back to the host's chosen difficulty before starting gameplay. Subscribers must marshal to the
+        /// update thread themselves.
+        /// </summary>
+        public event Action<IBeatmapSetInfo>? ImportCompleted;
+
         public PeersuBeatmapDownloader(BeatmapManager beatmapManager, IAPIProvider api)
             : base(beatmapManager, api)
         {
             this.beatmapManager = beatmapManager;
             apiProvider = api;
+
+            // forward the base downloader's import-success hook as a public event
+            ImportSucceeded += request => ImportCompleted?.Invoke(request.Model);
         }
 
         public override ArchiveDownloadRequest<IBeatmapSetInfo>? GetExistingDownload(IBeatmapSetInfo model)

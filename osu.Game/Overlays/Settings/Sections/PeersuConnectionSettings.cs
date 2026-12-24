@@ -215,6 +215,13 @@ namespace osu.Game.Overlays.Settings.Sections
             session.State.BindValueChanged(_ => Schedule(updateVisibility), true);
             session.RoomCode.BindValueChanged(_ => Schedule(updateVisibility), true);
             session.PeerCount.BindValueChanged(_ => Schedule(updateVisibility), true);
+
+            // Peersu!: apply the initial state synchronously here. The Schedule()-based bindings above
+            // only deliver their initial run once the drawable is in the hierarchy (and Schedule during
+            // load can be dropped entirely), which left Copy Room Code / Leave Session visible and the
+            // status text stale on a cold start until the first state change (e.g. after host + leave).
+            updateVisibility();
+            updateOsuAccountStatus();
         }
 
         private void updateVisibility()

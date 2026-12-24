@@ -28,6 +28,14 @@ namespace osu.Game.Database
 
         public event Action<ArchiveDownloadRequest<T>>? DownloadFailed;
 
+        /// <summary>
+        /// Peersu!: invoked on the import worker thread immediately after a download's import completes
+        /// successfully (the model is now queryable in the local store). Derived downloaders that need to
+        /// react to import completion (e.g. Peersu resolving a freshly downloaded co-op map) set this; it is
+        /// null by default, so existing behaviour is unchanged.
+        /// </summary>
+        protected Action<ArchiveDownloadRequest<T>>? ImportSucceeded;
+
         private readonly IModelImporter<TModel> importer;
         private readonly IAPIProvider? api;
 
@@ -72,6 +80,8 @@ namespace osu.Game.Database
                         // for now a failed import will be marked as a failed download for simplicity.
                         if (!importSuccessful)
                             DownloadFailed?.Invoke(request);
+                        else
+                            ImportSucceeded?.Invoke(request);
 
                         CurrentDownloads.Remove(request);
                     }

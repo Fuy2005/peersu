@@ -160,7 +160,7 @@ namespace osu.Game.Online.API
         /// </summary>
         public Bindable<string> OAuthLoginFeedback { get; } = new Bindable<string>();
 
-        private bool oAuthLoginPending;
+        private CancellationTokenSource oAuthLoginCts;
 
         /// <summary>
         /// Peersu: starts the optional osu! OAuth sign-in flow. Opens the user's browser at the osu!
@@ -170,36 +170,46 @@ namespace osu.Game.Online.API
         /// </summary>
         public void BeginPeersuOAuthLogin()
         {
-            if (oAuthLoginPending)
-                return;
-
             if (!authentication.IsConfigured)
             {
                 OAuthLoginFeedback.Value = @"Configure your osu! OAuth application credentials in settings before signing in.";
                 return;
             }
 
-            oAuthLoginPending = true;
-            OAuthLoginFeedback.Value = @"Waiting for you to sign in on the osu! website…";
+            // Every click (re)starts the flow: cancel any in-flight attempt so an abandoned sign-in
+            // (e.g. the user closed the browser tab) can never leave the button dead. The stale attempt's
+            // callback listener is released via its cancellation token.
+            oAuthLoginCts?.Cancel();
+
+            var cts = new CancellationTokenSource();
+            oAuthLoginCts = cts;
 
             string state = Guid.NewGuid().ToString(@"N");
+            OAuthLoginFeedback.Value = @"Waiting for you to sign in on the osu! website…";
+            log.Add(@"Peersu!: starting osu! OAuth sign-in.");
 
-            PeersuOAuthCallback.Listen(state,
+            PeersuOAuthCallback.Listen(state, cts.Token,
                 code => Schedule(() => CompletePeersuOAuthLogin(code)),
                 error => Schedule(() =>
                 {
-                    oAuthLoginPending = false;
+                    if (cts.IsCancellationRequested)
+                        return; // superseded by a newer attempt — don't clobber its feedback
+
+                    oAuthLoginCts = null;
                     OAuthLoginFeedback.Value = error;
                 }));
 
             try
             {
-                Process.Start(new ProcessStartInfo(authentication.BuildAuthorizeUrl(PeersuOAuthCallback.RedirectUri, state)) { UseShellExecute = true });
+                string url = authentication.BuildAuthorizeUrl(PeersuOAuthCallback.RedirectUri, state);
+                log.Add($@"Peersu!: opening osu! sign-in page: {url}");
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
             }
             catch (Exception ex)
             {
-                oAuthLoginPending = false;
+                oAuthLoginCts = null;
                 OAuthLoginFeedback.Value = $@"Could not open the osu! sign-in page: {ex.Message}";
+                log.Add($@"Peersu!: could not open the osu! sign-in page. {ex.Message}");
             }
         }
 
@@ -209,16 +219,18 @@ namespace osu.Game.Online.API
             {
                 var token = authentication.ExchangeAuthorizationCode(code, PeersuOAuthCallback.RedirectUri);
                 authentication.Token.Value = token;
-                oAuthLoginPending = false;
+                oAuthLoginCts = null;
                 OAuthLoginFeedback.Value = @"Signed in — fetching your osu! profile…";
+                log.Add(@"Peersu!: osu! OAuth sign-in succeeded; fetching profile.");
 
                 // kick the connection flow; attemptConnect() will fetch /me with the new user token.
                 state.Value = APIState.Connecting;
             }
             catch (Exception ex)
             {
-                oAuthLoginPending = false;
+                oAuthLoginCts = null;
                 OAuthLoginFeedback.Value = $@"Sign-in failed: {ex.Message}";
+                log.Add($@"Peersu!: osu! OAuth token exchange failed. {ex.Message}");
             }
         }
 
