@@ -109,7 +109,7 @@ PART 5: SYNC BIAS MODES, DIFF-ONLY HIT CORRECTION & AUTHORITATIVE HUD SYNC
 Verification:
 - Ensure "dotnet build osu.Desktop" passes with 0 warnings and 0 errors, and update PROGRESS.md.
 
-[ ] Implement Part 6 (Remote Beatmap Metadata, Lazy Viewport Backgrounds & 100ms-Debounced PreviewTime Audio Streaming) for peersu!:
+[x] Implement Part 6 (Remote Beatmap Metadata, Lazy Viewport Backgrounds & 100ms-Debounced PreviewTime Audio Streaming) for peersu!:
 
 ================================================================================
 PART 6: REMOTE BEATMAP METADATA, LAZY BACKGROUNDS & 100MS PREVIEW AUDIO

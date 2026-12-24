@@ -689,6 +689,15 @@ namespace osu.Game.Screens.Select
                 CountSliders = -1,
                 CountSpinners = -1,
                 RankedStatus = beatmap.StatusInt == (int)BeatmapOnlineStatus.None ? -1 : beatmap.StatusInt,
+                // Part 6: metadata the client mirror needs (unicode titles, relay asset availability,
+                // preview time and ruleset) — see CoopViewportCard.
+                TitleUnicode = string.IsNullOrEmpty(metadata?.TitleUnicode) ? metadata?.Title ?? string.Empty : metadata.TitleUnicode,
+                ArtistUnicode = string.IsNullOrEmpty(metadata?.ArtistUnicode) ? metadata?.Artist ?? string.Empty : metadata.ArtistUnicode,
+                HasLocalBackground = set != null && !string.IsNullOrEmpty(metadata?.BackgroundFile) && set.GetFile(metadata.BackgroundFile) != null,
+                HasLocalAudio = set != null && !string.IsNullOrEmpty(metadata?.AudioFile) && set.GetFile(metadata.AudioFile) != null,
+                MaxCombo = -1,
+                PreviewTime = metadata?.PreviewTime ?? -1,
+                RulesetId = beatmap.Ruleset?.OnlineID ?? -1,
             };
         }
 

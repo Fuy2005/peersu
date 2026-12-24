@@ -260,10 +260,23 @@ namespace osu.Game
         private ScheduledDelegate peersuSelectionPushHandle;
 
         /// <summary>
-        /// Peersu!: cached online preview beatmaps per set ID, so re-selecting the same set (e.g. when the
-        /// host switches difficulty) reuses the streaming preview instead of restarting the audio.
+        /// Peersu!: cached remote preview beatmaps (host-selected maps this client does not own) per
+        /// source key — `online:{setID}` or `local:{md5}` — so re-selecting the same set (e.g. when the
+        /// host switches difficulty) reuses the preview instead of restarting the audio.
         /// </summary>
-        private readonly Dictionary<int, OnlineWorkingBeatmap> peersuOnlinePreviewBeatmaps = new Dictionary<int, OnlineWorkingBeatmap>();
+        private readonly Dictionary<string, RemoteCoopWorkingBeatmap> peersuRemotePreviewBeatmaps = new Dictionary<string, RemoteCoopWorkingBeatmap>();
+
+        /// <summary>
+        /// Peersu! asset relay: thumbnails and preview clips streamed from the host for maps this client
+        /// does not own (1:1 mirror without downloading the .osz). Never null once <see cref="load"/> has run.
+        /// </summary>
+        protected PeersuAssetRelay PeersuAssetRelay => peersuAssetRelay;
+        private PeersuAssetRelay peersuAssetRelay;
+
+        /// <summary>Debounce window for preview-clip requests (ms) — only the settled host selection
+        /// asks the host for audio, so rapid scrolling doesn't hammer the relay.</summary>
+        private const double peersuPreviewClipRequestDebounceMs = 100;
+        private ScheduledDelegate peersuClipRequestHandle;
 
         private CoopInputSync peersuInputSync;
 
@@ -539,6 +552,12 @@ namespace osu.Game
             peersuGameplaySync = new CoopGameplaySync(peersuSession);
             dependencies.Cache(peersuGameplaySync);
 
+            // Peersu! asset relay: thumbnails + preview clips for host-selected maps this client does
+            // not own (1:1 mirror without downloading the .osz).
+            peersuAssetRelay = new PeersuAssetRelay(peersuSession, BeatmapManager, Audio, dependencies.Get<LargeTextureStore>());
+            peersuAssetRelay.ClipReceived += onPeersuPreviewClipReceived;
+            dependencies.Cache(peersuAssetRelay);
+
             // host authority: broadcast selection changes whenever beatmap or mods change.
             Beatmap.BindValueChanged(_ => onPeersuLocalSelectionChanged());
             SelectedMods.BindValueChanged(_ => onPeersuLocalSelectionChanged());
@@ -702,6 +721,21 @@ namespace osu.Game
                     state.Title = metadata.Title ?? string.Empty;
                     state.Artist = metadata.Artist ?? string.Empty;
                     state.Creator = metadata.Author?.Username ?? string.Empty;
+
+                    // Part 6: unicode titles + relay asset availability (the client falls back to the
+                    // host's local background/preview clip when it cannot reach the online assets).
+                    state.TitleUnicode = string.IsNullOrEmpty(metadata.TitleUnicode) ? state.Title : metadata.TitleUnicode;
+                    state.ArtistUnicode = string.IsNullOrEmpty(metadata.ArtistUnicode) ? state.Artist : metadata.ArtistUnicode;
+                    state.PreviewTime = metadata.PreviewTime;
+                    state.RulesetId = beatmap.Ruleset?.OnlineID ?? -1;
+
+                    var set = beatmap.BeatmapSet;
+
+                    if (set != null)
+                    {
+                        state.HasLocalBackground = !string.IsNullOrEmpty(metadata.BackgroundFile) && set.GetFile(metadata.BackgroundFile) != null;
+                        state.HasLocalAudio = !string.IsNullOrEmpty(metadata.AudioFile) && set.GetFile(metadata.AudioFile) != null;
+                    }
                 }
 
                 state.StarRating = beatmap.StarRating >= 0 ? beatmap.StarRating : 0;
@@ -754,31 +788,37 @@ namespace osu.Game
                         .Where(m => m != null)
                         .ToArray();
 
-                if (state.BeatmapSetOnlineID <= 0)
-                    return;
+                // Resolve the host's selection against what this client has:
+                // 1. an owned set (by online ID) → its matching (or first) beatmap;
+                // 2. a locally installed beatmap (by md5 — e.g. maps only in the client's library);
+                // 3. otherwise → 1:1 remote preview (CDN cover / relayed thumbnail + relayed clip audio).
+                BeatmapInfo ownedBeatmap = null;
 
-                // if the client already owns the set, follow the host's beatmap selection; otherwise mirror
-                // it with an online preview (cover + streamed preview audio + metadata, no .osz download).
-                var liveSet = BeatmapManager.QueryBeatmapSet(s => s.OnlineID == state.BeatmapSetOnlineID && !s.DeletePending);
-
-                if (liveSet == null)
+                if (state.BeatmapSetOnlineID > 0)
                 {
-                    applyPeersuOnlinePreview(state);
+                    var liveSet = BeatmapManager.QueryBeatmapSet(s => s.OnlineID == state.BeatmapSetOnlineID && !s.DeletePending);
+
+                    if (liveSet != null)
+                    {
+                        var detachedSet = liveSet.PerformRead(s => s.Detach());
+
+                        ownedBeatmap = detachedSet?.DeletePending == false
+                            ? detachedSet.Beatmaps.FirstOrDefault(b => b.MD5Hash == state.BeatmapMD5Hash)
+                              ?? detachedSet.Beatmaps.FirstOrDefault()
+                            : null;
+                    }
+                }
+
+                if (ownedBeatmap == null && !string.IsNullOrEmpty(state.BeatmapMD5Hash))
+                    ownedBeatmap = BeatmapManager.QueryBeatmap(b => b.MD5Hash == state.BeatmapMD5Hash);
+
+                if (ownedBeatmap != null)
+                {
+                    Beatmap.Value = BeatmapManager.GetWorkingBeatmap(ownedBeatmap);
                     return;
                 }
 
-                var detachedSet = liveSet.PerformRead(s => s.Detach());
-
-                if (detachedSet == null || detachedSet.DeletePending)
-                    return;
-
-                var beatmap = detachedSet.Beatmaps.FirstOrDefault(b => b.MD5Hash == state.BeatmapMD5Hash)
-                              ?? detachedSet.Beatmaps.FirstOrDefault();
-
-                if (beatmap == null)
-                    return;
-
-                Beatmap.Value = BeatmapManager.GetWorkingBeatmap(beatmap);
+                applyPeersuRemotePreview(state);
             }
             finally
             {
@@ -787,21 +827,25 @@ namespace osu.Game
         }
 
         /// <summary>
-        /// Peersu!: mirror a host-selected map the client does not own with a 1:1 online preview —
-        /// the online cover as background, the streamed preview mp3 as the global track, and the
-        /// streamed metadata everywhere <see cref="Beatmap"/> is shown (main menu music, Now Playing,
-        /// song select panels). No .osz is downloaded here; acquisition happens on start
-        /// (see <c>SoloSongSelect.OnStart</c>) per the on-demand download policy.
+        /// Peersu!: mirror a host-selected map the client does not own with a 1:1 remote preview —
+        /// CDN cover (online sets) or relayed thumbnail, relayed preview-clip audio (relayed via the
+        /// asset relay; virtual fallback until the clip arrives), and the streamed metadata everywhere
+        /// <see cref="Beatmap"/> is shown (main menu music, Now Playing, song select panels). No .osz is
+        /// downloaded here; acquisition happens on start (see <c>SoloSongSelect.OnStart</c>) per the
+        /// on-demand download policy.
         /// </summary>
-        private void applyPeersuOnlinePreview(CoopSongSelectState state)
+        private void applyPeersuRemotePreview(CoopSongSelectState state)
         {
-            if (state.BeatmapSetOnlineID <= 0)
-                return;
+            // Cache key: online sets are keyed by set ID (difficulty switches reuse the set-level
+            // preview instance and keep audio seamless); host-local maps are keyed by md5.
+            string cacheKey = state.BeatmapSetOnlineID > 0
+                ? $"online:{state.BeatmapSetOnlineID}"
+                : $"local:{state.BeatmapMD5Hash}";
 
-            if (!peersuOnlinePreviewBeatmaps.TryGetValue(state.BeatmapSetOnlineID, out var preview) || preview == null)
+            if (!peersuRemotePreviewBeatmaps.TryGetValue(cacheKey, out var preview) || preview == null)
             {
-                preview = new OnlineWorkingBeatmap(createPeersuOnlineBeatmapInfo(state), Audio, dependencies.Get<LargeTextureStore>());
-                peersuOnlinePreviewBeatmaps[state.BeatmapSetOnlineID] = preview;
+                preview = new RemoteCoopWorkingBeatmap(createPeersuOnlineBeatmapInfo(state), Audio, dependencies.Get<LargeTextureStore>(), peersuAssetRelay);
+                peersuRemotePreviewBeatmaps[cacheKey] = preview;
             }
             else
             {
@@ -810,13 +854,55 @@ namespace osu.Game
                 updatePeersuOnlineBeatmapInfo(preview.BeatmapInfo, state);
             }
 
+            // keep the relay asset key in sync (difficulty switches change the beatmap md5).
+            preview.UpdateMd5(state.BeatmapMD5Hash);
+
             Beatmap.Value = preview;
+
+            // ask the host for the preview clip (debounced; no-op when already cached/in-flight).
+            schedulePeersuPreviewClipRequest(state.BeatmapMD5Hash, state.PreviewTime);
+        }
+
+        private void schedulePeersuPreviewClipRequest(string md5Hash, int previewTimeMs)
+        {
+            peersuClipRequestHandle?.Cancel();
+
+            if (string.IsNullOrEmpty(md5Hash))
+                return;
+
+            peersuClipRequestHandle = Scheduler.AddDelayed(() => peersuAssetRelay.RequestPreviewClip(md5Hash, previewTimeMs), peersuPreviewClipRequestDebounceMs);
+        }
+
+        /// <summary>
+        /// Client side: a relayed preview clip for <paramref name="md5Hash"/> arrived from the host.
+        /// If it belongs to the currently displayed remote preview, swap the audio source in and
+        /// restart playback from the clip's resume offset.
+        /// </summary>
+        private void onPeersuPreviewClipReceived(string md5Hash, int resumeOffsetMs)
+        {
+            var preview = peersuRemotePreviewBeatmaps.Values.FirstOrDefault(p => p.Md5Hash == md5Hash);
+
+            if (preview == null || Beatmap.Value != preview)
+                return;
+
+            // The clip's first sample corresponds to resumeOffsetMs into the original track only for
+            // whole-file fallback transfers; pre-cut clips resume from 0. Either way playback seeks
+            // into the clip's own timeline via the track's RestartPoint.
+            preview.Metadata.PreviewTime = resumeOffsetMs;
+
+            if (preview.TrackLoaded)
+                preview.Track.RestartPoint = Math.Min(resumeOffsetMs, Math.Max(0, (int)preview.Track.Length - 100));
+
+            // rebuild the audio source (virtual → clip) and restart from the resume point.
+            MusicController.ReloadCurrentTrack();
+            MusicController.Play(true);
         }
 
         private BeatmapInfo createPeersuOnlineBeatmapInfo(CoopSongSelectState state)
         {
             var info = new BeatmapInfo
             {
+                MD5Hash = state.BeatmapMD5Hash,
                 OnlineID = state.BeatmapOnlineID,
                 DifficultyName = state.DifficultyName,
                 StarRating = state.StarRating,
@@ -1313,6 +1399,8 @@ namespace osu.Game
 
             realm?.Dispose();
 
+            peersuClipRequestHandle?.Cancel();
+            peersuAssetRelay?.Dispose();
             peersuGameplaySync?.Dispose();
             peersuInputSync?.Dispose();
             peersuSongSelectSync?.Dispose();

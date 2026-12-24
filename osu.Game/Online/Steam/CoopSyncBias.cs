@@ -98,13 +98,13 @@ namespace osu.Game.Online.Steam
         /// side can compute its own smoothed RTT.
         /// Wire format: <c>[id][long timestampMs]</c> (9 bytes exactly).
         /// </summary>
-        public const byte MSG_PING = 0x13;
+        public const byte MSG_PING = 0x18;
 
         /// <summary>
         /// Reply to <see cref="MSG_PING"/> echoing the sender's probe timestamp.
         /// Wire format: <c>[id][long timestampMs]</c> (9 bytes exactly).
         /// </summary>
-        public const byte MSG_PONG = 0x14;
+        public const byte MSG_PONG = 0x19;
 
         public static byte[] SyncBiasPayload(CoopSyncBias bias)
         {

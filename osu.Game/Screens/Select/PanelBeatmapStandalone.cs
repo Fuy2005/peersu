@@ -6,10 +6,12 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using osu.Framework.Allocation;
+using osu.Framework.Audio;
 using osu.Framework.Bindables;
 using osu.Framework.Graphics;
 using osu.Framework.Graphics.Containers;
 using osu.Framework.Graphics.Shapes;
+using osu.Framework.Graphics.Textures;
 using osu.Framework.Graphics.UserInterface;
 using osu.Framework.Localisation;
 using osu.Framework.Threading;
@@ -19,6 +21,7 @@ using osu.Game.Graphics;
 using osu.Game.Graphics.Carousel;
 using osu.Game.Graphics.Containers;
 using osu.Game.Graphics.Sprites;
+using osu.Game.Online.Steam;
 using osu.Game.Overlays;
 using osu.Game.Resources.Localisation.Web;
 using osu.Game.Rulesets;
@@ -48,6 +51,19 @@ namespace osu.Game.Screens.Select
 
         [Resolved]
         private BeatmapDifficultyCache difficultyCache { get; set; } = null!;
+
+        // Peersu! dependencies for remote (host-streamed) card backgrounds.
+        [Resolved]
+        private AudioManager audio { get; set; } = null!;
+
+        [Resolved]
+        private LargeTextureStore textures { get; set; } = null!;
+
+        [Resolved]
+        private SteamP2PSession? session { get; set; }
+
+        [Resolved]
+        private PeersuAssetRelay? assetRelay { get; set; }
 
         private IBindable<StarDifficulty>? starDifficultyBindable;
         private CancellationTokenSource? starDifficultyCancellationSource;
@@ -224,7 +240,13 @@ namespace osu.Game.Screens.Select
 
             var beatmapSet = beatmap.BeatmapSet!;
 
-            scheduledBackgroundRetrieval = Scheduler.AddDelayed(b => beatmapBackground.Beatmap = beatmaps.GetWorkingBeatmap(b), beatmap, 50);
+            // Peersu!: 150ms debounce (GOALS Part 6) so fast scrolling never churns CDN/relay cover loads.
+            scheduledBackgroundRetrieval = Scheduler.AddDelayed(b => beatmapBackground.Beatmap = createPanelBackground(b), beatmap, 150);
+
+            // Peersu!: when the host relays a thumbnail for this card's map, force-reload the background
+            // (the first load returns null while the relay request is in flight).
+            if (assetRelay != null)
+                assetRelay.ThumbnailReceived += onRelayThumbnailReceived;
 
             titleText.Text = new RomanisableString(beatmapSet.Metadata.TitleUnicode, beatmapSet.Metadata.Title);
             artistText.Text = new RomanisableString(beatmapSet.Metadata.ArtistUnicode, beatmapSet.Metadata.Artist);
@@ -249,6 +271,10 @@ namespace osu.Game.Screens.Select
 
             scheduledBackgroundRetrieval?.Cancel();
             scheduledBackgroundRetrieval = null;
+
+            if (assetRelay != null)
+                assetRelay.ThumbnailReceived -= onRelayThumbnailReceived;
+
             beatmapBackground.Beatmap = null;
             updateButton.BeatmapSet = null;
             localRank.Beatmap = null;
@@ -256,6 +282,28 @@ namespace osu.Game.Screens.Select
             spreadDisplay.Beatmap.Value = null;
 
             starDifficultyCancellationSource?.Cancel();
+        }
+
+        /// <summary>
+        /// Peersu! background source for carousel panels: locally owned maps use the standard working-beatmap
+        /// factory; host-streamed cards the client does not own resolve through <see cref="RemoteCoopWorkingBeatmap"/>
+        /// (CDN cover first, relayed thumbnail fallback) so scrolling the viewport never blocks on a missing file.
+        /// </summary>
+        private WorkingBeatmap createPanelBackground(BeatmapInfo beatmap)
+        {
+            if (session != null && session.IsCoopSessionActive && !session.IsHost
+                && assetRelay != null && beatmaps.QueryBeatmap(b => b.MD5Hash == beatmap.MD5Hash) == null)
+            {
+                return new RemoteCoopWorkingBeatmap(beatmap, audio, textures, assetRelay);
+            }
+
+            return beatmaps.GetWorkingBeatmap(beatmap);
+        }
+
+        private void onRelayThumbnailReceived(string md5Hash)
+        {
+            if (beatmapBackground.Beatmap is RemoteCoopWorkingBeatmap remote && remote.Md5Hash == md5Hash)
+                beatmapBackground.ForceReload();
         }
 
         private void computeStarRating()

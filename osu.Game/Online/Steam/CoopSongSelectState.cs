@@ -45,6 +45,40 @@ namespace osu.Game.Online.Steam
 
         /// <summary>Acronyms of the host's active mods (e.g. "HD", "DT").</summary>
         public string[] Mods { get; set; } = Array.Empty<string>();
+
+        /// <summary>Unicode title of the selected difficulty's metadata (fallback to <see cref="Title"/> when empty).</summary>
+        public string TitleUnicode { get; set; } = string.Empty;
+
+        /// <summary>Unicode artist of the selected difficulty's metadata (fallback to <see cref="Artist"/> when empty).</summary>
+        public string ArtistUnicode { get; set; } = string.Empty;
+
+        /// <summary>
+        /// Whether the host's local copy of the selected beatmap has a background image file.
+        /// When true and the client cannot reach the online cover, the client can request the
+        /// background over the asset relay (MSG_BEATMAP_THUMB_REQ).
+        /// </summary>
+        public bool HasLocalBackground { get; set; }
+
+        /// <summary>
+        /// Whether the host's local copy of the selected beatmap has an audio file.
+        /// When true the client can request a preview clip over the asset relay (MSG_BEATMAP_AUDIO_REQ).
+        /// </summary>
+        public bool HasLocalAudio { get; set; }
+
+        /// <summary>
+        /// Max combo of the selected difficulty. API-only (never stored in the local database),
+        /// so this is always -1; kept on the wire for forward compatibility.
+        /// </summary>
+        public int MaxCombo { get; set; } = -1;
+
+        /// <summary>
+        /// Preview start time (ms) of the selected difficulty from the host's local metadata,
+        /// -1 when unknown. The client uses it to request the correctly-sliced preview clip.
+        /// </summary>
+        public int PreviewTime { get; set; } = -1;
+
+        /// <summary>Online ruleset ID of the selected difficulty, -1 when unknown.</summary>
+        public int RulesetId { get; set; } = -1;
     }
 
     /// <summary>One entry of the locally installed library manifest (sent on connect so the host can badge maps).</summary>
@@ -108,6 +142,15 @@ namespace osu.Game.Online.Steam
 
                 foreach (var mod in mods)
                     writer.Write(mod ?? string.Empty);
+
+                // Part 6 additions (appended after mods to keep the existing layout stable).
+                writer.Write(state.TitleUnicode ?? string.Empty);
+                writer.Write(state.ArtistUnicode ?? string.Empty);
+                writer.Write(state.HasLocalBackground);
+                writer.Write(state.HasLocalAudio);
+                writer.Write(state.MaxCombo);
+                writer.Write(state.PreviewTime);
+                writer.Write(state.RulesetId);
             }
 
             return stream.ToArray();
@@ -154,6 +197,17 @@ namespace osu.Game.Online.Steam
                     mods[i] = reader.ReadString();
 
                 state.Mods = mods;
+
+                // Part 6 additions (see SongSelectStatePayload). Payloads from older builds lack
+                // these fields and fail here — both peers always run the same build.
+                state.TitleUnicode = reader.ReadString();
+                state.ArtistUnicode = reader.ReadString();
+                state.HasLocalBackground = reader.ReadBoolean();
+                state.HasLocalAudio = reader.ReadBoolean();
+                state.MaxCombo = reader.ReadInt32();
+                state.PreviewTime = reader.ReadInt32();
+                state.RulesetId = reader.ReadInt32();
+
                 return true;
             }
             catch (EndOfStreamException)

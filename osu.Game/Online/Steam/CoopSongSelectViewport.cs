@@ -61,6 +61,27 @@ namespace osu.Game.Online.Steam
 
         /// <summary>Host's best local rank on this difficulty ("X", "S", "A", ...); empty when no score exists.</summary>
         public string LocalGrade { get; set; } = string.Empty;
+
+        /// <summary>Unicode title (fallback to <see cref="Title"/> when empty).</summary>
+        public string TitleUnicode { get; set; } = string.Empty;
+
+        /// <summary>Unicode artist (fallback to <see cref="Artist"/> when empty).</summary>
+        public string ArtistUnicode { get; set; } = string.Empty;
+
+        /// <summary>Whether the host's local copy of this set has a background image file (relay thumbnail fallback).</summary>
+        public bool HasLocalBackground { get; set; }
+
+        /// <summary>Whether the host's local copy of this set has an audio file (relay preview clip fallback).</summary>
+        public bool HasLocalAudio { get; set; }
+
+        /// <summary>Max combo; always -1 (API-only, never stored locally).</summary>
+        public int MaxCombo { get; set; } = -1;
+
+        /// <summary>Preview start time (ms) from the host's local metadata, -1 when unknown.</summary>
+        public int PreviewTime { get; set; } = -1;
+
+        /// <summary>Online ruleset ID, -1 when unknown.</summary>
+        public int RulesetId { get; set; } = -1;
     }
 
     /// <summary>
@@ -168,6 +189,15 @@ namespace osu.Game.Online.Steam
                     writer.Write(card.CountSpinners);
                     writer.Write(card.RankedStatus);
                     writer.Write(card.LocalGrade ?? string.Empty);
+
+                    // Part 6 additions (appended after LocalGrade to keep the existing layout stable).
+                    writer.Write(card.TitleUnicode ?? string.Empty);
+                    writer.Write(card.ArtistUnicode ?? string.Empty);
+                    writer.Write(card.HasLocalBackground);
+                    writer.Write(card.HasLocalAudio);
+                    writer.Write(card.MaxCombo);
+                    writer.Write(card.PreviewTime);
+                    writer.Write(card.RulesetId);
                 }
             }
 
@@ -218,7 +248,7 @@ namespace osu.Game.Online.Steam
 
                 for (int i = 0; i < cardCount; i++)
                 {
-                    cards.Add(new CoopViewportCard
+                    var card = new CoopViewportCard
                     {
                         CardIndex = reader.ReadInt32(),
                         ContentTop = reader.ReadDouble(),
@@ -241,7 +271,18 @@ namespace osu.Game.Online.Steam
                         CountSpinners = reader.ReadInt32(),
                         RankedStatus = reader.ReadInt32(),
                         LocalGrade = reader.ReadString(),
-                    });
+                        // Part 6 additions (see ViewportPayload). Payloads from older builds lack
+                        // these fields and fail to parse here — both peers always run the same build.
+                        TitleUnicode = reader.ReadString(),
+                        ArtistUnicode = reader.ReadString(),
+                        HasLocalBackground = reader.ReadBoolean(),
+                        HasLocalAudio = reader.ReadBoolean(),
+                        MaxCombo = reader.ReadInt32(),
+                        PreviewTime = reader.ReadInt32(),
+                        RulesetId = reader.ReadInt32(),
+                    };
+
+                    cards.Add(card);
                 }
 
                 viewport.Cards = cards;

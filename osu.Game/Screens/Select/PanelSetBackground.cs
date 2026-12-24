@@ -51,8 +51,18 @@ namespace osu.Game.Screens.Select
                 // note that this is basically a reimplementation of the caching scheme in `WorkingBeatmapCache.getBackgroundFromStore()`,
                 // which cannot be used directly by retrieving the texture and checking texture reference equality,
                 // because missing the cache would incur a synchronous texture load on the update thread.
-                if (getBackgroundFileHash(working) == getBackgroundFileHash(value))
+                //
+                // Peersu!: remote preview beatmaps have no local files, so the file-hash guard below cannot
+                // distinguish them — compare their stable source keys instead.
+                if (working is RemoteCoopWorkingBeatmap || value is RemoteCoopWorkingBeatmap)
+                {
+                    if ((working as RemoteCoopWorkingBeatmap)?.SourceKey == (value as RemoteCoopWorkingBeatmap)?.SourceKey)
+                        return;
+                }
+                else if (getBackgroundFileHash(working) == getBackgroundFileHash(value))
+                {
                     return;
+                }
 
                 working = value;
 
@@ -68,6 +78,26 @@ namespace osu.Game.Screens.Select
 
         private static string? getBackgroundFileHash(WorkingBeatmap? working)
             => working?.BeatmapSetInfo.GetFile(working.Metadata.BackgroundFile)?.File.Hash;
+
+        /// <summary>
+        /// Peersu!: force the current background to reload on the next update. Used when a relayed thumbnail
+        /// arrives after the initial load returned nothing — the source-key guard alone would keep the empty
+        /// background forever because the working beatmap instance is unchanged.
+        /// </summary>
+        public void ForceReload()
+        {
+            if (working == null)
+                return;
+
+            loadCancellation?.Cancel();
+            loadCancellation = null;
+
+            sprite?.Expire();
+            sprite = null;
+
+            // bypass the `timeSinceUnpool < 10000` gate in loadContentIfRequired so the reload happens immediately.
+            timeSinceUnpool = 10000;
+        }
 
         public PanelSetBackground()
         {

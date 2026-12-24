@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using osu.Game.Beatmaps;
 using osu.Game.Graphics.Carousel;
 using osu.Game.Models;
@@ -30,6 +31,8 @@ namespace osu.Game.Screens.Select
         /// Raised on the update thread after a snapshot has been applied and <see cref="Drive"/> rebuilt.
         /// </summary>
         public event Action SnapshotApplied;
+
+        private const int MaxCachedBeatmaps = 500;
 
         private readonly Dictionary<string, BeatmapInfo> beatmapCache = new Dictionary<string, BeatmapInfo>();
         private readonly RulesetInfo ruleset;
@@ -107,9 +110,10 @@ namespace osu.Game.Screens.Select
             var metadata = new BeatmapMetadata
             {
                 Title = card.Title ?? string.Empty,
-                TitleUnicode = card.Title ?? string.Empty,
+                TitleUnicode = string.IsNullOrEmpty(card.TitleUnicode) ? card.Title ?? string.Empty : card.TitleUnicode,
                 Artist = card.Artist ?? string.Empty,
-                ArtistUnicode = card.Artist ?? string.Empty,
+                ArtistUnicode = string.IsNullOrEmpty(card.ArtistUnicode) ? card.Artist ?? string.Empty : card.ArtistUnicode,
+                PreviewTime = card.PreviewTime,
                 Author = new RealmUser { Username = card.Mapper ?? string.Empty },
             };
 
@@ -145,6 +149,13 @@ namespace osu.Game.Screens.Select
             };
 
             beatmapCache[key] = beatmap;
+
+            // Bound the synthetic-beatmap cache (~500 entries): dictionary enumeration follows insertion
+            // order, so the first key is the oldest inserted entry. Long browsing sessions therefore never
+            // grow the cache without limit.
+            while (beatmapCache.Count > MaxCachedBeatmaps)
+                beatmapCache.Remove(beatmapCache.Keys.First());
+
             return beatmap;
         }
     }
