@@ -441,6 +441,13 @@ namespace osu.Game.Screens.Play
             // bind clock into components that require it
             ((IBindable<bool>)DrawableRuleset.IsPaused).BindTo(GameplayClockContainer.IsPaused);
 
+            // Peersu! Part 2: mirror the gameplay pause state onto the co-op sync so the menu-cursor overlay
+            // knows when to show the peer's ghost cursor (hidden during active, unpaused gameplay only).
+            // Cast to IBindable<bool> to match the clock's property type — Bindable<T>'s own BindTo overload
+            // hides the interface member (same pattern as the ruleset binding just above).
+            if (peersuGameplaySync != null)
+                ((IBindable<bool>)peersuGameplaySync.IsPaused).BindTo(GameplayClockContainer.IsPaused);
+
             DrawableRuleset.NewResult += r =>
             {
                 HealthProcessor.ApplyResult(r);
@@ -1635,6 +1642,11 @@ namespace osu.Game.Screens.Play
                 peersuGameplaySync.PlaybackControlReceived -= onPeersuPlaybackControlReceived;
                 peersuGameplaySync.GameplayCompleteReceived -= onPeersuGameplayComplete;
                 peersuGameplaySync.BreakSkipReceived -= onPeersuBreakSkipReceived;
+
+                // Peersu! Part 2: detach the gameplay-pause mirror bound during clock setup and reset it, so a
+                // stale paused flag can never gate the menu-cursor overlay after this screen exits.
+                peersuGameplaySync.IsPaused.UnbindBindings();
+                peersuGameplaySync.IsPaused.Value = false;
 
                 // Cancel any deferred post-end results push (the screen is going away).
                 peersuAwaitingPeerCompletion = false;

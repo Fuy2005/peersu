@@ -13,7 +13,7 @@ PART 1: CO-OP BREAK SKIPPING SYNC (MSG_BREAK_SKIP = 0x17)
 Verification:
 - Ensure "dotnet build osu.Desktop" passes with 0 warnings and 0 errors, and update PROGRESS.md.
 
-[ ] Implement Part 2 (Bidirectional Peer Menu Ghost Cursor) for peersu!:
+[x] Implement Part 2 (Bidirectional Peer Menu Ghost Cursor) for peersu!:
 
 ================================================================================
 PART 2: BIDIRECTIONAL PEER MENU GHOST CURSOR (MSG_MENU_CURSOR = 0x0E)
@@ -51,34 +51,10 @@ PART 3: TOP TOOLBAR "TRANSFER HOST" BUTTON (MSG_HOST_TRANSFER = 0x0F)
 Verification:
 - Ensure "dotnet build osu.Desktop" passes with 0 warnings and 0 errors, and update PROGRESS.md.
 
-[ ] Implement Part 4 (Custom Friend, Mod & Peer Local Leaderboards) for peersu!:
+[ ] Implement Part 4 (Client Input Lock on Song Select & Role Switch) for peersu!:
 
 ================================================================================
-PART 4: CUSTOM FRIEND, MOD & PEER LOCAL LEADERBOARDS
-================================================================================
-1. OAuth Scope & Friend List Caching (CoopOAuthClient / OsuWebApiClient):
-   - Request friends.read alongside identify and public in the OAuth2 authorization URL (https://osu.ppy.sh/oauth/authorize).
-   - Once authenticated, fetch GET https://osu.ppy.sh/api/v2/friends once per session and cache the returned friend User objects (id, username, avatar_url, is_supporter) in memory so subsequent beatmap selections do not re-query the friend list.
-   - Always include the local signed-in user and any connected co-op peer's osu! UserID in the friend/lobby pool automatically.
-2. Per-Beatmap Friend Score Fetching & Rate-Limit Protection:
-   - When viewing Friend leaderboards on Song Select (BeatmapLeaderboard / LeaderboardManager), fetch scores for the active beatmap (beatmap.OnlineID) across the connected co-op peer + cached friends via GET https://osu.ppy.sh/api/v2/beatmaps/{beatmap}/scores/users/{user} (with optional ruleset query parameter).
-   - Rate-limit safety: Cap initial automatic fetches per beatmap (e.g., connected peer + first 15-20 friends) with concurrency throttling and per-beatmap in-memory caching (Dictionary<int, List<ScoreInfo>>) so switching beatmaps or toggling filters never exceeds osu!'s 60 req/min limit; handle HTTP 429 responses gracefully with backoff.
-3. Local Mod Filtering (BeatmapLeaderboard / SongSelect):
-   - Enable local mod-filtered leaderboard views without requiring osu!supporter server endpoints:
-     * Friend / Co-op Scope: Filter the cached friend + peer scores locally against the player's currently selected mods (SelectedMods.Value, matching exact mod acronyms/combinations) and re-sort by total score / PP in the UI with zero extra API calls.
-     * Global Scope: When the user toggles mod filtering on the Global leaderboard, fetch GET https://osu.ppy.sh/api/v2/beatmaps/{beatmap}/scores and filter the returned top scores locally by matching mods in-memory.
-4. Peer Local Scores Sync in Local Leaderboard Tab (MSG_PEER_LOCAL_SCORES = 0x10):
-   - Add a reliable P2P packet (MSG_PEER_LOCAL_SCORES = 0x10, SendType.NoNagle) carrying the selected beatmap's MD5 hash (BeatmapInfo.MD5Hash) and a serialized list of the sender's local ScoreInfo entries for that beatmap (player display name / osu! UserID, total score, accuracy, max combo, rank/grade, hit statistics, mod acronyms, PP if available, and timestamp).
-   - Whenever a beatmap is selected in Song Select (or a new local/co-op score is completed on that map) while SteamP2PSession.IsCoopSessionActive is true, query the local Realm score database for matching scores on that beatmap MD5 and send MSG_PEER_LOCAL_SCORES to the peer (caching per beatmap MD5 for the session).
-   - In BeatmapLeaderboard / LeaderboardManager, when the Local leaderboard scope is active during a co-op session, merge the received peer local scores alongside the player's own Realm local scores (deduplicating identical co-op scores if both clients recorded the same play, tagging/attributing the peer's username clearly, and sorting by total score). Clear peer local scores cleanly on session disconnect.
-
-Verification:
-- Ensure "dotnet build osu.Desktop" passes with 0 warnings and 0 errors, and update PROGRESS.md.
-
-[ ] Implement Part 5 (Client Input Lock on Song Select & Role Switch) for peersu!:
-
-================================================================================
-PART 5: CLIENT INPUT LOCK ON SONG SELECT & ROLE SWITCH
+PART 4: CLIENT INPUT LOCK ON SONG SELECT & ROLE SWITCH
 ================================================================================
 When SteamP2PSession.IsCoopSessionActive && !IsHost, keep the client's UI looking 100% identical to vanilla osu!lazer (no dimmed widgets, disabled styling, or extra UI banners) while silently ignoring any local attempt to manipulate the carousel, selection, filters, mods, role switch, or gameplay start:
 1. Ignore Map Panel Hover & Click Selection (BeatmapCarousel / CarouselPanel / CoopSongSelectMirrorScreen):
@@ -101,10 +77,10 @@ When SteamP2PSession.IsCoopSessionActive && !IsHost, keep the client's UI lookin
 Verification:
 - Ensure "dotnet build osu.Desktop" passes with 0 warnings and 0 errors, and update PROGRESS.md.
 
-[ ] Implement Part 6 (Sync Bias Modes, Diff-Only Hit Correction & Authoritative HUD Sync) for peersu!:
+[ ] Implement Part 5 (Sync Bias Modes, Diff-Only Hit Correction & Authoritative HUD Sync) for peersu!:
 
 ================================================================================
-PART 6: SYNC BIAS MODES, DIFF-ONLY HIT CORRECTION & AUTHORITATIVE HUD SYNC
+PART 5: SYNC BIAS MODES, DIFF-ONLY HIT CORRECTION & AUTHORITATIVE HUD SYNC
 ================================================================================
 1. Sync Bias Setting (CoopSyncBias Enum & Co-op Overlay Control):
    - Add a 3-way sync mode setting (CoopSyncBias: AimBias [Default], TapBias, Balanced) in the co-op session settings UI, controlled by the host and synced reliably to the peer before gameplay starts.
@@ -133,10 +109,10 @@ PART 6: SYNC BIAS MODES, DIFF-ONLY HIT CORRECTION & AUTHORITATIVE HUD SYNC
 Verification:
 - Ensure "dotnet build osu.Desktop" passes with 0 warnings and 0 errors, and update PROGRESS.md.
 
-[ ] Implement Part 7 (Remote Beatmap Metadata, Lazy Viewport Backgrounds & 100ms-Debounced PreviewTime Audio Streaming) for peersu!:
+[ ] Implement Part 6 (Remote Beatmap Metadata, Lazy Viewport Backgrounds & 100ms-Debounced PreviewTime Audio Streaming) for peersu!:
 
 ================================================================================
-PART 7: REMOTE BEATMAP METADATA, LAZY BACKGROUNDS & 100MS PREVIEW AUDIO
+PART 6: REMOTE BEATMAP METADATA, LAZY BACKGROUNDS & 100MS PREVIEW AUDIO
 ================================================================================
 1. Full Beatmap Metadata in Sliding-Window Manifest (CoopSongSelectSync / CoopProtocol):
    - Keep the existing sliding-window manifest architecture (~1,000 maps around the host's selection, keeping ~500 in memory on the client for fast scrolling) and attach lightweight metadata to each entry (no image or audio bytes in the manifest):

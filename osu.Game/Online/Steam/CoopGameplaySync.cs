@@ -6,6 +6,7 @@
 using System;
 using System.IO;
 using System.Text;
+using osu.Framework.Bindables;
 using osu.Framework.Logging;
 using Steamworks.Data;
 
@@ -311,6 +312,13 @@ namespace osu.Game.Online.Steam
 
         /// <summary>Whether a co-op gameplay round is currently in progress (started, not yet finished by both).</summary>
         public bool IsActive { get; private set; }
+
+        /// <summary>
+        /// Whether the local gameplay clock is currently paused. Bound by <see cref="osu.Game.Screens.Play.Player"/> to the clock's own
+        /// IsPaused; read by the co-op menu cursor overlay to decide when to show the peer's ghost cursor (the overlay
+        /// is hidden during active, unpaused gameplay). Defaults to false until Player binds it.
+        /// </summary>
+        public readonly BindableBool IsPaused = new BindableBool();
 
         /// <summary>Whether the local player is the host of the current co-op session.</summary>
         public bool IsHost => session.IsHost;

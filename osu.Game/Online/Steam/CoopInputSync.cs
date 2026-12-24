@@ -179,6 +179,49 @@ namespace osu.Game.Online.Steam
 
             return true;
         }
+
+        /// <summary>
+        /// Screen-space menu cursor position. Normalized to 0..1 of the window (normX = x / drawWidth,
+        /// normY = y / drawHeight, both clamped) so the position maps 1:1 onto the receiver's window regardless
+        /// of resolution / window size. Sent with <see cref="SendType.NoDelay"/> at ~60 Hz whenever a co-op
+        /// session is active and unpaused gameplay is not running, plus a ~250 ms keep-alive while idle, so both
+        /// peers can mirror each other's menu cursor. Unlike gameplay input this is role-agnostic — both the Aim
+        /// and Tap peers send and receive it.
+        /// Wire format: <c>[id][float normX][float normY]</c> (exactly 9 bytes).
+        /// </summary>
+        public const byte MSG_MENU_CURSOR = 0x0E;
+
+        public static byte[] MenuCursorPayload(float normalizedX, float normalizedY)
+        {
+            using var writer = new BinaryWriter(new MemoryStream(9));
+            writer.Write(MSG_MENU_CURSOR);
+            writer.Write(normalizedX);
+            writer.Write(normalizedY);
+            writer.Flush();
+
+            return ((MemoryStream)writer.BaseStream).ToArray();
+        }
+
+        public static bool TryParseMenuCursor(byte[] data, out float normalizedX, out float normalizedY)
+        {
+            normalizedX = 0;
+            normalizedY = 0;
+
+            if (data == null || data.Length != 9 || data[0] != MSG_MENU_CURSOR)
+                return false;
+
+            using var reader = new BinaryReader(new MemoryStream(data));
+            reader.ReadByte(); // id (already validated)
+            float x = reader.ReadSingle();
+            float y = reader.ReadSingle();
+
+            if (float.IsNaN(x) || float.IsNaN(y) || float.IsInfinity(x) || float.IsInfinity(y))
+                return false;
+
+            normalizedX = Math.Clamp(x, 0f, 1f);
+            normalizedY = Math.Clamp(y, 0f, 1f);
+            return true;
+        }
     }
 
     /// <summary>
@@ -198,6 +241,9 @@ namespace osu.Game.Online.Steam
 
         /// <summary>Raised on the update thread with a full input-state snapshot from the peer (gamefield cursor + held actions).</summary>
         public event Action<Vector2?, IReadOnlyList<int>> PeerInputState;
+
+        /// <summary>Raised on the update thread with the peer's menu cursor position, normalized to 0..1 of the window (see <see cref="CoopProtocol.MSG_MENU_CURSOR"/>).</summary>
+        public event Action<float, float> PeerMenuCursorMoved;
 
         private readonly SteamP2PSession session;
         private bool disposed;
@@ -261,6 +307,19 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
+        /// Streams the local menu cursor position (normalized to 0..1 of the window) to the peer. Role-agnostic:
+        /// unlike gameplay cursor/tap streaming, both the Aim and Tap peers send and receive menu cursors so each
+        /// can draw the other's ghost cursor while in menus. Returns false when disposed or no peer is connected.
+        /// </summary>
+        public bool SendMenuCursor(float normalizedX, float normalizedY)
+        {
+            if (disposed || !IsActive)
+                return false;
+
+            return session.SendMessage(CoopProtocol.MenuCursorPayload(normalizedX, normalizedY), SendType.NoDelay);
+        }
+
+        /// <summary>
         /// Processes a raw relay message from the peer, dispatching cursor/tap/input-state events as parsed.
         /// Public so headless tests can simulate peer messages without a live Steam connection.
         /// </summary>
@@ -275,6 +334,8 @@ namespace osu.Game.Online.Steam
                 PeerTap?.Invoke(actionCode, pressed);
             else if (CoopProtocol.TryParseInputState(data, out Vector2? stateCursor, out List<int> heldActions))
                 PeerInputState?.Invoke(stateCursor, heldActions);
+            else if (CoopProtocol.TryParseMenuCursor(data, out float menuCursorX, out float menuCursorY))
+                PeerMenuCursorMoved?.Invoke(menuCursorX, menuCursorY);
         }
 
         public void Dispose()

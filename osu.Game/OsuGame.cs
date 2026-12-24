@@ -616,7 +616,8 @@ namespace osu.Game
 
             if (ScreenStack.CurrentScreen is SoloSongSelect songSelect)
             {
-                songSelect.StartCoopGameplay();
+                // pass the host's target map through so a just-imported set resolves to the right difficulty.
+                songSelect.StartCoopGameplay(beatmapOnlineId, beatmapHash);
                 return;
             }
 
@@ -1254,6 +1255,11 @@ namespace osu.Game
 
             if (!IsDeployedBuild)
                 loadComponentSingleFile(devBuildBanner = new DevBuildBanner(), ScreenContainer.Add);
+
+            // Peersu!: peer menu ghost cursor. Mounted inside ScreenContainer so it renders above the
+            // screens but below blocking overlays (Settings, Mods, etc.) and dims along with the
+            // screen while any blocking overlay is open.
+            loadComponentSingleFile(new CoopMenuCursorOverlay(PeersuInputSync, PeersuGameplaySync), ScreenContainer.Add);
 
             loadComponentSingleFile(osuLogo, _ =>
             {
