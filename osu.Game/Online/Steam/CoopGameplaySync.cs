@@ -7,6 +7,7 @@ using System;
 using System.IO;
 using System.Text;
 using osu.Framework.Logging;
+using Steamworks.Data;
 
 namespace osu.Game.Online.Steam
 {
@@ -54,6 +55,13 @@ namespace osu.Game.Online.Steam
         /// Wire format: <c>[id]</c> (1 byte exactly).
         /// </summary>
         public const byte MSG_READY_REQUEST = 0x0C;
+
+        /// <summary>
+        /// Break skip: the sender skipped the current beatmap break and both players should jump to the
+        /// same target beatmap time so the break is skipped in lockstep.
+        /// Wire format: <c>[id][double targetSongTimeMs]</c> (9 bytes exactly).
+        /// </summary>
+        public const byte MSG_BREAK_SKIP = 0x17;
 
         /// <summary>Gameplay completion outcomes (see <see cref="MSG_GAMEPLAY_COMPLETE"/>).</summary>
         public const byte GAMEPLAY_OUTCOME_COMPLETED = 0;
@@ -218,6 +226,34 @@ namespace osu.Game.Online.Steam
             return true;
         }
 
+        public static byte[] BreakSkipPayload(double targetSongTimeMs)
+        {
+            using var stream = new MemoryStream();
+
+            using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
+            {
+                writer.Write(MSG_BREAK_SKIP);
+                writer.Write(targetSongTimeMs);
+            }
+
+            return stream.ToArray();
+        }
+
+        public static bool TryParseBreakSkip(byte[] data, out double targetSongTimeMs)
+        {
+            targetSongTimeMs = 0;
+
+            if (data == null || data.Length != 9 || data[0] != MSG_BREAK_SKIP)
+                return false;
+
+            double rawTarget = data.ReadDoubleAt(1);
+            if (double.IsNaN(rawTarget) || double.IsInfinity(rawTarget) || rawTarget < 0)
+                return false;
+
+            targetSongTimeMs = rawTarget;
+            return true;
+        }
+
         private static double ReadDoubleAt(this byte[] data, int offset)
         {
             return BitConverter.ToDouble(data, offset);
@@ -262,6 +298,12 @@ namespace osu.Game.Online.Steam
         public event Action<long, double> ScoreSnapshotReceived;
 
         /// <summary>
+        /// Raised when the peer skips the current beatmap break. Argument: the target beatmap time in
+        /// milliseconds both players should seek to so the break is skipped in lockstep.
+        /// </summary>
+        public event Action<double> BreakSkipReceived;
+
+        /// <summary>
         /// Raised on any state transition (activation, readiness change, completion, deactivation).
         /// Listeners should re-read <see cref="IsActive"/> / <see cref="BothPlayersReady"/> etc.
         /// </summary>
@@ -269,6 +311,12 @@ namespace osu.Game.Online.Steam
 
         /// <summary>Whether a co-op gameplay round is currently in progress (started, not yet finished by both).</summary>
         public bool IsActive { get; private set; }
+
+        /// <summary>Whether the local player is the host of the current co-op session.</summary>
+        public bool IsHost => session.IsHost;
+
+        /// <summary>Whether a co-op session (peer connection) is currently active.</summary>
+        public bool IsCoopSessionActive => session.IsCoopSessionActive;
 
         /// <summary>Whether the local player has confirmed readiness.</summary>
         public bool LocalPlayerReady { get; private set; }
@@ -405,6 +453,19 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
+        /// Broadcasts a break-skip so both peers seek to the same target beatmap time in lockstep. Sent
+        /// no-nagle for minimal latency. Returns false when disposed, the session is not connected, or
+        /// the target is invalid.
+        /// </summary>
+        public bool BroadcastBreakSkip(double targetSongTimeMs)
+        {
+            if (disposed || !session.IsCoopSessionActive || double.IsNaN(targetSongTimeMs) || double.IsInfinity(targetSongTimeMs) || targetSongTimeMs < 0)
+                return false;
+
+            return session.SendMessage(CoopProtocol.BreakSkipPayload(targetSongTimeMs), SendType.NoNagle);
+        }
+
+        /// <summary>
         /// Routes an incoming relay message into the gameplay-sync protocol. Public so tests (and the
         /// session) can feed raw packets directly. Raises the corresponding events on the caller's
         /// thread — callers are responsible for update-thread dispatch.
@@ -466,6 +527,12 @@ namespace osu.Game.Online.Steam
             if (CoopProtocol.TryParsePlaybackControl(data, out byte control, out double timestampMs))
             {
                 PlaybackControlReceived?.Invoke(control, timestampMs);
+                return;
+            }
+
+            if (CoopProtocol.TryParseBreakSkip(data, out double breakSkipTargetMs))
+            {
+                BreakSkipReceived?.Invoke(breakSkipTargetMs);
                 return;
             }
 

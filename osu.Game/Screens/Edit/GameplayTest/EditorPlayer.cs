@@ -173,7 +173,7 @@ namespace osu.Game.Screens.Edit.GameplayTest
 
         protected override bool CheckModsAllowFailure() => false; // never fail.
 
-        public bool OnPressed(KeyBindingPressEvent<GlobalAction> e)
+        public new bool OnPressed(KeyBindingPressEvent<GlobalAction> e)
         {
             if (e.Repeat)
                 return false;
@@ -207,7 +207,7 @@ namespace osu.Game.Screens.Edit.GameplayTest
             }
         }
 
-        public void OnReleased(KeyBindingReleaseEvent<GlobalAction> e)
+        public new void OnReleased(KeyBindingReleaseEvent<GlobalAction> e)
         {
         }
 

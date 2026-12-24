@@ -1,4 +1,4 @@
-[ ] Implement Part 1 (Co-op Break Skipping Sync) for peersu!:
+[x] Implement Part 1 (Co-op Break Skipping Sync) for peersu!:
 
 ================================================================================
 PART 1: CO-OP BREAK SKIPPING SYNC (MSG_BREAK_SKIP = 0x17)

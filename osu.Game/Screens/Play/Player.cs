@@ -15,6 +15,8 @@ using osu.Framework.Bindables;
 using osu.Framework.Extensions;
 using osu.Framework.Graphics;
 using osu.Framework.Graphics.Containers;
+using osu.Framework.Input.Bindings;
+using osu.Framework.Input.Events;
 using osu.Framework.Logging;
 using osu.Framework.Screens;
 using osu.Framework.Threading;
@@ -24,6 +26,7 @@ using osu.Game.Configuration;
 using osu.Game.Database;
 using osu.Game.Extensions;
 using osu.Game.Graphics.Containers;
+using osu.Game.Input.Bindings;
 using osu.Game.IO.Archives;
 using osu.Game.Online.API;
 using osu.Game.Online.Steam;
@@ -43,7 +46,7 @@ using osuTK.Graphics;
 namespace osu.Game.Screens.Play
 {
     [Cached]
-    public abstract partial class Player : ScreenWithBeatmapBackground, ISamplePlaybackDisabler, ILocalUserPlayInfo
+    public abstract partial class Player : ScreenWithBeatmapBackground, ISamplePlaybackDisabler, ILocalUserPlayInfo, IKeyBindingHandler<GlobalAction>
     {
         /// <summary>
         /// The delay upon completion of the beatmap before displaying the results screen.
@@ -246,6 +249,7 @@ namespace osu.Game.Screens.Play
                 peersuGameplaySync.StateChanged += onPeersuGameplayStateChanged;
                 peersuGameplaySync.PlaybackControlReceived += onPeersuPlaybackControlReceived;
                 peersuGameplaySync.GameplayCompleteReceived += onPeersuGameplayComplete;
+                peersuGameplaySync.BreakSkipReceived += onPeersuBreakSkipReceived;
 
                 peersuOnTotalScoreChanged = _ => onPeersuScoreChanged();
                 peersuOnHealthChanged = _ => onPeersuScoreChanged();
@@ -781,6 +785,56 @@ namespace osu.Game.Screens.Play
 
             // return samplePlaybackDisabled.Value to what is defined by the beatmap's current state
             updateSampleDisabledState();
+        }
+
+        /// <summary>
+        /// Peersu! Part 1 (break skip sync): while the gameplay clock is inside a break period, the
+        /// skip key (<see cref="GlobalAction.SkipCutscene"/> — Space / mouse button 5) skips the break.
+        /// </summary>
+        /// <remarks>
+        /// In a co-op session the host broadcasts the shared post-break target (MSG_BREAK_SKIP) before
+        /// seeking its own clock so both players land on the exact same time; the co-op client never
+        /// seeks locally — it waits for the host's broadcast (see <see cref="onPeersuBreakSkipReceived"/>).
+        /// </remarks>
+        public bool OnPressed(KeyBindingPressEvent<GlobalAction> e)
+        {
+            if (e.Repeat || e.Action != GlobalAction.SkipCutscene)
+                return false;
+
+            // Only active while the clock is actually inside a break period.
+            var currentPeriod = breakTracker?.CurrentPeriod.Value;
+            if (currentPeriod == null)
+                return false;
+
+            // Co-op client: never seek locally — the host's MSG_BREAK_SKIP broadcast is the single
+            // source of truth for the shared break-skip target.
+            if (peersuGameplaySync != null && peersuGameplaySync.IsCoopSessionActive && !peersuGameplaySync.IsHost)
+                return true;
+
+            double targetSongTimeMs = currentPeriod.Value.End;
+
+            // Host: broadcast before seeking so the peer's clock lands on the same target time.
+            peersuGameplaySync?.BroadcastBreakSkip(targetSongTimeMs);
+
+            Seek(targetSongTimeMs);
+            return true;
+        }
+
+        public void OnReleased(KeyBindingReleaseEvent<GlobalAction> e)
+        {
+        }
+
+        /// <summary>
+        /// Peersu! Part 1: the host skipped the current beatmap break and broadcast the shared target
+        /// time (MSG_BREAK_SKIP). Seek the local clock there so both players resume in sync.
+        /// </summary>
+        private void onPeersuBreakSkipReceived(double targetSongTimeMs)
+        {
+            // Ignore stale broadcasts (the local clock has already reached/passed the target time).
+            if (GameplayClockContainer == null || GameplayClockContainer.CurrentTime >= targetSongTimeMs)
+                return;
+
+            Seek(targetSongTimeMs);
         }
 
         /// <summary>
@@ -1580,6 +1634,7 @@ namespace osu.Game.Screens.Play
                 peersuGameplaySync.StateChanged -= onPeersuGameplayStateChanged;
                 peersuGameplaySync.PlaybackControlReceived -= onPeersuPlaybackControlReceived;
                 peersuGameplaySync.GameplayCompleteReceived -= onPeersuGameplayComplete;
+                peersuGameplaySync.BreakSkipReceived -= onPeersuBreakSkipReceived;
 
                 // Cancel any deferred post-end results push (the screen is going away).
                 peersuAwaitingPeerCompletion = false;
