@@ -1,0 +1,1324 @@
+// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+// See the LICENCE file in the repository root for full licence text.
+
+#nullable disable
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using JetBrains.Annotations;
+using Steamworks;
+using osu.Framework.Allocation;
+using osu.Framework.Audio;
+using osu.Framework.Audio.Track;
+using osu.Framework.Bindables;
+using osu.Framework.Configuration;
+using osu.Framework.Development;
+using osu.Framework.Extensions;
+using osu.Framework.Graphics;
+using osu.Framework.Graphics.Containers;
+using osu.Framework.Graphics.Textures;
+using osu.Framework.Input;
+using osu.Framework.Input.Handlers;
+using osu.Framework.Input.Handlers.Joystick;
+using osu.Framework.Input.Handlers.Midi;
+using osu.Framework.Input.Handlers.Mouse;
+using osu.Framework.Input.Handlers.Pen;
+using osu.Framework.Input.Handlers.Tablet;
+using osu.Framework.Input.Handlers.Touch;
+using osu.Framework.IO.Stores;
+using osu.Framework.Localisation;
+using osu.Framework.Logging;
+using osu.Framework.Platform;
+using osu.Framework.Threading;
+using osu.Framework.Timing;
+using osu.Game.Audio;
+using osu.Game.Beatmaps;
+using osu.Game.Beatmaps.ControlPoints;
+using osu.Game.Beatmaps.Formats;
+using osu.Game.Configuration;
+using osu.Game.Database;
+using osu.Game.Extensions;
+using osu.Game.Graphics;
+using osu.Game.Graphics.Cursor;
+using osu.Game.Graphics.UserInterface;
+using osu.Game.Input;
+using osu.Game.Input.Bindings;
+using osu.Game.IO;
+using osu.Game.Localisation;
+using osu.Game.Online;
+using osu.Game.Online.API;
+using osu.Game.Online.Chat;
+using osu.Game.Online.Leaderboards;
+using osu.Game.Online.Metadata;
+using osu.Game.Online.Multiplayer;
+using osu.Game.Online.RankedPlay;
+using osu.Game.Online.Steam;
+using osu.Game.Online.Spectator;
+using osu.Game.Overlays;
+using osu.Game.Overlays.Settings;
+using osu.Game.Overlays.Settings.Sections;
+using osu.Game.Overlays.Settings.Sections.Input;
+using osu.Game.Resources;
+using osu.Game.Rulesets;
+using osu.Game.Rulesets.Mods;
+using osu.Game.Scoring;
+using osu.Game.Skinning;
+using osu.Game.Utils;
+using RuntimeInfo = osu.Framework.RuntimeInfo;
+
+namespace osu.Game
+{
+    /// <summary>
+    /// The most basic <see cref="Game"/> that can be used to host osu! components and systems.
+    /// Unlike <see cref="OsuGame"/>, this class will not load any kind of UI, allowing it to be used
+    /// for provide dependencies to test cases without interfering with them.
+    /// </summary>
+    [Cached(typeof(OsuGameBase))]
+    public partial class OsuGameBase : Framework.Game, ICanAcceptFiles, IBeatSyncProvider
+    {
+#if DEBUG
+        public const string GAME_NAME = "osu! (development)";
+#else
+        public const string GAME_NAME = "osu!";
+#endif
+
+        public const string OSU_PROTOCOL = "osu://";
+
+        /// <summary>
+        /// Steam application ID used by Peersu! for peer-to-peer multiplayer (Steam test app "Spacewar" until a real app id is registered).
+        /// </summary>
+        protected const int STEAM_APP_ID = 480;
+
+        /// <summary>
+        /// Whether the Steamworks client was successfully initialised. When false, the game runs in offline mode
+        /// and no peer-to-peer functionality is available.
+        /// </summary>
+        private bool steamInitialised;
+
+        /// <summary>
+        /// The filename of the main client database.
+        /// </summary>
+        public const string CLIENT_DATABASE_FILENAME = @"client.realm";
+
+        public const int SAMPLE_CONCURRENCY = 6;
+
+        public const double SFX_STEREO_STRENGTH = 0.6;
+
+        /// <summary>
+        /// Length of debounce (in milliseconds) for commonly occuring sample playbacks that could stack.
+        /// </summary>
+        public const int SAMPLE_DEBOUNCE_TIME = 20;
+
+        /// <summary>
+        /// The maximum volume at which audio tracks should play back at. This can be set lower than 1 to create some head-room for sound effects.
+        /// </summary>
+        private const double global_track_volume_adjust = 0.8;
+
+        public virtual bool UseDevelopmentServer => DebugUtils.IsDebugBuild;
+
+        /// <summary>
+        /// Always use the production endpoints: BYO OAuth application credentials are registered against
+        /// the live osu! website, and the development endpoint rejects them (invalid_client), which left
+        /// API requests — and the global leaderboard — hanging forever. <see cref="UseDevelopmentServer"/>
+        /// is still consulted for the local config file location.
+        /// </summary>
+        public virtual EndpointConfiguration CreateEndpoints() => new ProductionEndpointConfiguration();
+
+        protected override OnlineStore CreateOnlineStore() => new TrustedDomainOnlineStore();
+
+        public virtual Version AssemblyVersion => Assembly.GetEntryAssembly()?.GetName().Version ?? new Version();
+
+        /// <summary>
+        /// MD5 representation of the game executable.
+        /// </summary>
+        public string VersionHash { get; private set; }
+
+        public bool IsDeployedBuild => AssemblyVersion.Major > 0;
+
+        public virtual string Version
+        {
+            get
+            {
+                if (!IsDeployedBuild)
+                    return @"local " + (DebugUtils.IsDebugBuild ? @"debug" : @"release");
+
+                string informationalVersion = Assembly.GetEntryAssembly()?
+                    .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+                    .InformationalVersion;
+
+                // Example: [assembly: AssemblyInformationalVersion("2025.613.0-tachyon+d934e574b2539e8787956c3c9ecce9dadebb10ee")]
+                if (!string.IsNullOrEmpty(informationalVersion))
+                    return informationalVersion.Split('+').First();
+
+                Version version = AssemblyVersion;
+                return $@"{version.Major}.{version.Minor}.{version.Build}-lazer";
+            }
+        }
+
+        /// <summary>
+        /// The <see cref="Edges"/> that the game should be drawn over at a top level.
+        /// Defaults to <see cref="Edges.None"/>.
+        /// </summary>
+        protected virtual Edges SafeAreaOverrideEdges => Edges.None;
+
+        protected OsuConfigManager LocalConfig { get; private set; }
+
+        protected SessionStatics SessionStatics { get; private set; }
+
+        protected OsuColour Colours { get; private set; }
+
+        protected BeatmapManager BeatmapManager { get; private set; }
+
+        protected BeatmapModelDownloader BeatmapDownloader { get; private set; }
+
+        protected PeersuBeatmapDownloader PeersuBeatmapDownloader { get; private set; }
+
+        protected ScoreManager ScoreManager { get; private set; }
+
+        protected ScoreModelDownloader ScoreDownloader { get; private set; }
+
+        protected SkinManager SkinManager { get; private set; }
+
+        protected RealmRulesetStore RulesetStore { get; private set; }
+
+        protected RealmKeyBindingStore KeyBindingStore { get; private set; }
+
+        protected GlobalCursorDisplay GlobalCursorDisplay { get; private set; }
+
+        protected MusicController MusicController { get; private set; }
+
+        protected IAPIProvider API { get; set; }
+
+        protected Storage Storage { get; set; }
+
+        /// <summary>
+        /// The language in which the game is currently displayed in.
+        /// </summary>
+        public Bindable<Language> CurrentLanguage { get; } = new Bindable<Language>();
+
+        protected Bindable<WorkingBeatmap> Beatmap { get; private set; } // cached via load() method
+
+        /// <summary>
+        /// The current ruleset selection for the local user.
+        /// </summary>
+        [Cached]
+        [Cached(typeof(IBindable<RulesetInfo>))]
+        protected internal readonly Bindable<RulesetInfo> Ruleset = new Bindable<RulesetInfo>();
+
+        /// <summary>
+        /// The current mod selection for the local user.
+        /// </summary>
+        /// <remarks>
+        /// If a mod select overlay is present, mod instances set to this value are not guaranteed to remain as the provided instance and will be overwritten by a copy.
+        /// In such a case, changes to settings of a mod will *not* propagate after a mod is added to this collection.
+        /// As such, all settings should be finalised before adding a mod to this collection.
+        /// </remarks>
+        [Cached]
+        [Cached(typeof(IBindable<IReadOnlyList<Mod>>))]
+        protected readonly Bindable<IReadOnlyList<Mod>> SelectedMods = new Bindable<IReadOnlyList<Mod>>(Array.Empty<Mod>());
+
+        /// <summary>
+        /// Mods available for the current <see cref="Ruleset"/>.
+        /// </summary>
+        public readonly Bindable<Dictionary<ModType, IReadOnlyList<Mod>>> AvailableMods = new Bindable<Dictionary<ModType, IReadOnlyList<Mod>>>(new Dictionary<ModType, IReadOnlyList<Mod>>());
+
+        private BeatmapDifficultyCache difficultyCache;
+
+        private LocalCachedBeatmapMetadataSource localMetadataCache;
+        private IBeatmapUpdater beatmapUpdater;
+        private OnlineAssetCachingStore onlineAssetStore;
+
+        private UserLookupCache userCache;
+        private BeatmapLookupCache beatmapCache;
+        protected LeaderboardManager LeaderboardManager { get; private set; }
+
+        private RulesetConfigCache rulesetConfigCache;
+
+        private RankedPlayDivisionStore rankedPlayDivisionStore;
+
+        private SessionAverageHitErrorTracker hitErrorTracker;
+
+        protected SpectatorClient SpectatorClient { get; private set; }
+
+        protected MultiplayerClient MultiplayerClient { get; private set; }
+
+        private MetadataClient metadataClient;
+
+        private SteamP2PSession peersuSession;
+
+        private CoopSongSelectSync peersuSongSelectSync;
+        private bool peersuApplyingRemoteState;
+
+        /// <summary>Debounce window for host song-select state pushes (ms) — coalesces rapid scrolling
+        /// into a single push so the client doesn't restart its preview audio per card.</summary>
+        private const double peersuSelectionPushDebounceMs = 180;
+        private ScheduledDelegate peersuSelectionPushHandle;
+
+        /// <summary>
+        /// Peersu!: cached online preview beatmaps per set ID, so re-selecting the same set (e.g. when the
+        /// host switches difficulty) reuses the streaming preview instead of restarting the audio.
+        /// </summary>
+        private readonly Dictionary<int, OnlineWorkingBeatmap> peersuOnlinePreviewBeatmaps = new Dictionary<int, OnlineWorkingBeatmap>();
+
+        private CoopInputSync peersuInputSync;
+
+        private CoopGameplaySync peersuGameplaySync;
+
+        /// <summary>
+        /// Peersu! song-select sync: streams the host's selection to the client and exchanges
+        /// locally-installed library manifests. Never null once <see cref="load"/> has run.
+        /// </summary>
+        protected CoopSongSelectSync PeersuSongSelectSync => peersuSongSelectSync;
+
+        /// <summary>
+        /// Peersu! real-time gameplay input sync (cursor + taps). Never null once <see cref="load"/> has run.
+        /// </summary>
+        protected CoopInputSync PeersuInputSync => peersuInputSync;
+
+        /// <summary>
+        /// Peersu! gameplay sync: ready handshake, completion reporting, playback control and score
+        /// reconciliation. Never null once <see cref="load"/> has run.
+        /// </summary>
+        protected CoopGameplaySync PeersuGameplaySync => peersuGameplaySync;
+
+        /// <summary>
+        /// Peersu! Steam P2P session. Never null once <see cref="load"/> has run.
+        /// </summary>
+        protected SteamP2PSession PeersuSession => peersuSession;
+
+        private RealmAccess realm;
+
+        protected SafeAreaContainer SafeAreaContainer { get; private set; }
+
+        /// <summary>
+        /// For now, this is used as a source specifically for beat synced components.
+        /// Going forward, it could potentially be used as the single source-of-truth for beatmap timing.
+        /// </summary>
+        private readonly FramedBeatmapClock beatmapClock = new FramedBeatmapClock(applyOffsets: true, requireDecoupling: false);
+
+        protected override Container<Drawable> Content => content;
+
+        private Container content;
+
+        private DependencyContainer dependencies;
+
+        private readonly BindableNumber<double> globalTrackVolumeAdjust = new BindableNumber<double>(global_track_volume_adjust);
+
+        private Bindable<string> frameworkLocale = null!;
+
+        private IBindable<LocalisationParameters> localisationParameters = null!;
+
+        /// <summary>
+        /// Number of unhandled exceptions to allow before aborting execution.
+        /// </summary>
+        /// <remarks>
+        /// When an unhandled exception is encountered, an internal count will be decremented.
+        /// If the count hits zero, the game will crash.
+        /// Each second, the count is incremented until reaching the value specified.
+        /// </remarks>
+        protected virtual int UnhandledExceptionsBeforeCrash => DebugUtils.IsDebugBuild ? 0 : 1;
+
+        public OsuGameBase()
+        {
+            Name = GAME_NAME;
+
+            allowableExceptions = UnhandledExceptionsBeforeCrash;
+        }
+
+        [BackgroundDependencyLoader]
+        private void load(ReadableKeyCombinationProvider keyCombinationProvider, FrameworkConfigManager frameworkConfig)
+        {
+            try
+            {
+                using (var str = File.OpenRead(typeof(OsuGameBase).Assembly.Location))
+                    VersionHash = str.ComputeMD5Hash();
+            }
+            catch
+            {
+                // special case for android builds, which can't read DLLs from a packed apk.
+                // should eventually be handled in a better way.
+                VersionHash = $"{Version}-{RuntimeInfo.OS}".ComputeMD5Hash();
+            }
+
+            Resources.AddStore(new DllResourceStore(OsuResources.ResourceAssembly));
+
+            dependencies.Cache(realm = new RealmAccess(Storage, CLIENT_DATABASE_FILENAME, Host.UpdateThread));
+
+            dependencies.CacheAs<RulesetStore>(RulesetStore = new RealmRulesetStore(realm, Storage));
+            dependencies.CacheAs<IRulesetStore>(RulesetStore);
+
+            Decoder.RegisterDependencies(RulesetStore);
+
+            dependencies.CacheAs(Storage);
+
+            var largeStore = new LargeTextureStore(Host.Renderer, Host.CreateTextureLoaderStore(new NamespacedResourceStore<byte[]>(Resources, @"Textures")));
+            largeStore.AddTextureSource(Host.CreateTextureLoaderStore(CreateOnlineStore()));
+            dependencies.Cache(largeStore);
+
+            dependencies.Cache(onlineAssetStore = new OnlineAssetCachingStore(Host, realm));
+
+            dependencies.CacheAs(LocalConfig);
+            dependencies.CacheAs<IGameplaySettings>(LocalConfig);
+
+            InitialiseFonts();
+
+            addFilesWarning();
+
+            Audio.Samples.PlaybackConcurrency = SAMPLE_CONCURRENCY;
+
+            dependencies.Cache(SkinManager = new SkinManager(Storage, realm, Host, Resources, Audio, Scheduler));
+            dependencies.CacheAs<ISkinSource>(SkinManager);
+
+            EndpointConfiguration endpoints = CreateEndpoints();
+
+            MessageFormatter.WebsiteRootUrl = endpoints.WebsiteUrl;
+
+            // Initialise localisation
+            frameworkLocale = frameworkConfig.GetBindable<string>(FrameworkSetting.Locale);
+            frameworkLocale.BindValueChanged(_ => updateLanguage());
+
+            localisationParameters = Localisation.CurrentParameters.GetBoundCopy();
+            localisationParameters.BindValueChanged(_ => updateLanguage(), true);
+
+            CurrentLanguage.BindValueChanged(val => frameworkLocale.Value = val.NewValue.ToCultureCode());
+
+            dependencies.CacheAs(API ??= new APIAccess(this, LocalConfig, endpoints, VersionHash));
+
+            var defaultBeatmap = new DummyWorkingBeatmap(Audio, Textures);
+
+            dependencies.Cache(difficultyCache = new BeatmapDifficultyCache());
+
+            // ordering is important here to ensure foreign keys rules are not broken in ModelStore.Cleanup()
+            dependencies.Cache(ScoreManager = new ScoreManager(RulesetStore, () => BeatmapManager, Storage, realm, API, LocalConfig));
+
+            dependencies.Cache(BeatmapManager = new BeatmapManager(Storage, realm, API, Audio, Resources, Host, defaultBeatmap, difficultyCache, performOnlineLookups: true));
+            dependencies.CacheAs<IWorkingBeatmapCache>(BeatmapManager);
+
+            dependencies.Cache(BeatmapDownloader = new BeatmapModelDownloader(BeatmapManager, API));
+
+            // Peersu!: co-op beatmap downloads persist into the repository's "Peersu Songs" folder.
+            var peersuBeatmapDownloader = new PeersuBeatmapDownloader(BeatmapManager, API);
+            dependencies.Cache(peersuBeatmapDownloader);
+            PeersuBeatmapDownloader = peersuBeatmapDownloader;
+            dependencies.Cache(ScoreDownloader = new ScoreModelDownloader(ScoreManager, API));
+
+            // Add after all the above cache operations as it depends on them.
+            base.Content.Add(difficultyCache);
+
+            // TODO: OsuGame or OsuGameBase?
+            dependencies.CacheAs(localMetadataCache = new LocalCachedBeatmapMetadataSource(Storage));
+            dependencies.CacheAs(beatmapUpdater = CreateBeatmapUpdater());
+            dependencies.CacheAs(SpectatorClient = new OnlineSpectatorClient(endpoints));
+            dependencies.CacheAs(MultiplayerClient = new OnlineMultiplayerClient(endpoints));
+            dependencies.CacheAs(metadataClient = new OnlineMetadataClient(endpoints));
+
+            base.Content.Add(new BeatmapOnlineChangeIngest(beatmapUpdater, realm, metadataClient));
+
+            BeatmapManager.ProcessBeatmap = (beatmapSet, scope) => beatmapUpdater.Process(beatmapSet, scope);
+
+            dependencies.Cache(userCache = new UserLookupCache());
+            base.Content.Add(userCache);
+
+            dependencies.Cache(beatmapCache = new BeatmapLookupCache());
+            base.Content.Add(beatmapCache);
+
+            dependencies.CacheAs<IRulesetConfigCache>(rulesetConfigCache = new RulesetConfigCache(realm, RulesetStore));
+
+            dependencies.CacheAs<IRankedPlayDivisionStore>(rankedPlayDivisionStore = new RankedPlayDivisionStore());
+
+            var powerStatus = CreateBatteryInfo();
+            if (powerStatus != null)
+                dependencies.CacheAs(powerStatus);
+
+            dependencies.Cache(SessionStatics = new SessionStatics());
+            dependencies.Cache(hitErrorTracker = new SessionAverageHitErrorTracker());
+            dependencies.Cache(Colours = new OsuColour());
+
+            RegisterImportHandler(BeatmapManager);
+            RegisterImportHandler(ScoreManager);
+            RegisterImportHandler(SkinManager);
+
+            // drop track volume game-wide to leave some head-room for UI effects / samples.
+            // this means that for the time being, gameplay sample playback is louder relative to the audio track, compared to stable.
+            // we may want to revisit this if users notice or complain about the difference (consider this a bit of a trial).
+            Audio.Tracks.AddAdjustment(AdjustableProperty.Volume, globalTrackVolumeAdjust);
+
+            Beatmap = new NonNullableBindable<WorkingBeatmap>(defaultBeatmap);
+
+            dependencies.CacheAs<IBindable<WorkingBeatmap>>(Beatmap);
+            dependencies.CacheAs(Beatmap);
+
+            dependencies.Cache(LeaderboardManager = new LeaderboardManager());
+            base.Content.Add(LeaderboardManager);
+
+            // add api components to hierarchy.
+            if (API is APIAccess apiAccess)
+                base.Content.Add(apiAccess);
+
+            base.Content.Add(SpectatorClient);
+            base.Content.Add(MultiplayerClient);
+            base.Content.Add(metadataClient);
+
+            base.Content.Add(rulesetConfigCache);
+
+            base.Content.Add(rankedPlayDivisionStore);
+
+            PreviewTrackManager previewTrackManager;
+            dependencies.Cache(previewTrackManager = new PreviewTrackManager(BeatmapManager.BeatmapTrackStore));
+            base.Content.Add(previewTrackManager);
+
+            base.Content.Add(MusicController = new MusicController());
+            dependencies.CacheAs(MusicController);
+
+            MusicController.TrackChanged += onTrackChanged;
+            base.Content.Add(beatmapClock);
+
+            GlobalActionContainer globalBindings;
+
+            OsuMenuSamples menuSamples;
+            dependencies.Cache(menuSamples = new OsuMenuSamples());
+            base.Content.Add(menuSamples);
+
+            base.Content.Add(SafeAreaContainer = new SafeAreaContainer
+            {
+                SafeAreaOverrideEdges = SafeAreaOverrideEdges,
+                RelativeSizeAxes = Axes.Both,
+                Child = CreateScalingContainer().WithChild(globalBindings = new GlobalActionContainer(this)
+                {
+                    Children = new Drawable[]
+                    {
+                        (GlobalCursorDisplay = new GlobalCursorDisplay
+                        {
+                            RelativeSizeAxes = Axes.Both
+                        }).WithChild(content = new OsuTooltipContainer(GlobalCursorDisplay.MenuCursor)
+                        {
+                            RelativeSizeAxes = Axes.Both
+                        }),
+                    }
+                })
+            });
+
+            base.Content.Add(new TouchInputInterceptor());
+            base.Content.Add(hitErrorTracker);
+
+            KeyBindingStore = new RealmKeyBindingStore(realm, keyCombinationProvider);
+            KeyBindingStore.Register(globalBindings, RulesetStore.AvailableRulesets);
+            dependencies.Cache(KeyBindingStore);
+
+            dependencies.Cache(globalBindings);
+
+            Ruleset.BindValueChanged(onRulesetChanged);
+            Beatmap.BindValueChanged(onBeatmapChanged);
+
+            // make config aware of how to lookup skins for on-screen display purposes.
+            // if this becomes a more common thing, tracked settings should be reconsidered to allow local DI.
+            LocalConfig.LookupSkinName = id => SkinManager.Query(s => s.ID == id)?.ToString() ?? "Unknown";
+            LocalConfig.LookupKeyBindings = l => KeyBindingStore.GetBindingsStringFor(l);
+
+            // Peersu! Steam P2P session (created regardless of Steam availability; Initialise() below
+            // switches it to Unavailable when the Steam client is not valid).
+            peersuSession = new SteamP2PSession(Scheduler);
+            dependencies.Cache(peersuSession);
+
+            // Peersu! song-select sync: host selection stream + installed-library manifest exchange.
+            peersuSongSelectSync = new CoopSongSelectSync(peersuSession);
+            peersuSongSelectSync.PeerStateChanged += onPeersuRemoteSelectionChanged;
+            dependencies.Cache(peersuSongSelectSync);
+
+            // Peersu! real-time gameplay input sync (Aim cursor stream + combined tap stream).
+            peersuInputSync = new CoopInputSync(peersuSession);
+            dependencies.Cache(peersuInputSync);
+
+            // Peersu! gameplay sync: ready handshake (map start & finish), playback control and
+            // score/HUD reconciliation. Consumed by OsuGame (client auto-start) and Player.
+            peersuGameplaySync = new CoopGameplaySync(peersuSession);
+            dependencies.Cache(peersuGameplaySync);
+
+            // host authority: broadcast selection changes whenever beatmap or mods change.
+            Beatmap.BindValueChanged(_ => onPeersuLocalSelectionChanged());
+            SelectedMods.BindValueChanged(_ => onPeersuLocalSelectionChanged());
+
+            // host authority: when a peer connects, push the current selection immediately so the client
+            // mirrors the host right away instead of waiting for the first local change.
+            peersuSession.PeerConnected += onPeersuPeerConnected;
+
+            // keep the manifest of locally installed maps fresh (re-sent to the peer on every connect).
+            BeatmapManager.PostNotification += _ => updatePeersuInstalledManifest();
+            updatePeersuInstalledManifest();
+
+            initialiseSteam();
+        }
+
+        /// <summary>
+        /// Initialise the Steamworks client for Peersu! peer-to-peer multiplayer.
+        /// Failure (Steam not running, offline machine, non-Windows platform) is non-fatal: the game continues
+        /// in offline mode with all peer-to-peer features disabled.
+        /// </summary>
+        private void initialiseSteam()
+        {
+            if (!RuntimeInfo.IsDesktop)
+                return;
+
+            try
+            {
+                // asyncCallbacks: false — callbacks are pumped manually from Update() via RunCallbacks()
+                // so that all Steam events are raised on the framework update thread.
+                SteamClient.Init(STEAM_APP_ID, false);
+                steamInitialised = SteamClient.IsValid;
+
+                if (steamInitialised)
+                    Logger.Log($"Steam initialised successfully (user: {SteamClient.Name}, id: {SteamClient.SteamId}).");
+                else
+                    Logger.Log("Steam client is not valid — Peersu! will run without peer-to-peer functionality.");
+            }
+            catch (Exception ex)
+            {
+                steamInitialised = false;
+                Logger.Log($@"Steam initialisation failed — Peersu! will run in offline mode without peer-to-peer functionality. {ex}");
+            }
+
+            peersuSession?.Initialise();
+        }
+
+        /// <summary>
+        /// Whether the Steamworks client is available for peer-to-peer multiplayer.
+        /// </summary>
+        public bool IsSteamAvailable => steamInitialised;
+
+        #region Peersu! song select sync
+
+        /// <summary>
+        /// Host authority: push the current selection (beatmap + mods) to the client. Rapid changes
+        /// (scrolling through song select) are coalesced into a single push <see cref="peersuSelectionPushDebounceMs"/>
+        /// after the last change, so the client doesn't restart its preview audio for every card it
+        /// scrolls past. The final settled state is always pushed; gameplay start flushes any pending
+        /// push synchronously via <see cref="flushPeersuSelectionPush"/>.
+        /// </summary>
+        private void onPeersuLocalSelectionChanged()
+        {
+            if (peersuApplyingRemoteState || peersuSongSelectSync == null)
+                return;
+
+            if (peersuSession.State.Value != SteamSessionState.Connected || !peersuSession.IsHost)
+                return;
+
+            peersuSelectionPushHandle?.Cancel();
+            peersuSelectionPushHandle = Scheduler.AddDelayed(pushPeersuSelectionState, peersuSelectionPushDebounceMs);
+        }
+
+        /// <summary>
+        /// Host authority: send the current selection state to the client (guards re-checked here —
+        /// this runs deferred from the scheduler).
+        /// </summary>
+        private void pushPeersuSelectionState()
+        {
+            peersuSelectionPushHandle = null;
+
+            if (peersuApplyingRemoteState || peersuSongSelectSync == null)
+                return;
+
+            if (peersuSession.State.Value != SteamSessionState.Connected || !peersuSession.IsHost)
+                return;
+
+            peersuSongSelectSync.PushLocalState(buildPeersuSelectionState());
+        }
+
+        /// <summary>
+        /// Host authority: cancel any pending debounced selection push and send the current selection
+        /// immediately. Called from song select right before broadcasting gameplay start, so the
+        /// client's synced beatmap is guaranteed to match the map the host is about to announce
+        /// (no-op for the non-host client).
+        /// </summary>
+        public void flushPeersuSelectionPush()
+        {
+            peersuSelectionPushHandle?.Cancel();
+            peersuSelectionPushHandle = null;
+            pushPeersuSelectionState();
+        }
+
+        /// <summary>
+        /// Host authority: a peer just connected. Push the current selection (with retries — the relay can
+        /// reject sends while the connection handshake is still settling) so the client mirrors the host
+        /// immediately. No-op when applying remote state or when this client is not the host.
+        /// </summary>
+        private void onPeersuPeerConnected()
+        {
+            if (peersuApplyingRemoteState || peersuSongSelectSync == null)
+                return;
+
+            if (peersuSession.State.Value != SteamSessionState.Connected || !peersuSession.IsHost)
+                return;
+
+            peersuSongSelectSync.PushLocalStateWithRetry(buildPeersuSelectionState());
+        }
+
+        private CoopSongSelectState buildPeersuSelectionState()
+        {
+            var state = new CoopSongSelectState
+            {
+                Mods = SelectedMods.Value?.Select(m => m.Acronym).ToArray() ?? Array.Empty<string>(),
+            };
+
+            var beatmap = Beatmap.Value?.BeatmapInfo;
+
+            if (beatmap != null)
+            {
+                state.BeatmapSetOnlineID = beatmap.BeatmapSet?.OnlineID ?? -1;
+                state.BeatmapOnlineID = beatmap.OnlineID;
+                state.BeatmapSetHash = beatmap.BeatmapSet?.Hash ?? string.Empty;
+                state.BeatmapMD5Hash = beatmap.MD5Hash ?? string.Empty;
+                state.DifficultyName = beatmap.DifficultyName ?? string.Empty;
+
+                var metadata = beatmap.Metadata;
+
+                if (metadata != null)
+                {
+                    state.Title = metadata.Title ?? string.Empty;
+                    state.Artist = metadata.Artist ?? string.Empty;
+                    state.Creator = metadata.Author?.Username ?? string.Empty;
+                }
+
+                state.StarRating = beatmap.StarRating >= 0 ? beatmap.StarRating : 0;
+                state.Length = beatmap.Length;
+                state.BPM = beatmap.BPM;
+
+                var difficulty = beatmap.Difficulty;
+
+                if (difficulty != null)
+                {
+                    state.CircleSize = difficulty.CircleSize;
+                    state.ApproachRate = difficulty.ApproachRate;
+                    state.OverallDifficulty = difficulty.OverallDifficulty;
+                    state.DrainRate = difficulty.DrainRate;
+                }
+            }
+
+            return state;
+        }
+
+        /// <summary>
+        /// Client side: a new selection arrived from the host. Apply it globally (beatmap + mods)
+        /// so the main-menu background, song select mirror and gameplay all follow the host.
+        /// </summary>
+        private void onPeersuRemoteSelectionChanged(CoopSongSelectState state)
+        {
+            if (state == null || peersuApplyingRemoteState)
+                return;
+
+            if (peersuSession == null || peersuSession.State.Value != SteamSessionState.Connected || peersuSession.IsHost)
+                return;
+
+            applyPeersuRemoteSelection(state);
+        }
+
+        private void applyPeersuRemoteSelection(CoopSongSelectState state)
+        {
+            peersuApplyingRemoteState = true;
+
+            try
+            {
+                // mods: match by acronym against locally available mods; unknown acronyms are skipped.
+                var localMods = AvailableMods.Value.Values.SelectMany(m => m).ToArray();
+
+                // Mods are locked (bindable disabled) during gameplay — assigning to a disabled bindable
+                // throws and kills the relay receive pump. Skip the mods mirror in that case.
+                if (!SelectedMods.Disabled)
+                    SelectedMods.Value = state.Mods
+                        .Select(acronym => localMods.FirstOrDefault(m => m.Acronym == acronym))
+                        .Where(m => m != null)
+                        .ToArray();
+
+                if (state.BeatmapSetOnlineID <= 0)
+                    return;
+
+                // if the client already owns the set, follow the host's beatmap selection; otherwise mirror
+                // it with an online preview (cover + streamed preview audio + metadata, no .osz download).
+                var liveSet = BeatmapManager.QueryBeatmapSet(s => s.OnlineID == state.BeatmapSetOnlineID && !s.DeletePending);
+
+                if (liveSet == null)
+                {
+                    applyPeersuOnlinePreview(state);
+                    return;
+                }
+
+                var detachedSet = liveSet.PerformRead(s => s.Detach());
+
+                if (detachedSet == null || detachedSet.DeletePending)
+                    return;
+
+                var beatmap = detachedSet.Beatmaps.FirstOrDefault(b => b.MD5Hash == state.BeatmapMD5Hash)
+                              ?? detachedSet.Beatmaps.FirstOrDefault();
+
+                if (beatmap == null)
+                    return;
+
+                Beatmap.Value = BeatmapManager.GetWorkingBeatmap(beatmap);
+            }
+            finally
+            {
+                peersuApplyingRemoteState = false;
+            }
+        }
+
+        /// <summary>
+        /// Peersu!: mirror a host-selected map the client does not own with a 1:1 online preview —
+        /// the online cover as background, the streamed preview mp3 as the global track, and the
+        /// streamed metadata everywhere <see cref="Beatmap"/> is shown (main menu music, Now Playing,
+        /// song select panels). No .osz is downloaded here; acquisition happens on start
+        /// (see <c>SoloSongSelect.OnStart</c>) per the on-demand download policy.
+        /// </summary>
+        private void applyPeersuOnlinePreview(CoopSongSelectState state)
+        {
+            if (state.BeatmapSetOnlineID <= 0)
+                return;
+
+            if (!peersuOnlinePreviewBeatmaps.TryGetValue(state.BeatmapSetOnlineID, out var preview) || preview == null)
+            {
+                preview = new OnlineWorkingBeatmap(createPeersuOnlineBeatmapInfo(state), Audio, dependencies.Get<LargeTextureStore>());
+                peersuOnlinePreviewBeatmaps[state.BeatmapSetOnlineID] = preview;
+            }
+            else
+            {
+                // Update metadata in place so title/difficulty/stars follow the host's selection
+                // without restarting the preview audio.
+                updatePeersuOnlineBeatmapInfo(preview.BeatmapInfo, state);
+            }
+
+            Beatmap.Value = preview;
+        }
+
+        private BeatmapInfo createPeersuOnlineBeatmapInfo(CoopSongSelectState state)
+        {
+            var info = new BeatmapInfo
+            {
+                OnlineID = state.BeatmapOnlineID,
+                DifficultyName = state.DifficultyName,
+                StarRating = state.StarRating,
+                BPM = state.BPM,
+                Length = state.Length,
+                BeatmapSet = new BeatmapSetInfo
+                {
+                    OnlineID = state.BeatmapSetOnlineID,
+                },
+                Metadata = new BeatmapMetadata
+                {
+                    Title = state.Title,
+                    Artist = state.Artist,
+                },
+                Difficulty = new BeatmapDifficulty
+                {
+                    CircleSize = state.CircleSize,
+                    ApproachRate = state.ApproachRate,
+                    OverallDifficulty = state.OverallDifficulty,
+                    DrainRate = state.DrainRate,
+                },
+            };
+
+            if (!string.IsNullOrEmpty(state.Creator) && info.Metadata.Author != null)
+                info.Metadata.Author.Username = state.Creator;
+
+            // Stable audio identity per set: MusicController treats the same set as the same audio
+            // (no preview restart when the host switches difficulty within a set), while a different
+            // set still gets a fresh preview track.
+            info.OnlineMD5Hash = $@"peersu-online-{state.BeatmapSetOnlineID}";
+
+            return info;
+        }
+
+        private void updatePeersuOnlineBeatmapInfo(BeatmapInfo beatmapInfo, CoopSongSelectState state)
+        {
+            beatmapInfo.OnlineID = state.BeatmapOnlineID;
+            beatmapInfo.DifficultyName = state.DifficultyName;
+            beatmapInfo.StarRating = state.StarRating;
+            beatmapInfo.BPM = state.BPM;
+            beatmapInfo.Length = state.Length;
+
+            if (beatmapInfo.Metadata != null)
+            {
+                beatmapInfo.Metadata.Title = state.Title;
+                beatmapInfo.Metadata.Artist = state.Artist;
+
+                if (!string.IsNullOrEmpty(state.Creator) && beatmapInfo.Metadata.Author != null)
+                    beatmapInfo.Metadata.Author.Username = state.Creator;
+            }
+
+            if (beatmapInfo.Difficulty != null)
+            {
+                beatmapInfo.Difficulty.CircleSize = state.CircleSize;
+                beatmapInfo.Difficulty.ApproachRate = state.ApproachRate;
+                beatmapInfo.Difficulty.OverallDifficulty = state.OverallDifficulty;
+                beatmapInfo.Difficulty.DrainRate = state.DrainRate;
+            }
+        }
+
+        /// <summary>
+        /// Refresh the locally-installed library manifest (beatmap set online IDs + hashes)
+        /// so the peer knows which maps this client can play without downloading.
+        /// </summary>
+        private void updatePeersuInstalledManifest()
+        {
+            if (peersuSongSelectSync == null || BeatmapManager == null)
+                return;
+
+            try
+            {
+                peersuSongSelectSync.SetLocalLibrary(BeatmapManager.GetAllBeatmapSets()
+                    .Where(s => s.OnlineID > 0)
+                    .Select(s => new CoopInstalledMap
+                    {
+                        OnlineID = s.OnlineID,
+                        Hash = s.Hash ?? string.Empty,
+                    }));
+            }
+            catch (Exception ex)
+            {
+                // manifest refresh is best-effort; never let it break the game loop.
+                Logger.Log($"Peersu! failed to refresh installed-map manifest. {ex}");
+            }
+        }
+
+        #endregion
+
+        private void updateLanguage() => CurrentLanguage.Value = LanguageExtensions.GetLanguageFor(frameworkLocale.Value, localisationParameters.Value);
+
+        private void addFilesWarning()
+        {
+            const string filename = "IMPORTANT READ ME.txt";
+
+            if (!Storage.Exists(filename))
+            {
+                using (var stream = Storage.CreateFileSafely(filename))
+                using (var textWriter = new StreamWriter(stream))
+                {
+                    textWriter.WriteLine(@"This folder contains all your user files and configuration.");
+                    textWriter.WriteLine(@"Please DO NOT make manual changes to this folder.");
+                    textWriter.WriteLine();
+                    textWriter.WriteLine(@"- If you want to back up your game files, please back up THE ENTIRETY OF THIS DIRECTORY.");
+                    textWriter.WriteLine(@"- If you want to delete all of your game files, please delete THE ENTIRETY OF THIS DIRECTORY.");
+                    textWriter.WriteLine();
+                    textWriter.WriteLine(@"To be very clear, the ""files/"" directory inside this directory stores all the raw pieces of your beatmaps, skins, and replays.");
+                    textWriter.WriteLine(@"Importantly, it is NOT the only directory you need a backup of to avoid losing data. If you copy only the ""files/"" directory, YOU WILL LOSE DATA.");
+                    textWriter.WriteLine();
+                    textWriter.WriteLine(@"For more information on how these files are organised,");
+                    textWriter.WriteLine(@"see https://github.com/ppy/osu/wiki/User-file-storage");
+                }
+            }
+        }
+
+        private void onTrackChanged(WorkingBeatmap beatmap, TrackChangeDirection direction) => beatmapClock.ChangeSource(beatmap.Track);
+
+        protected virtual void InitialiseFonts()
+        {
+            AddFont(Resources, @"Fonts/Torus/Torus-Regular");
+            AddFont(Resources, @"Fonts/Torus/Torus-Light");
+            AddFont(Resources, @"Fonts/Torus/Torus-SemiBold");
+            AddFont(Resources, @"Fonts/Torus/Torus-Bold");
+
+            AddFont(Resources, @"Fonts/Torus-Alternate/Torus-Alternate-Regular");
+            AddFont(Resources, @"Fonts/Torus-Alternate/Torus-Alternate-Light");
+            AddFont(Resources, @"Fonts/Torus-Alternate/Torus-Alternate-SemiBold");
+            AddFont(Resources, @"Fonts/Torus-Alternate/Torus-Alternate-Bold");
+
+            AddFont(Resources, @"Fonts/Inter/Inter-Regular");
+            AddFont(Resources, @"Fonts/Inter/Inter-RegularItalic");
+            AddFont(Resources, @"Fonts/Inter/Inter-Light");
+            AddFont(Resources, @"Fonts/Inter/Inter-LightItalic");
+            AddFont(Resources, @"Fonts/Inter/Inter-SemiBold");
+            AddFont(Resources, @"Fonts/Inter/Inter-SemiBoldItalic");
+            AddFont(Resources, @"Fonts/Inter/Inter-Bold");
+            AddFont(Resources, @"Fonts/Inter/Inter-BoldItalic");
+
+            AddFont(Resources, @"Fonts/Noto/Noto-Basic");
+            AddFont(Resources, @"Fonts/Noto/Noto-Bopomofo");
+            AddFont(Resources, @"Fonts/Noto/Noto-CJK-Basic");
+            AddFont(Resources, @"Fonts/Noto/Noto-CJK-Compatibility");
+            AddFont(Resources, @"Fonts/Noto/Noto-Hangul");
+            AddFont(Resources, @"Fonts/Noto/Noto-Thai");
+
+            AddFont(Resources, @"Fonts/Venera/Venera-Light");
+            AddFont(Resources, @"Fonts/Venera/Venera-Bold");
+            AddFont(Resources, @"Fonts/Venera/Venera-Black");
+
+            Fonts.AddStore(new OsuIcon.OsuIconStore(Textures));
+
+            var numericStore = new FontStore(Host.Renderer, new TimedExpiryGlyphStore(Resources, @"Fonts/Torus/Torus-Light-Numeric"), scaleAdjust: 600);
+            Fonts.AddStore(numericStore);
+        }
+
+        protected override void Update()
+        {
+            base.Update();
+
+            // Pump Steam callbacks on the framework update thread (safe to call every frame; no-op when idle).
+            if (steamInitialised)
+            {
+                try
+                {
+                    SteamClient.RunCallbacks();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"Steam callback pump failed, disabling peer-to-peer functionality. {ex}");
+                    steamInitialised = false;
+                }
+            }
+
+            // Drain pending relay packets on the same thread (Steam only delivers messages when
+            // Receive() is called; without this no peer message ever arrives). No-op while no
+            // co-op session is active.
+            peersuSession?.PumpMessages();
+        }
+
+        protected override void LoadComplete()
+        {
+            base.LoadComplete();
+
+            var localeMappings = Enum.GetValues<Language>().Select(language =>
+            {
+#if DEBUG
+                if (language == Language.debug)
+                    return new LocaleMapping("debug", new DebugLocalisationStore());
+#endif
+
+                string cultureCode = language.ToCultureCode();
+
+                try
+                {
+                    return new LocaleMapping(new ResourceManagerLocalisationStore(cultureCode));
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error(ex, $"Could not load localisations for language \"{cultureCode}\"");
+                    return null;
+                }
+            }).Where(m => m != null);
+
+            Localisation.AddLocaleMappings(localeMappings);
+        }
+
+        protected override IReadOnlyDependencyContainer CreateChildDependencies(IReadOnlyDependencyContainer parent) =>
+            dependencies = new DependencyContainer(base.CreateChildDependencies(parent));
+
+        public override void SetHost(GameHost host)
+        {
+            base.SetHost(host);
+
+            // may be non-null for certain tests
+            Storage ??= host.Storage;
+
+            LocalConfig ??= UseDevelopmentServer
+                ? new DevelopmentOsuConfigManager(Storage)
+                : new OsuConfigManager(Storage);
+
+            host.ExceptionThrown += onExceptionThrown;
+        }
+
+        #region Exit handling
+
+        /// <summary>
+        /// Use to programatically exit the game as if the user was triggering via alt-f4.
+        /// By default, will keep persisting until an exit occurs (exit may be blocked multiple times).
+        /// May be interrupted (see <see cref="OsuGame"/>'s override).
+        /// </summary>
+        public virtual void AttemptExit()
+        {
+            if (!OnExiting())
+                Exit();
+            else
+                Scheduler.AddDelayed(AttemptExit, 2000);
+        }
+
+        /// <summary>
+        /// An action that restarts the application after it has exited.
+        /// </summary>
+        [CanBeNull]
+        public Action RestartOnExitAction { private get; set; }
+
+        /// <summary>
+        /// Signals that the application should not be restarted after it is exited.
+        /// </summary>
+        public void CancelRestartOnExit()
+        {
+            RestartOnExitAction = null;
+        }
+
+        /// <summary>
+        /// If supported by the platform, the game will automatically restart after the next exit.
+        /// </summary>
+        /// <returns>Whether a restart operation was queued.</returns>
+        public virtual bool RestartAppWhenExited() => false;
+
+        #endregion
+
+        /// <summary>
+        /// Perform migration of user data to a specified path.
+        /// </summary>
+        /// <param name="path">The path to migrate to.</param>
+        /// <returns>Whether migration succeeded to completion. If <c>false</c>, some files were left behind.</returns>
+        /// <exception cref="TimeoutException"></exception>
+        public bool MigrateUserData(string path)
+        {
+            Logger.Log($@"Migrating osu! data from ""{Storage.GetFullPath(string.Empty)}"" to ""{path}""...");
+
+            IDisposable realmBlocker = null;
+
+            try
+            {
+                ManualResetEventSlim readyToRun = new ManualResetEventSlim();
+
+                bool success = false;
+
+                Scheduler.Add(() =>
+                {
+                    try
+                    {
+                        realmBlocker = realm.BlockAllOperations("migration");
+                        success = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Log($"Attempting to block all operations failed: {ex}", LoggingTarget.Database);
+                    }
+
+                    readyToRun.Set();
+                }, false);
+
+                if (!readyToRun.Wait(30000) || !success)
+                    throw new TimeoutException("Attempting to block for migration took too long.");
+
+                bool? cleanupSucceeded = (Storage as OsuStorage)?.Migrate(Host.GetStorage(path));
+
+                Logger.Log(@"Migration complete!");
+                return cleanupSucceeded != false;
+            }
+            finally
+            {
+                realmBlocker?.Dispose();
+            }
+        }
+
+        protected virtual IBeatmapUpdater CreateBeatmapUpdater() => new BeatmapUpdater(BeatmapManager, difficultyCache, API, localMetadataCache);
+
+        protected override UserInputManager CreateUserInputManager() => new OsuUserInputManager();
+
+        protected virtual BatteryInfo CreateBatteryInfo() => null;
+
+        protected virtual Container CreateScalingContainer() => new DrawSizePreservingFillContainer();
+
+        /// <summary>
+        /// Peersu!: the <see cref="GameHost"/> captured during <see cref="CreateStorage"/>, used to relocate
+        /// the game's log files into the repository's <c>logs/</c> folder (see <see cref="PeersuLogsFolder"/>).
+        /// </summary>
+        protected GameHost peersuHost;
+
+        protected override Storage CreateStorage(GameHost host, Storage defaultStorage)
+        {
+            // Peersu!: remember the host so OsuGame.SetupLogging can redirect log files into the
+            // repository's logs/ folder. The framework points Logger.Storage at %AppData%\osu\logs
+            // after this method returns, so the redirect has to happen in SetupLogging (later).
+            peersuHost = host;
+
+            // Peersu! live-autotest support: --osu-data-path redirects Realm/logs to an isolated
+            // directory so multiple game instances can run side by side without storage conflicts.
+            string dataPath = Environment.GetEnvironmentVariable("OSU_DATA_PATH");
+
+            if (!string.IsNullOrEmpty(dataPath))
+                return new OsuStorage(host, host.GetStorage(dataPath));
+
+            // Share vanilla osu!lazer's storage (%AppData%\osu) so beatmaps, skins, settings and scores
+            // are the same as the release build. The framework's default for development builds is
+            // %AppData%\osu-development (an empty folder), which is why beatmaps/skins were missing.
+            var vanillaStoragePath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "osu");
+
+            return new OsuStorage(host, host.GetStorage(vanillaStoragePath));
+        }
+
+        /// <summary>
+        /// Creates an input settings subsection for an <see cref="InputHandler"/>.
+        /// </summary>
+        /// <remarks>Should be overriden per-platform to provide settings for platform-specific handlers.</remarks>
+        public virtual SettingsSubsection CreateSettingsSubsectionFor(InputHandler handler)
+        {
+            // One would think that this could be moved to the `OsuGameDesktop` class, but doing so means that
+            // OsuGameTestScenes will not show any input options (as they are based on OsuGame not OsuGameDesktop).
+            //
+            // This in turn makes it hard for ruleset creators to adjust input settings while testing their ruleset
+            // within the test browser interface.
+            if (RuntimeInfo.IsDesktop)
+            {
+                switch (handler)
+                {
+                    case ITabletHandler th:
+                        return new TabletSettings(th);
+                }
+            }
+
+            switch (handler)
+            {
+                case MouseHandler mh:
+                    return new MouseSettings(mh);
+
+                case JoystickHandler jh:
+                    return new JoystickSettings(jh);
+
+                case TouchHandler th:
+                    return new TouchSettings(th);
+
+                case PenHandler ph:
+                    return new PenSettings(ph);
+
+                case MidiHandler:
+                    return new InputSubsection(handler);
+
+                // return null for handlers that shouldn't have settings.
+                default:
+                    return null;
+            }
+        }
+
+        private void onBeatmapChanged(ValueChangedEvent<WorkingBeatmap> beatmap)
+        {
+            if (IsLoaded && !ThreadSafety.IsUpdateThread)
+                throw new InvalidOperationException("Global beatmap bindable must be changed from update thread.");
+
+            Logger.Log($"Game-wide working beatmap updated to {beatmap.NewValue}");
+        }
+
+        private void onRulesetChanged(ValueChangedEvent<RulesetInfo> r)
+        {
+            if (IsLoaded && !ThreadSafety.IsUpdateThread)
+                throw new InvalidOperationException("Global ruleset bindable must be changed from update thread.");
+
+            Ruleset instance = null;
+
+            if (r.NewValue?.Available == true)
+            {
+                try
+                {
+                    instance = r.NewValue.CreateInstance();
+                }
+                catch (Exception e)
+                {
+                    Rulesets.RulesetStore.LogRulesetFailure(r.NewValue, e);
+                }
+            }
+
+            if (instance == null)
+            {
+                // reject the change if the ruleset is not available.
+                revertRulesetChange();
+                return;
+            }
+
+            var dict = new Dictionary<ModType, IReadOnlyList<Mod>>();
+
+            try
+            {
+                foreach (ModType type in Enum.GetValues<ModType>())
+                {
+                    dict[type] = instance.GetModsFor(type)
+                                         // Rulesets should never return null mods, but let's be defensive just in case.
+                                         // ReSharper disable once ConditionIsAlwaysTrueOrFalse
+                                         .Where(mod => mod != null)
+                                         .ToList();
+                }
+            }
+            catch (Exception e)
+            {
+                Rulesets.RulesetStore.LogRulesetFailure(r.NewValue, e);
+                revertRulesetChange();
+                return;
+            }
+
+            AvailableMods.Value = dict;
+
+            if (SelectedMods.Disabled)
+                return;
+
+            var convertedMods = SelectedMods.Value.Select(mod =>
+            {
+                var newMod = instance.CreateModFromAcronym(mod.Acronym);
+                newMod?.CopyCommonSettingsFrom(mod);
+                return newMod;
+            }).Where(newMod => newMod != null).ToList();
+
+            if (!ModUtils.CheckValidForGameplay(convertedMods, out var invalid))
+                invalid.ForEach(newMod => convertedMods.Remove(newMod));
+
+            SelectedMods.Value = convertedMods;
+
+            void revertRulesetChange() => Ruleset.Value = r.OldValue?.Available == true ? r.OldValue : RulesetStore.AvailableRulesets.First();
+        }
+
+        private int allowableExceptions;
+
+        /// <summary>
+        /// Allows a maximum of one unhandled exception, per second of execution.
+        /// </summary>
+        /// <returns>Whether to ignore the exception and continue running.</returns>
+        private bool onExceptionThrown(Exception ex)
+        {
+            if (Interlocked.Decrement(ref allowableExceptions) < 0)
+            {
+                Logger.Log("Too many unhandled exceptions, crashing out.");
+                RulesetStore?.TryDisableCustomRulesetsCausing(ex);
+                return false;
+            }
+
+            Logger.Log($"Unhandled exception has been allowed with {allowableExceptions} more allowable exceptions.");
+            // restore the stock of allowable exceptions after a short delay.
+            Task.Delay(1000).ContinueWith(_ => Interlocked.Increment(ref allowableExceptions));
+
+            return true;
+        }
+
+        protected override void Dispose(bool isDisposing)
+        {
+            base.Dispose(isDisposing);
+
+            RulesetStore?.Dispose();
+            LocalConfig?.Dispose();
+
+            beatmapUpdater?.Dispose();
+
+            onlineAssetStore?.Dispose();
+
+            realm?.Dispose();
+
+            peersuGameplaySync?.Dispose();
+            peersuInputSync?.Dispose();
+            peersuSongSelectSync?.Dispose();
+            peersuSession?.Dispose();
+
+            if (Host != null)
+                Host.ExceptionThrown -= onExceptionThrown;
+
+            RestartOnExitAction?.Invoke();
+
+            if (steamInitialised)
+            {
+                try
+                {
+                    SteamClient.Shutdown();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"Steam shutdown failed during disposal. {ex}");
+                }
+
+                steamInitialised = false;
+            }
+        }
+
+        ControlPointInfo IBeatSyncProvider.ControlPoints => Beatmap.Value.BeatmapLoaded ? Beatmap.Value.Beatmap.ControlPointInfo : null;
+        IClock IBeatSyncProvider.Clock => beatmapClock;
+        ChannelAmplitudes IHasAmplitudes.CurrentAmplitudes => Beatmap.Value.TrackLoaded ? Beatmap.Value.Track.CurrentAmplitudes : ChannelAmplitudes.Empty;
+    }
+}

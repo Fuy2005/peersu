@@ -1,0 +1,523 @@
+// Copyright (c) ppy Pty Ltd. Licensed under the MIT Licence.
+// See the LICENCE file in the repository root for full licence text.
+
+#nullable disable
+
+using System;
+using System.IO;
+using System.Text;
+using osu.Framework.Logging;
+
+namespace osu.Game.Online.Steam
+{
+    /// <summary>
+    /// Wire protocol for co-op gameplay sync (M8b): the map-start ready handshake, completion
+    /// reporting, playback control and score/HUD reconciliation messages.
+    /// </summary>
+    public static partial class CoopProtocol
+    {
+        /// <summary>
+        /// Host-initiated gameplay start. Carries the globally-synced beatmap identity so the client
+        /// can verify it is starting the same map.
+        /// Wire format: <c>[id][int beatmapOnlineId][string beatmapHash]</c>.
+        /// </summary>
+        public const byte MSG_GAMEPLAY_START = 0x07;
+
+        /// <summary>
+        /// Confirms the sender has finished loading its beatmap and its gameplay clock may start.
+        /// Wire format: <c>[id]</c> (1 byte exactly).
+        /// </summary>
+        public const byte MSG_GAMEPLAY_READY = 0x08;
+
+        /// <summary>
+        /// Reports that the sender's gameplay run has finished (completed / failed / exited).
+        /// Wire format: <c>[id][byte outcome]</c> (2 bytes exactly).
+        /// </summary>
+        public const byte MSG_GAMEPLAY_COMPLETE = 0x09;
+
+        /// <summary>
+        /// Playback control request (pause / resume / restart / exit) with the sender's current
+        /// beatmap time so the receiver can align its own clock.
+        /// Wire format: <c>[id][byte control][double timestampMs]</c> (10 bytes exactly).
+        /// </summary>
+        public const byte MSG_PLAYBACK_CONTROL = 0x0A;
+
+        /// <summary>
+        /// Throttled score/HUD snapshot used for both-players-see-identical-numbers reconciliation.
+        /// Wire format: <c>[id][long totalScore][double health]</c> (17 bytes exactly).
+        /// </summary>
+        public const byte MSG_SCORE_UPDATE = 0x0B;
+
+        /// <summary>
+        /// Recovery request: the sender is still waiting for the peer's ready confirmation. If the peer
+        /// has already sent ready it should resend it (the original packet may have been lost in transit).
+        /// Wire format: <c>[id]</c> (1 byte exactly).
+        /// </summary>
+        public const byte MSG_READY_REQUEST = 0x0C;
+
+        /// <summary>Gameplay completion outcomes (see <see cref="MSG_GAMEPLAY_COMPLETE"/>).</summary>
+        public const byte GAMEPLAY_OUTCOME_COMPLETED = 0;
+        public const byte GAMEPLAY_OUTCOME_FAILED = 1;
+        public const byte GAMEPLAY_OUTCOME_EXITED = 2;
+
+        /// <summary>Playback control actions (see <see cref="MSG_PLAYBACK_CONTROL"/>).</summary>
+        public const byte PLAYBACK_PAUSE = 0;
+        public const byte PLAYBACK_RESUME = 1;
+        public const byte PLAYBACK_RESTART = 2;
+        public const byte PLAYBACK_EXIT = 3;
+
+        /// <summary>Maximum accepted beatmap hash length in a gameplay-start message (defensive bound).</summary>
+        private const int MAX_GAMEPLAY_HASH_LENGTH = 64;
+
+        public static byte[] GameplayStartPayload(int beatmapOnlineId, string beatmapHash)
+        {
+            using var stream = new MemoryStream();
+
+            using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
+            {
+                writer.Write(MSG_GAMEPLAY_START);
+                writer.Write(beatmapOnlineId);
+                writer.Write(beatmapHash ?? string.Empty);
+            }
+
+            return stream.ToArray();
+        }
+
+        public static bool TryParseGameplayStart(byte[] data, out int beatmapOnlineId, out string beatmapHash)
+        {
+            beatmapOnlineId = 0;
+            beatmapHash = string.Empty;
+
+            if (data == null || data.Length < 6 || data[0] != MSG_GAMEPLAY_START)
+                return false;
+
+            // defensive bound: the length-prefixed string can never exceed the buffer.
+            if (data.Length > 5 + MAX_GAMEPLAY_HASH_LENGTH + 3)
+                return false;
+
+            try
+            {
+                using var stream = new MemoryStream(data);
+                using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
+
+                reader.ReadByte(); // message id
+
+                beatmapOnlineId = reader.ReadInt32();
+                if (beatmapOnlineId < 0)
+                    return false;
+
+                beatmapHash = reader.ReadString();
+                return true;
+            }
+            catch (EndOfStreamException)
+            {
+                return false;
+            }
+        }
+
+        public static byte[] GameplayReadyPayload()
+        {
+            return new[] { MSG_GAMEPLAY_READY };
+        }
+
+        public static bool TryParseGameplayReady(byte[] data)
+        {
+            return data != null && data.Length == 1 && data[0] == MSG_GAMEPLAY_READY;
+        }
+
+        public static byte[] ReadyRequestPayload()
+        {
+            return new[] { MSG_READY_REQUEST };
+        }
+
+        public static bool TryParseReadyRequest(byte[] data)
+        {
+            return data != null && data.Length == 1 && data[0] == MSG_READY_REQUEST;
+        }
+
+        public static byte[] GameplayCompletePayload(byte outcome)
+        {
+            return new[] { MSG_GAMEPLAY_COMPLETE, outcome };
+        }
+
+        public static bool TryParseGameplayComplete(byte[] data, out byte outcome)
+        {
+            outcome = GAMEPLAY_OUTCOME_EXITED;
+
+            if (data == null || data.Length != 2 || data[0] != MSG_GAMEPLAY_COMPLETE)
+                return false;
+
+            if (data[1] > GAMEPLAY_OUTCOME_EXITED)
+                return false;
+
+            outcome = data[1];
+            return true;
+        }
+
+        public static byte[] PlaybackControlPayload(byte control, double timestampMs)
+        {
+            using var stream = new MemoryStream();
+
+            using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
+            {
+                writer.Write(MSG_PLAYBACK_CONTROL);
+                writer.Write(control);
+                writer.Write(timestampMs);
+            }
+
+            return stream.ToArray();
+        }
+
+        public static bool TryParsePlaybackControl(byte[] data, out byte control, out double timestampMs)
+        {
+            control = PLAYBACK_PAUSE;
+            timestampMs = 0;
+
+            if (data == null || data.Length != 10 || data[0] != MSG_PLAYBACK_CONTROL)
+                return false;
+
+            if (data[1] > PLAYBACK_EXIT)
+                return false;
+
+            if (double.IsNaN(data.ReadDoubleAt(2)) || double.IsInfinity(data.ReadDoubleAt(2)) || data.ReadDoubleAt(2) < 0)
+                return false;
+
+            control = data[1];
+            timestampMs = data.ReadDoubleAt(2);
+            return true;
+        }
+
+        public static byte[] ScoreUpdatePayload(long totalScore, double health)
+        {
+            using var stream = new MemoryStream();
+
+            using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
+            {
+                writer.Write(MSG_SCORE_UPDATE);
+                writer.Write(totalScore);
+                writer.Write(health);
+            }
+
+            return stream.ToArray();
+        }
+
+        public static bool TryParseScoreUpdate(byte[] data, out long totalScore, out double health)
+        {
+            totalScore = 0;
+            health = 0;
+
+            if (data == null || data.Length != 17 || data[0] != MSG_SCORE_UPDATE)
+                return false;
+
+            double rawHealth = data.ReadDoubleAt(9);
+            if (double.IsNaN(rawHealth) || double.IsInfinity(rawHealth) || rawHealth < 0)
+                return false;
+
+            totalScore = BitConverter.ToInt64(data, 1);
+            health = Math.Min(rawHealth, 1);
+            return true;
+        }
+
+        private static double ReadDoubleAt(this byte[] data, int offset)
+        {
+            return BitConverter.ToDouble(data, offset);
+        }
+    }
+
+    /// <summary>
+    /// Co-op gameplay sync service (M8b): coordinates the map-start ready handshake, completion
+    /// reporting, playback control and score reconciliation between the two peers.
+    /// <para>
+    /// Lifecycle: the host calls <see cref="BroadcastGameplayStart"/> when it locks in a map; both
+    /// players then send <see cref="SendPlayerReady"/> once their beatmap is loaded and only start
+    /// their gameplay clock when <see cref="BothPlayersReady"/> becomes true. Completion is reported
+    /// via <see cref="SendGameplayComplete"/>; the service deactivates once both peers have reported.
+    /// </para>
+    /// <para>
+    /// All events are raised on the update thread ( SteamP2PSession marshals relay messages onto the
+    /// game's update scheduler), so handlers may touch game state directly.
+    /// </para>
+    /// </summary>
+    public class CoopGameplaySync : IDisposable
+    {
+        /// <summary>
+        /// Raised when the host announces that gameplay is starting. Arguments: beatmap online id,
+        /// beatmap hash. The client uses this to auto-start the globally-synced map.
+        /// </summary>
+        public event Action<int, string> GameplayStartReceived;
+
+        /// <summary>Raised when the peer confirms its beatmap is loaded and ready.</summary>
+        public event Action PeerReadyReceived;
+
+        /// <summary>Raised when the peer reports its run finished. Argument: outcome code.</summary>
+        public event Action<byte> GameplayCompleteReceived;
+
+        /// <summary>
+        /// Raised when the peer requests a playback change. Arguments: control code, sender's
+        /// current beatmap time in milliseconds.
+        /// </summary>
+        public event Action<byte, double> PlaybackControlReceived;
+
+        /// <summary>Raised on each throttled score/HUD snapshot from the peer.</summary>
+        public event Action<long, double> ScoreSnapshotReceived;
+
+        /// <summary>
+        /// Raised on any state transition (activation, readiness change, completion, deactivation).
+        /// Listeners should re-read <see cref="IsActive"/> / <see cref="BothPlayersReady"/> etc.
+        /// </summary>
+        public event Action StateChanged;
+
+        /// <summary>Whether a co-op gameplay round is currently in progress (started, not yet finished by both).</summary>
+        public bool IsActive { get; private set; }
+
+        /// <summary>Whether the local player has confirmed readiness.</summary>
+        public bool LocalPlayerReady { get; private set; }
+
+        /// <summary>Whether the peer has confirmed readiness.</summary>
+        public bool PeerPlayerReady { get; private set; }
+
+        /// <summary>True once both players have confirmed readiness; both gameplay clocks may start.</summary>
+        public bool BothPlayersReady => LocalPlayerReady && PeerPlayerReady;
+
+        /// <summary>Whether the local player has reported completion.</summary>
+        public bool LocalPlayerCompleted { get; private set; }
+
+        /// <summary>Whether the peer has reported completion.</summary>
+        public bool PeerPlayerCompleted { get; private set; }
+
+        /// <summary>Most recent total score reported by the peer (for HUD reconciliation).</summary>
+        public long PeerTotalScore { get; private set; }
+
+        /// <summary>Most recent health value reported by the peer (for HUD reconciliation).</summary>
+        public double PeerHealth { get; private set; }
+
+        private readonly SteamP2PSession session;
+        private bool disposed;
+
+        public CoopGameplaySync(SteamP2PSession session)
+        {
+            this.session = session ?? throw new ArgumentNullException(nameof(session));
+
+            session.MessageReceived += ProcessIncomingMessage;
+            session.PeerDisconnected += onPeerDisconnected;
+        }
+
+        /// <summary>
+        /// Host-only: announces the start of a co-op gameplay round for the given beatmap and resets
+        /// all readiness/completion state. Returns false when not host, not connected or disposed.
+        /// </summary>
+        public bool BroadcastGameplayStart(int beatmapOnlineId, string beatmapHash)
+        {
+            if (disposed || !session.IsHost || !session.IsCoopSessionActive)
+                return false;
+
+            resetRoundState();
+            return session.SendMessage(CoopProtocol.GameplayStartPayload(beatmapOnlineId, beatmapHash));
+        }
+
+        /// <summary>
+        /// Confirms the local player's beatmap is loaded and its gameplay clock may start. No-op
+        /// unless a round is active and readiness has not already been sent.
+        /// </summary>
+        public void SendPlayerReady()
+        {
+            if (disposed || !IsActive || LocalPlayerReady)
+                return;
+
+            LocalPlayerReady = true;
+            StateChanged?.Invoke();
+
+            bool sent = session.SendMessage(CoopProtocol.GameplayReadyPayload());
+            Logger.Log($"Peersu!: ready confirmed; ready packet {(sent ? "sent" : "SEND FAILED (no active connection)")}.");
+        }
+
+        /// <summary>
+        /// Sends a ready-recovery request. The waiting side calls this periodically while it has not
+        /// yet received the peer's ready confirmation; the peer, if it has already sent ready, resends it.
+        /// This recovers from a lost ready packet instead of falling through to the timeout fallback.
+        /// </summary>
+        public void SendReadyRequest()
+        {
+            if (disposed || !IsActive)
+                return;
+
+            session.SendMessage(CoopProtocol.ReadyRequestPayload());
+        }
+
+        /// <summary>
+        /// Reports that the local run finished. No-op unless a round is active and the local player
+        /// has not already reported. The service deactivates once both peers have reported.
+        /// </summary>
+        public void SendGameplayComplete(byte outcome)
+        {
+            if (disposed || !IsActive || LocalPlayerCompleted || outcome > CoopProtocol.GAMEPLAY_OUTCOME_EXITED)
+                return;
+
+            LocalPlayerCompleted = true;
+
+            if (PeerPlayerCompleted)
+                deactivate();
+            else
+                StateChanged?.Invoke();
+
+            session.SendMessage(CoopProtocol.GameplayCompletePayload(outcome));
+        }
+
+        /// <summary>
+        /// Resets the round's ready state (both players must re-confirm readiness) while keeping the
+        /// round active. Used when gameplay restarts from the pause menu: the fresh player instances
+        /// re-run the ready handshake instead of trusting stale readiness from the previous run.
+        /// </summary>
+        public void ResetRoundReadyState()
+        {
+            if (disposed || !IsActive)
+                return;
+
+            if (!LocalPlayerReady && !PeerPlayerReady)
+                return;
+
+            // Note: deliberately no StateChanged here — that event drives the completion gating in
+            // Player (it would otherwise report a spurious EXITED/FAILED completion mid-round). The
+            // fresh handshake is driven by the new ready packets instead.
+            LocalPlayerReady = false;
+            PeerPlayerReady = false;
+        }
+
+        /// <summary>
+        /// Broadcasts a playback control request (pause / resume / restart / exit). Either player may
+        /// send; the peer applies it via <see cref="PlaybackControlReceived"/>.
+        /// </summary>
+        public bool BroadcastPlaybackControl(byte control, double timestampMs)
+        {
+            if (disposed || !IsActive || control > CoopProtocol.PLAYBACK_EXIT)
+                return false;
+
+            return session.SendMessage(CoopProtocol.PlaybackControlPayload(control, timestampMs));
+        }
+
+        /// <summary>Sends a throttled score/HUD snapshot. Values are validated before transmission.</summary>
+        public void SendScoreSnapshot(long totalScore, double health)
+        {
+            if (disposed || !IsActive || double.IsNaN(health) || double.IsInfinity(health) || health < 0)
+                return;
+
+            session.SendMessage(CoopProtocol.ScoreUpdatePayload(totalScore, health));
+        }
+
+        /// <summary>
+        /// Routes an incoming relay message into the gameplay-sync protocol. Public so tests (and the
+        /// session) can feed raw packets directly. Raises the corresponding events on the caller's
+        /// thread — callers are responsible for update-thread dispatch.
+        /// </summary>
+        public void ProcessIncomingMessage(byte[] data)
+        {
+            if (disposed)
+                return;
+
+            if (CoopProtocol.TryParseGameplayStart(data, out int beatmapOnlineId, out string beatmapHash))
+            {
+                resetRoundState();
+                GameplayStartReceived?.Invoke(beatmapOnlineId, beatmapHash);
+                return;
+            }
+
+            if (CoopProtocol.TryParseGameplayReady(data))
+            {
+                if (!PeerPlayerReady)
+                {
+                    PeerPlayerReady = true;
+                    Logger.Log("Peersu!: peer ready confirmation received.");
+                    StateChanged?.Invoke();
+                }
+
+                PeerReadyReceived?.Invoke();
+                return;
+            }
+
+            // Ready recovery: the peer is still waiting for our ready confirmation. If we already
+            // sent it (the original packet may have been lost), resend it now.
+            if (CoopProtocol.TryParseReadyRequest(data))
+            {
+                if (LocalPlayerReady && IsActive)
+                {
+                    session.SendMessage(CoopProtocol.GameplayReadyPayload());
+                    Logger.Log("Peersu!: peer requested ready; resent our ready confirmation.");
+                }
+
+                return;
+            }
+
+            if (CoopProtocol.TryParseGameplayComplete(data, out byte outcome))
+            {
+                if (!PeerPlayerCompleted)
+                {
+                    PeerPlayerCompleted = true;
+
+                    if (LocalPlayerCompleted)
+                        deactivate();
+                    else
+                        StateChanged?.Invoke();
+                }
+
+                GameplayCompleteReceived?.Invoke(outcome);
+                return;
+            }
+
+            if (CoopProtocol.TryParsePlaybackControl(data, out byte control, out double timestampMs))
+            {
+                PlaybackControlReceived?.Invoke(control, timestampMs);
+                return;
+            }
+
+            if (CoopProtocol.TryParseScoreUpdate(data, out long totalScore, out double health))
+            {
+                PeerTotalScore = totalScore;
+                PeerHealth = health;
+                ScoreSnapshotReceived?.Invoke(totalScore, health);
+            }
+        }
+
+        private void onPeerDisconnected()
+        {
+            if (disposed || !IsActive)
+                return;
+
+            deactivate();
+        }
+
+        private void resetRoundState()
+        {
+            IsActive = true;
+            LocalPlayerReady = false;
+            PeerPlayerReady = false;
+            LocalPlayerCompleted = false;
+            PeerPlayerCompleted = false;
+            PeerTotalScore = 0;
+            PeerHealth = 0;
+            StateChanged?.Invoke();
+        }
+
+        private void deactivate()
+        {
+            IsActive = false;
+            LocalPlayerReady = false;
+            PeerPlayerReady = false;
+            LocalPlayerCompleted = false;
+            PeerPlayerCompleted = false;
+            PeerTotalScore = 0;
+            PeerHealth = 0;
+            StateChanged?.Invoke();
+        }
+
+        public void Dispose()
+        {
+            if (disposed)
+                return;
+
+            disposed = true;
+
+            session.MessageReceived -= ProcessIncomingMessage;
+            session.PeerDisconnected -= onPeerDisconnected;
+        }
+    }
+}

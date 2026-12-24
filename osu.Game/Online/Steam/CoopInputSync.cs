@@ -1,0 +1,290 @@
+// Copyright (c) ppy Pty Ltd. See the LICENCE file in the repository root for full licence text.
+
+#nullable disable
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using osuTK;
+using Steamworks;
+using Steamworks.Data;
+
+namespace osu.Game.Online.Steam
+{
+    public static partial class CoopProtocol
+    {
+        /// <summary>
+        /// Cursor position message. Carries the Aim player's cursor in gamefield coordinates (the canonical
+        /// resolution-independent hitobject space — the same space replay frames are recorded in), so the
+        /// position maps 1:1 onto the peer's playfield regardless of window size.
+        /// Wire format: <c>[id][float x][float y]</c> (9 bytes exactly).
+        /// </summary>
+        public const byte MSG_CURSOR_MOVE = 0x04;
+
+        /// <summary>
+        /// Single tap press/release. Wire format: <c>[id][int actionCode][byte pressed]</c> (6 bytes exactly).
+        /// </summary>
+        public const byte MSG_TAP = 0x05;
+
+        /// <summary>
+        /// Periodic/resync input state snapshot: the sender's cursor position plus the set of action codes
+        /// currently held down, so a receiver that missed edge events can converge.
+        /// Wire format: <c>[id][byte hasCursor][(float x)(float y)]? [int count](int code)*</c>, count capped at
+        /// <see cref="MAX_TRACKED_PRESSED_ACTIONS"/>.
+        /// </summary>
+        public const byte MSG_INPUT_STATE = 0x06;
+
+        /// <summary>Maximum number of concurrently-held action codes accepted in an input-state snapshot.</summary>
+        public const int MAX_TRACKED_PRESSED_ACTIONS = 8;
+
+        // Ruleset-independent tap action codes. Gameplay bridges map these onto their ruleset's action enum
+        // (osu! maps 0→LeftButton, 1→RightButton, 2→Smoke).
+        public const int ACTION_LEFT_BUTTON = 0;
+        public const int ACTION_RIGHT_BUTTON = 1;
+        public const int ACTION_SMOKE = 2;
+
+        public static byte[] CursorMovePayload(Vector2 gamefieldPosition)
+        {
+            using var writer = new BinaryWriter(new MemoryStream(9));
+            writer.Write(MSG_CURSOR_MOVE);
+            writer.Write(gamefieldPosition.X);
+            writer.Write(gamefieldPosition.Y);
+            writer.Flush();
+
+            return ((MemoryStream)writer.BaseStream).ToArray();
+        }
+
+        public static bool TryParseCursorMove(byte[] data, out Vector2 gamefieldPosition)
+        {
+            gamefieldPosition = Vector2.Zero;
+
+            if (data == null || data.Length != 9 || data[0] != MSG_CURSOR_MOVE)
+                return false;
+
+            using var reader = new BinaryReader(new MemoryStream(data));
+            reader.ReadByte(); // id (already validated)
+            float x = reader.ReadSingle();
+            float y = reader.ReadSingle();
+
+            if (float.IsNaN(x) || float.IsNaN(y) || float.IsInfinity(x) || float.IsInfinity(y))
+                return false;
+
+            gamefieldPosition = new Vector2(x, y);
+            return true;
+        }
+
+        public static byte[] TapPayload(int actionCode, bool pressed)
+        {
+            using var writer = new BinaryWriter(new MemoryStream(6));
+            writer.Write(MSG_TAP);
+            writer.Write(actionCode);
+            writer.Write((byte)(pressed ? 1 : 0));
+            writer.Flush();
+
+            return ((MemoryStream)writer.BaseStream).ToArray();
+        }
+
+        public static bool TryParseTap(byte[] data, out int actionCode, out bool pressed)
+        {
+            actionCode = -1;
+            pressed = false;
+
+            if (data == null || data.Length != 6 || data[0] != MSG_TAP)
+                return false;
+
+            using var reader = new BinaryReader(new MemoryStream(data));
+            reader.ReadByte(); // id (already validated)
+            actionCode = reader.ReadInt32();
+            byte pressedByte = reader.ReadByte();
+
+            if (pressedByte > 1 || actionCode < 0)
+                return false;
+
+            pressed = pressedByte == 1;
+            return true;
+        }
+
+        public static byte[] InputStatePayload(Vector2? cursorPosition, IReadOnlyList<int> pressedActionCodes)
+        {
+            // worst-case sizing is fine; BinaryWriter over MemoryStream grows as needed.
+            using var writer = new BinaryWriter(new MemoryStream());
+            writer.Write(MSG_INPUT_STATE);
+            writer.Write(cursorPosition.HasValue ? (byte)1 : (byte)0);
+
+            if (cursorPosition.HasValue)
+            {
+                writer.Write(cursorPosition.Value.X);
+                writer.Write(cursorPosition.Value.Y);
+            }
+
+            int count = Math.Min(pressedActionCodes?.Count ?? 0, MAX_TRACKED_PRESSED_ACTIONS);
+            writer.Write(count);
+
+            for (int i = 0; i < count; i++)
+                writer.Write(pressedActionCodes[i]);
+
+            writer.Flush();
+
+            return ((MemoryStream)writer.BaseStream).ToArray();
+        }
+
+        public static bool TryParseInputState(byte[] data, out Vector2? cursorPosition, out List<int> pressedActionCodes)
+        {
+            cursorPosition = null;
+            pressedActionCodes = new List<int>();
+
+            if (data == null || data.Length < 3 || data[0] != MSG_INPUT_STATE)
+                return false;
+
+            try
+            {
+                using var reader = new BinaryReader(new MemoryStream(data));
+                reader.ReadByte(); // id (already validated)
+
+                byte hasCursor = reader.ReadByte();
+                if (hasCursor > 1)
+                    return false;
+
+                if (hasCursor == 1)
+                {
+                    float x = reader.ReadSingle();
+                    float y = reader.ReadSingle();
+
+                    if (float.IsNaN(x) || float.IsNaN(y) || float.IsInfinity(x) || float.IsInfinity(y))
+                        return false;
+
+                    cursorPosition = new Vector2(x, y);
+                }
+
+                int count = reader.ReadInt32();
+                if (count < 0 || count > MAX_TRACKED_PRESSED_ACTIONS)
+                    return false;
+
+                if (data.Length < reader.BaseStream.Position + count * 4)
+                    return false;
+
+                for (int i = 0; i < count; i++)
+                {
+                    int code = reader.ReadInt32();
+                    if (code < 0)
+                        return false;
+
+                    pressedActionCodes.Add(code);
+                }
+            }
+            catch (EndOfStreamException)
+            {
+                return false;
+            }
+
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Real-time gameplay input streaming between the two co-op peers.
+    /// Role gating (strict separation): only the <see cref="CoopRole.Aim"/> peer streams cursor moves and
+    /// only the <see cref="CoopRole.Tap"/> peer streams tap edges; each client applies the peer's input onto
+    /// its local playfield, so both players see the combined cursor + taps. Incoming events fire on the
+    /// update thread (inherited from <see cref="SteamP2PSession"/>).
+    /// </summary>
+    public class CoopInputSync : IDisposable
+    {
+        /// <summary>Raised on the update thread with the peer's cursor position in gamefield coordinates.</summary>
+        public event Action<Vector2> PeerCursorMoved;
+
+        /// <summary>Raised on the update thread when the peer presses/releases a gameplay action.</summary>
+        public event Action<int, bool> PeerTap;
+
+        /// <summary>Raised on the update thread with a full input-state snapshot from the peer (gamefield cursor + held actions).</summary>
+        public event Action<Vector2?, IReadOnlyList<int>> PeerInputState;
+
+        private readonly SteamP2PSession session;
+        private bool disposed;
+
+        public CoopInputSync(SteamP2PSession session)
+        {
+            ArgumentNullException.ThrowIfNull(session);
+
+            this.session = session;
+
+            session.MessageReceived += ProcessIncomingMessage;
+        }
+
+        /// <summary>Whether a relay peer is connected and input streaming is meaningful.</summary>
+        public bool IsActive => session.State.Value == SteamSessionState.Connected;
+
+        /// <summary>
+        /// Whether this peer is allowed to stream cursor moves (true only while connected and holding the Aim role).
+        /// </summary>
+        public bool IsCursorSender => IsActive && session.LocalRole.Value == CoopRole.Aim;
+
+        /// <summary>
+        /// Whether this peer is allowed to stream tap edges (true when connected and holding the Tap role).
+        /// </summary>
+        public bool IsTapSender => IsActive && session.LocalRole.Value == CoopRole.Tap;
+
+        /// <summary>
+        /// Streams a cursor position (gamefield coordinates) to the peer. Only the Aim-role peer sends cursor
+        /// data; returns false otherwise or when no peer is connected.
+        /// </summary>
+        public bool SendCursorMove(Vector2 gamefieldPosition)
+        {
+            if (disposed || !IsCursorSender)
+                return false;
+
+            return session.SendMessage(CoopProtocol.CursorMovePayload(gamefieldPosition), SendType.NoDelay);
+        }
+
+        /// <summary>
+        /// Streams a single tap edge (press or release) to the peer. Only the Tap-role peer sends taps;
+        /// returns false otherwise or when no peer is connected.
+        /// </summary>
+        public bool SendTap(int actionCode, bool pressed)
+        {
+            if (disposed || !IsTapSender)
+                return false;
+
+            return session.SendMessage(CoopProtocol.TapPayload(actionCode, pressed), SendType.NoNagle);
+        }
+
+        /// <summary>
+        /// Streams a full input-state snapshot (cursor + currently held actions) for resync. Returns false
+        /// when no peer is connected.
+        /// </summary>
+        public bool SendInputState(Vector2? cursorPosition, IReadOnlyList<int> pressedActionCodes)
+        {
+            if (disposed || !IsActive)
+                return false;
+
+            return session.SendMessage(CoopProtocol.InputStatePayload(cursorPosition, pressedActionCodes));
+        }
+
+        /// <summary>
+        /// Processes a raw relay message from the peer, dispatching cursor/tap/input-state events as parsed.
+        /// Public so headless tests can simulate peer messages without a live Steam connection.
+        /// </summary>
+        public void ProcessIncomingMessage(byte[] data)
+        {
+            if (disposed)
+                return;
+
+            if (CoopProtocol.TryParseCursorMove(data, out Vector2 cursorPosition))
+                PeerCursorMoved?.Invoke(cursorPosition);
+            else if (CoopProtocol.TryParseTap(data, out int actionCode, out bool pressed))
+                PeerTap?.Invoke(actionCode, pressed);
+            else if (CoopProtocol.TryParseInputState(data, out Vector2? stateCursor, out List<int> heldActions))
+                PeerInputState?.Invoke(stateCursor, heldActions);
+        }
+
+        public void Dispose()
+        {
+            if (disposed)
+                return;
+
+            disposed = true;
+
+            session.MessageReceived -= ProcessIncomingMessage;
+        }
+    }
+}

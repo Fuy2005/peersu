@@ -1,0 +1,849 @@
+// Copyright (c) ppy Pty Ltd <contact@ppy.ltd>. Licensed under the MIT Licence.
+// See the LICENCE file in the repository root for full licence text.
+
+#nullable disable
+
+using System;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using osu.Framework.Bindables;
+using osu.Framework.Development;
+using osu.Framework.Logging;
+using osu.Framework.Threading;
+using Steamworks;
+using Steamworks.Data;
+
+namespace osu.Game.Online.Steam
+{
+    /// <summary>
+    /// Overall state of the Peersu! peer-to-peer session.
+    /// </summary>
+    public enum SteamSessionState
+    {
+        /// <summary>Steam is unavailable (Steam not running, offline mode). No P2P functionality.</summary>
+        Unavailable,
+
+        /// <summary>Steam is ready but this player is neither hosting nor joined.</summary>
+        Idle,
+
+        /// <summary>Creating or joining a lobby / establishing a relay connection.</summary>
+        Connecting,
+
+        /// <summary>This player is hosting: a lobby exists and a relay socket is listening, waiting for the peer.</summary>
+        Hosting,
+
+        /// <summary>A relay connection to the peer is established; gameplay/session traffic can flow.</summary>
+        Connected,
+    }
+
+    /// <summary>
+    /// Manages the 2-player Peersu! Steamworks peer-to-peer session:
+    /// <list type="bullet">
+    /// <item><description>lobby creation/joining via <see cref="SteamMatchmaking"/> (the lobby ID doubles as the shareable room code),</description></item>
+    /// <item><description>Steam Datagram Relay networking via <see cref="SteamNetworkingSockets"/> (<see cref="SteamNetworkingSockets.CreateRelaySocket{T}"/> for the host, <see cref="SteamNetworkingSockets.ConnectRelay{T}"/> for the client),</description></item>
+    /// <item><description>marshalling of every Steam callback/packet onto the osu!framework update thread.</description></item>
+    /// </list>
+    /// All public members are safe to call from any thread; state changes are always delivered on the update thread.
+    /// </summary>
+    public class SteamP2PSession : IDisposable
+    {
+        /// <summary>
+        /// Identifier used for the Steam Datagram Relay socket. Both peers must agree on this value;
+        /// it is an arbitrary logical port, not a real network port (no port-forwarding required).
+        /// </summary>
+        public const int RELAY_PORT = 48000;
+
+        /// <summary>
+        /// When true (environment variable <c>PEERSU_LOOPBACK=1</c>, auto-set alongside
+        /// <c>--peersu-autotest</c>), the session transports messages over a single-machine loopback TCP
+        /// channel (<see cref="PeersuLoopbackChannel"/>) instead of Steam Datagram Relay. This exists because
+        /// Steam refuses relay connections whose target identity is the caller's own Steam ID, and the
+        /// two-window autotest runs both peers under one account. The public API, bindables and events are
+        /// identical to the relay path, so no consumer changes.
+        /// </summary>
+        public static bool LoopbackEnabled =>
+            string.Equals(Environment.GetEnvironmentVariable("PEERSU_LOOPBACK"), "1", StringComparison.Ordinal);
+
+        /// <summary>
+        /// The loopback TCP port the session's channel is bound to (host side) — published to the room code
+        /// file so the client can connect. <c>0</c> when loopback is disabled or no channel is active.
+        /// </summary>
+        public int LoopbackPort => loopback?.Port ?? 0;
+
+        /// <summary>Lobby data key under which the host advertises its Steam ID to joining clients.</summary>
+        internal const string HOST_STEAM_ID_KEY = "peersu_host_steam_id";
+
+        /// <summary>Lobby data key under which the host advertises the relay port.</summary>
+        internal const string RELAY_PORT_KEY = "peersu_relay_port";
+
+        /// <summary>
+        /// The single active session instance. Steam instantiates the relay manager types itself (parameterless
+        /// constructors required), so they locate the session through this hook.
+        /// </summary>
+        internal static SteamP2PSession Current { get; private set; }
+
+        /// <summary>Current session state. Always updated on the update thread.</summary>
+        public readonly Bindable<SteamSessionState> State = new Bindable<SteamSessionState>(SteamSessionState.Unavailable);
+
+        /// <summary>The room code (lobby ID) currently hosted or joined. Empty when idle.</summary>
+        public readonly Bindable<string> RoomCode = new Bindable<string>(string.Empty);
+
+        /// <summary>Number of connected remote peers (0 or 1).</summary>
+        public readonly Bindable<int> PeerCount = new Bindable<int>(0);
+
+        /// <summary>
+        /// This player's current co-op role (Aim drives the cursor, Tap drives clicks). Assigned
+        /// deterministically on peer connect (host = Aim, client = Tap); defaults to Aim while idle.
+        /// </summary>
+        public readonly Bindable<CoopRole> LocalRole = new Bindable<CoopRole>(CoopRole.Aim);
+
+        /// <summary>The peer's current co-op role. Always the inverse of <see cref="LocalRole"/> while connected.</summary>
+        public readonly Bindable<CoopRole> PeerRole = new Bindable<CoopRole>(CoopRole.Tap);
+
+        private bool isHost;
+
+        /// <summary>
+        /// Whether this player created the lobby (song-select authority, ready-handshake initiator).
+        /// True from lobby creation until leaving/disposing.
+        /// </summary>
+        public bool IsHost => isHost;
+
+        /// <summary>Raised on the update thread when a complete message arrives from the peer.</summary>
+        public event Action<byte[]> MessageReceived;
+
+        /// <summary>Raised on the update thread when the relay connection to the peer is established.</summary>
+        public event Action PeerConnected;
+
+        /// <summary>Raised on the update thread when the relay connection to the peer is lost.</summary>
+        public event Action PeerDisconnected;
+
+        private readonly Scheduler updateScheduler;
+
+        private Lobby currentLobby;
+        private bool hasLobby;
+        private bool expectingJoin;
+        private string pendingJoinRoomCode = string.Empty;
+        private Connection activeConnection;
+        private bool hasActiveConnection;
+
+        /// <summary>
+        /// The host's relay socket manager. Steam only delivers incoming packets when the application
+        /// calls <c>Receive()</c> on it, so <see cref="PumpMessages"/> drains this every frame.
+        /// Null while not hosting.
+        /// </summary>
+        private PeersuHostRelaySocketManager hostRelaySocketManager;
+
+        /// <summary>
+        /// The client's relay connection manager (also drained by <see cref="PumpMessages"/>).
+        /// Null while not connected as a client.
+        /// </summary>
+        private PeersuClientRelayConnectionManager clientRelayConnectionManager;
+
+        /// <summary>Set once the relay receive pump has thrown, so the failure is logged only once.</summary>
+        private bool relayPumpFailureLogged;
+
+        /// <summary>Set once the first relay message of the current connection has been received and logged.</summary>
+        private bool relayFirstMessageLogged;
+
+        private PeersuLoopbackChannel loopback;
+        private bool loopbackConnected;
+        private bool disposed;
+
+        public SteamP2PSession(Scheduler updateScheduler)
+        {
+            this.updateScheduler = updateScheduler;
+            Current = this;
+        }
+
+        /// <summary>
+        /// Subscribe to Steam matchmaking/connection events. Only effective when the Steam client is valid;
+        /// otherwise the state is set to <see cref="SteamSessionState.Unavailable"/> and nothing is subscribed.
+        /// </summary>
+        public bool Initialise()
+        {
+            if (LoopbackEnabled)
+            {
+                // loopback autotest mode: no Steam networking involved; the peer is reached over a local
+                // channel (see PeersuLoopbackChannel). Steam presence is irrelevant here.
+                State.Value = SteamSessionState.Idle;
+                return true;
+            }
+
+            if (!SteamClient.IsValid)
+            {
+                State.Value = SteamSessionState.Unavailable;
+                return false;
+            }
+
+            State.Value = SteamSessionState.Idle;
+
+            SteamMatchmaking.OnLobbyCreated += onLobbyCreated;
+            SteamMatchmaking.OnLobbyEntered += onLobbyEntered;
+            SteamMatchmaking.OnLobbyMemberJoined += onLobbyMemberJoined;
+            SteamMatchmaking.OnLobbyMemberLeave += onLobbyMemberLeave;
+            SteamNetworkingSockets.OnConnectionStatusChanged += onConnectionStatusChanged;
+            return true;
+        }
+
+        /// <summary>
+        /// Host a new session: create a lobby (whose ID becomes the shareable room code), advertise the host
+        /// Steam ID through lobby data, and open a Steam Datagram Relay socket for the peer to connect to.
+        /// </summary>
+        public void Host()
+        {
+            if (disposed || State.Value != SteamSessionState.Idle)
+                return;
+
+            if (LoopbackEnabled)
+            {
+                HostLoopback();
+                return;
+            }
+
+            State.Value = SteamSessionState.Connecting;
+
+            // the lobby itself arrives via the OnLobbyCreated event (see onLobbyCreated);
+            // the task is only observed here to surface hard failures.
+            Task.Run(() => SteamMatchmaking.CreateLobbyAsync(2)).ContinueWith(t =>
+            {
+                if (t.Exception != null)
+                {
+                    Logger.Log($"Peersu!: lobby creation failed. {t.Exception.GetBaseException()}");
+                    RunOnUpdateThread(() =>
+                    {
+                        if (!disposed && State.Value == SteamSessionState.Connecting)
+                            State.Value = SteamSessionState.Idle;
+                    });
+                }
+            }, TaskScheduler.Default);
+        }
+
+        /// <summary>
+        /// Loopback-mode hosting: opens the local listener (ephemeral port) and marks the session as hosting
+        /// with a synthetic room code. The bound port is published to the room file for the client
+        /// (see <see cref="LoopbackPort"/>). No Steam matchmaking is involved.
+        /// </summary>
+        private void HostLoopback()
+        {
+            try
+            {
+                loopback = PeersuLoopbackChannel.CreateHost(0);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"Peersu!: loopback host channel failed to start. {ex.Message}");
+                return;
+            }
+
+            loopback.OnConnected += onLoopbackConnected;
+            loopback.OnDisconnected += onLoopbackDisconnected;
+            loopback.OnMessage += HandleLoopbackMessage;
+
+            isHost = true;
+            State.Value = SteamSessionState.Hosting;
+
+            // synthetic room code: identifies the session in the room file; the real transport is the bound port.
+            RoomCode.Value = $"loopback-{loopback.Port}";
+
+            Logger.Log($"Peersu!: loopback host listening on port {loopback.Port}.");
+        }
+
+        /// <summary>
+        /// Join an existing session by room code (the host's lobby ID). Reads the host's Steam ID from lobby
+        /// data and connects to its relay socket via <see cref="SteamNetworkingSockets.ConnectRelay{T}"/>.
+        /// </summary>
+        public void Join(string roomCode)
+        {
+            if (disposed || State.Value != SteamSessionState.Idle)
+                return;
+
+            if (LoopbackEnabled)
+            {
+                Logger.Log("Peersu!: lobby joining is unavailable in loopback autotest mode; use ConnectLoopback.");
+                return;
+            }
+
+            string trimmedCode = roomCode?.Trim() ?? string.Empty;
+
+            if (!ulong.TryParse(trimmedCode, out ulong lobbyId) || lobbyId == 0)
+            {
+                Logger.Log($"Peersu!: \"{roomCode}\" is not a valid room code.");
+                return;
+            }
+
+            State.Value = SteamSessionState.Connecting;
+            expectingJoin = true;
+            pendingJoinRoomCode = trimmedCode;
+
+            // the lobby itself arrives via the OnLobbyEntered event (see onLobbyEntered);
+            // the task is only observed here to surface hard failures.
+            Task.Run(() => SteamMatchmaking.JoinLobbyAsync((SteamId)lobbyId)).ContinueWith(t =>
+            {
+                if (t.Exception != null)
+                {
+                    Logger.Log($"Peersu!: joining lobby {lobbyId} failed. {t.Exception.GetBaseException()}");
+                    RunOnUpdateThread(() =>
+                    {
+                        if (!disposed && State.Value == SteamSessionState.Connecting)
+                        {
+                            expectingJoin = false;
+                            State.Value = SteamSessionState.Idle;
+                        }
+                    });
+                }
+            }, TaskScheduler.Default);
+        }
+
+        /// <summary>
+        /// Connects to a host's relay socket directly by its Steam ID, without joining a lobby.
+        /// Needed when both peers run under the same Steam account (Steam treats joining one's own
+        /// lobby as a no-op, so <see cref="SteamMatchmaking.OnLobbyEntered"/> never fires); the relay connection itself
+        /// does not require lobby membership.
+        /// </summary>
+        public void ConnectToHost(ulong hostSteamId)
+        {
+            if (disposed || State.Value != SteamSessionState.Idle)
+                return;
+
+            if (LoopbackEnabled)
+            {
+                Logger.Log("Peersu!: relay connecting is unavailable in loopback autotest mode; use ConnectLoopback.");
+                return;
+            }
+
+            if (hostSteamId == 0)
+            {
+                Logger.Log("Peersu!: cannot connect — invalid host Steam ID.");
+                return;
+            }
+
+            State.Value = SteamSessionState.Connecting;
+
+            Logger.Log($"Peersu!: connecting to relay at host {hostSteamId} (no lobby join).");
+
+            try
+            {
+                // keep the manager so PumpMessages can drain incoming relay packets from it.
+                clientRelayConnectionManager = SteamNetworkingSockets.ConnectRelay<PeersuClientRelayConnectionManager>((SteamId)hostSteamId, RELAY_PORT);
+            }
+            catch (Exception ex)
+            {
+                // Steam rejects relay connections to one's own identity (and other transport failures surface
+                // here too). Recover to Idle instead of letting the exception crash the game thread.
+                Logger.Log($"Peersu!: relay connect to {hostSteamId} failed. {ex.Message}");
+
+                if (!disposed && State.Value == SteamSessionState.Connecting)
+                    State.Value = SteamSessionState.Idle;
+            }
+        }
+
+        /// <summary>
+        /// Loopback autotest mode: connects to the host's local loopback channel on <paramref name="port"/>.
+        /// No-op unless <see cref="LoopbackEnabled"/>. The channel retries the connection briefly in the
+        /// background; <see cref="State"/> transitions to <see cref="SteamSessionState.Connected"/> once up.
+        /// </summary>
+        public void ConnectLoopback(int port)
+        {
+            if (disposed || !LoopbackEnabled || State.Value != SteamSessionState.Idle)
+                return;
+
+            if (port <= 0)
+            {
+                Logger.Log("Peersu!: loopback connect failed — invalid port.");
+                return;
+            }
+
+            State.Value = SteamSessionState.Connecting;
+
+            Logger.Log($"Peersu!: connecting to loopback channel on port {port}.");
+
+            try
+            {
+                loopback = PeersuLoopbackChannel.CreateClient(port);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"Peersu!: loopback client channel failed to start. {ex.Message}");
+
+                if (!disposed && State.Value == SteamSessionState.Connecting)
+                    State.Value = SteamSessionState.Idle;
+
+                return;
+            }
+
+            loopback.OnConnected += onLoopbackConnected;
+            loopback.OnDisconnected += onLoopbackDisconnected;
+            loopback.OnMessage += HandleLoopbackMessage;
+        }
+
+        /// <summary>Leave the current lobby and close any active relay connection, returning to idle.</summary>
+        public void Leave()
+        {
+            if (disposed)
+                return;
+
+            RunOnUpdateThread(() =>
+            {
+                if (LoopbackEnabled)
+                {
+                    loopback?.Dispose();
+                    loopback = null;
+                    loopbackConnected = false;
+                    isHost = false;
+                    RoomCode.Value = string.Empty;
+                    PeerCount.Value = 0;
+                    State.Value = SteamSessionState.Idle;
+                    return;
+                }
+
+                if (hasLobby)
+                    LeaveCore();
+
+                RoomCode.Value = string.Empty;
+                PeerCount.Value = 0;
+                State.Value = SteamClient.IsValid ? SteamSessionState.Idle : SteamSessionState.Unavailable;
+            });
+        }
+
+        /// <summary>
+        /// Send a message to the connected peer over the relay connection. Only valid when
+        /// <see cref="SteamSessionState.Connected"/>; returns whether the send succeeded.
+        /// </summary>
+        public bool SendMessage(byte[] data, SendType sendType = SendType.Reliable)
+        {
+            if (disposed || data == null || data.Length == 0)
+                return false;
+
+            if (LoopbackEnabled)
+            {
+                if (loopback == null || !loopbackConnected)
+                    return false;
+
+                return loopback.Send(data);
+            }
+
+            if (!hasActiveConnection)
+                return false;
+
+            Result result = activeConnection.SendMessage(data, sendType);
+
+            if (result != Result.OK)
+            {
+                byte messageType = data.Length > 0 ? data[0] : (byte)0;
+                Logger.Log($"Peersu!: relay send failed with {result} ({data.Length} bytes, message type 0x{messageType:X2}).");
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Whether a co-op session is active — i.e. a peer is actually connected. The Aim/Tap role switch
+        /// is only visible and clickable in this state; while disconnected the game plays normally.
+        /// </summary>
+        public bool IsCoopSessionActive => State.Value == SteamSessionState.Connected;
+
+        /// <summary>
+        /// Swaps the local Aim/Tap role and notifies the peer so both switches stay inverse mirrors.
+        /// No-op when no co-op session is active.
+        /// </summary>
+        public void SwitchRole()
+        {
+            if (disposed || !IsCoopSessionActive)
+                return;
+
+            SetRole(CoopProtocol.Opposite(LocalRole.Value));
+        }
+
+        private void SetRole(CoopRole role)
+        {
+            LocalRole.Value = role;
+            SendMessage(CoopProtocol.RoleChangePayload(role));
+        }
+
+        /// <summary>
+        /// Deterministically assigns roles the moment a peer connection becomes active: the host takes
+        /// Aim and the joining client takes Tap, so both switches start as inverse mirrors without any
+        /// handshake packet (both sides compute the same result independently). Runs on the update thread
+        /// before <see cref="PeerConnected"/> fires; supersedes any role toggled while waiting.
+        /// </summary>
+        private void assignInitialRoles()
+        {
+            LocalRole.Value = isHost ? CoopRole.Aim : CoopRole.Tap;
+            PeerRole.Value = CoopProtocol.Opposite(LocalRole.Value);
+
+            Logger.Log($"Peersu!: co-op roles assigned — this player is {(isHost ? "Aim" : "Tap")}, peer is {(isHost ? "Tap" : "Aim")}.");
+        }
+
+        #region steam callbacks (may arrive on any thread — always marshalled)
+
+        private void onLobbyCreated(Result result, Lobby lobby) => RunOnUpdateThread(() =>
+        {
+            if (disposed || State.Value != SteamSessionState.Connecting)
+                return;
+
+            if (result != Result.OK || !lobby.Id.IsValid)
+            {
+                Logger.Log($"Peersu!: failed to create lobby ({result}).");
+                State.Value = SteamSessionState.Idle;
+                return;
+            }
+
+            currentLobby = lobby;
+            hasLobby = true;
+            isHost = true;
+
+            currentLobby.SetData(HOST_STEAM_ID_KEY, SteamClient.SteamId.ToString());
+            currentLobby.SetData(RELAY_PORT_KEY, RELAY_PORT.ToString());
+
+            // keep the manager so PumpMessages can drain incoming relay packets from it.
+            hostRelaySocketManager = SteamNetworkingSockets.CreateRelaySocket<PeersuHostRelaySocketManager>(RELAY_PORT);
+
+            RoomCode.Value = currentLobby.Id.ToString();
+            PeerCount.Value = Math.Max(0, currentLobby.MemberCount - 1);
+            State.Value = SteamSessionState.Hosting;
+
+            Logger.Log($"Peersu!: hosting lobby {currentLobby.Id} (room code {RoomCode.Value}).");
+        });
+
+        private void onLobbyEntered(Lobby lobby) => RunOnUpdateThread(() =>
+        {
+            // only relevant while actively joining a lobby by room code.
+            if (disposed || !expectingJoin || State.Value != SteamSessionState.Connecting)
+                return;
+
+            expectingJoin = false;
+
+            if (!lobby.Id.IsValid)
+            {
+                Logger.Log("Peersu!: failed to join lobby.");
+                State.Value = SteamSessionState.Idle;
+                return;
+            }
+
+            currentLobby = lobby;
+            hasLobby = true;
+
+            string hostIdValue = currentLobby.Data.FirstOrDefault(kv => kv.Key == HOST_STEAM_ID_KEY).Value;
+
+            if (!ulong.TryParse(hostIdValue, out ulong hostSteamId) || hostSteamId == 0)
+            {
+                Logger.Log("Peersu!: the host is not advertising a Steam ID in the lobby; cannot connect.");
+                LeaveCore();
+                RoomCode.Value = string.Empty;
+                State.Value = SteamSessionState.Idle;
+                return;
+            }
+
+            // keep the manager so PumpMessages can drain incoming relay packets from it.
+            clientRelayConnectionManager = SteamNetworkingSockets.ConnectRelay<PeersuClientRelayConnectionManager>((SteamId)hostSteamId, RELAY_PORT);
+
+            RoomCode.Value = pendingJoinRoomCode;
+            PeerCount.Value = Math.Max(0, currentLobby.MemberCount - 1);
+
+            Logger.Log($"Peersu!: joined lobby {currentLobby.Id}, connecting to relay at host {hostSteamId}.");
+
+            // state transitions to Connected once the relay connection status event fires.
+        });
+
+        private void onLobbyMemberJoined(Lobby lobby, Friend friend) => RunOnUpdateThread(() =>
+        {
+            if (disposed || !IsCurrentLobby(lobby))
+                return;
+
+            PeerCount.Value = Math.Max(0, lobby.MemberCount - 1);
+        });
+
+        private void onLobbyMemberLeave(Lobby lobby, Friend friend) => RunOnUpdateThread(() =>
+        {
+            if (disposed || !IsCurrentLobby(lobby))
+                return;
+
+            PeerCount.Value = Math.Max(0, lobby.MemberCount - 1);
+        });
+
+        private void onConnectionStatusChanged(Connection connection, ConnectionInfo info) => RunOnUpdateThread(() =>
+        {
+            if (disposed)
+                return;
+
+            switch (info.State)
+            {
+                case ConnectionState.Connected:
+                    activeConnection = connection;
+                    hasActiveConnection = true;
+                    relayFirstMessageLogged = false;
+                    assignInitialRoles();
+                    State.Value = SteamSessionState.Connected;
+                    PeerConnected?.Invoke();
+                    break;
+
+                case ConnectionState.ClosedByPeer:
+                case ConnectionState.Dead:
+                case ConnectionState.None:
+                    if (hasActiveConnection)
+                    {
+                        hasActiveConnection = false;
+                        activeConnection = default;
+                        State.Value = hasLobby ? SteamSessionState.Hosting : SteamSessionState.Idle;
+                        PeerDisconnected?.Invoke();
+                    }
+
+                    break;
+            }
+        });
+
+        #endregion
+
+        #region relay message entry points (invoked by the Steam relay managers)
+
+        /// <summary>
+        /// Copies an incoming relay packet and delivers it to <see cref="MessageReceived"/> on the update thread,
+        /// after applying any built-in protocol messages (e.g. role swaps).
+        /// The native buffer is only valid during the callback, so it is copied here synchronously.
+        /// </summary>
+        internal void HandleRelayMessage(IntPtr data, int size)
+        {
+            if (disposed || size <= 0)
+                return;
+
+            if (!relayFirstMessageLogged)
+            {
+                relayFirstMessageLogged = true;
+                Logger.Log($"Peersu!: first relay message received ({size} bytes, message type 0x{Marshal.ReadByte(data):X2}).");
+            }
+
+            var buffer = new byte[size];
+            Marshal.Copy(data, buffer, 0, size);
+
+            RunOnUpdateThread(() =>
+            {
+                if (CoopProtocol.TryParseRoleChange(buffer, out CoopRole peerRole))
+                {
+                    PeerRole.Value = peerRole;
+                    LocalRole.Value = CoopProtocol.Opposite(peerRole);
+                }
+
+                MessageReceived?.Invoke(buffer);
+            });
+        }
+
+        /// <summary>
+        /// Drains pending relay packets on the update thread. Steam only delivers incoming messages when
+        /// the application calls <c>Receive()</c> on the socket/connection manager — without this pump no
+        /// peer message is ever received (roles, song-select state and gameplay sync would all stay dead).
+        /// Safe to call every frame; a no-op while there is no active relay socket (host) or connection
+        /// (client). A failure is logged once instead of spamming the log every frame.
+        /// </summary>
+        public void PumpMessages()
+        {
+            if (disposed)
+                return;
+
+            try
+            {
+                hostRelaySocketManager?.Receive(32);
+
+                if (clientRelayConnectionManager != null && clientRelayConnectionManager.Connected)
+                    clientRelayConnectionManager.Receive(32);
+            }
+            catch (Exception ex)
+            {
+                if (!relayPumpFailureLogged)
+                {
+                    relayPumpFailureLogged = true;
+                    Logger.Log($"Peersu!: relay receive pump failed. {ex.Message}");
+                }
+            }
+        }
+
+        #endregion
+
+        #region loopback entry points (invoked by the loopback channel worker thread — always marshalled)
+
+        /// <summary>
+        /// Loopback transport connected: the peer is up and the co-op session becomes active, mirroring the
+        /// relay path's <see cref="ConnectionState.Connected"/> handling.
+        /// </summary>
+        private void onLoopbackConnected() => RunOnUpdateThread(() =>
+        {
+            if (disposed || loopbackConnected)
+                return;
+
+            loopbackConnected = true;
+            assignInitialRoles();
+            State.Value = SteamSessionState.Connected;
+            PeerCount.Value = 1;
+            PeerConnected?.Invoke();
+
+            Logger.Log("Peersu!: loopback peer connected.");
+        });
+
+        /// <summary>
+        /// Loopback transport dropped (peer exited or connection failed after connect): fall back to
+        /// hosting/idle, mirroring the relay path's closed/dead handling.
+        /// </summary>
+        private void onLoopbackDisconnected() => RunOnUpdateThread(() =>
+        {
+            if (disposed || !loopbackConnected)
+                return;
+
+            loopbackConnected = false;
+            PeerCount.Value = 0;
+            State.Value = isHost ? SteamSessionState.Hosting : SteamSessionState.Idle;
+            PeerDisconnected?.Invoke();
+
+            Logger.Log("Peersu!: loopback peer disconnected.");
+        });
+
+        /// <summary>
+        /// Loopback-mode message entry point: applies built-in protocol messages (role swaps) and delivers
+        /// the payload to <see cref="MessageReceived"/> on the update thread, mirroring
+        /// <see cref="HandleRelayMessage"/>.
+        /// </summary>
+        internal void HandleLoopbackMessage(byte[] buffer)
+        {
+            if (disposed || buffer == null || buffer.Length == 0)
+                return;
+
+            RunOnUpdateThread(() =>
+            {
+                if (CoopProtocol.TryParseRoleChange(buffer, out CoopRole peerRole))
+                {
+                    PeerRole.Value = peerRole;
+                    LocalRole.Value = CoopProtocol.Opposite(peerRole);
+                }
+
+                MessageReceived?.Invoke(buffer);
+            });
+        }
+
+        #endregion
+
+        private bool IsCurrentLobby(Lobby lobby) =>
+            hasLobby && lobby.Id.Value == currentLobby.Id.Value;
+
+        private void LeaveCore()
+        {
+            expectingJoin = false;
+            isHost = false;
+
+            if (hasLobby)
+            {
+                try
+                {
+                    currentLobby.Leave();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"Peersu!: leaving lobby failed. {ex}");
+                }
+
+                currentLobby = default;
+                hasLobby = false;
+            }
+
+            if (hasActiveConnection)
+            {
+                try
+                {
+                    activeConnection.Close();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"Peersu!: closing relay connection failed. {ex}");
+                }
+
+                hasActiveConnection = false;
+                activeConnection = default;
+            }
+
+            // tear the relay managers down so the receive pump stops and a fresh host/join starts clean.
+            if (hostRelaySocketManager != null)
+            {
+                try
+                {
+                    hostRelaySocketManager.Close();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"Peersu!: closing relay socket failed. {ex}");
+                }
+
+                hostRelaySocketManager = null;
+            }
+
+            clientRelayConnectionManager = null;
+            relayFirstMessageLogged = false;
+            relayPumpFailureLogged = false;
+        }
+
+        /// <summary>
+        /// Runs <param name="action"/> on the osu!framework update thread, queueing it through the scheduler
+        /// when currently invoked from a Steam callback thread.
+        /// </summary>
+        private void RunOnUpdateThread(Action action)
+        {
+            if (ThreadSafety.IsUpdateThread)
+                action();
+            else
+                updateScheduler.Add(action);
+        }
+
+        /// <summary>
+        /// Runs <param name="action"/> on the update thread after <param name="delayMs"/> milliseconds.
+        /// No-op once disposed. Used to retry sends the relay rejects while the connection handshake is
+        /// still settling (e.g. the song-select state push right after a peer connects).
+        /// </summary>
+        public void ScheduleDelayed(Action action, double delayMs)
+        {
+            if (disposed || action == null)
+                return;
+
+            updateScheduler.AddDelayed(action, delayMs);
+        }
+
+        public void Dispose()
+        {
+            if (disposed)
+                return;
+
+            disposed = true;
+
+            if (LoopbackEnabled)
+            {
+                // no Steam matchmaking/relay subscriptions were made in loopback mode —
+                // just tear down the local channel.
+                if (loopback != null)
+                {
+                    loopback.OnConnected -= onLoopbackConnected;
+                    loopback.OnDisconnected -= onLoopbackDisconnected;
+                    loopback.OnMessage -= HandleLoopbackMessage;
+                    loopback.Dispose();
+                    loopback = null;
+                }
+
+                if (Current == this)
+                    Current = null;
+
+                return;
+            }
+
+            SteamMatchmaking.OnLobbyCreated -= onLobbyCreated;
+            SteamMatchmaking.OnLobbyEntered -= onLobbyEntered;
+            SteamMatchmaking.OnLobbyMemberJoined -= onLobbyMemberJoined;
+            SteamMatchmaking.OnLobbyMemberLeave -= onLobbyMemberLeave;
+            SteamNetworkingSockets.OnConnectionStatusChanged -= onConnectionStatusChanged;
+
+            LeaveCore();
+
+            // NOTE: deliberately not resetting RoomCode/PeerCount/State here — Dispose runs during
+            // app teardown on a non-update thread, and mutating bindables would drive UI listeners
+            // (e.g. the toolbar role switch) into transform mutations on the wrong thread.
+
+            if (Current == this)
+                Current = null;
+        }
+    }
+}

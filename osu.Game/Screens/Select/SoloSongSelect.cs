@@ -1,0 +1,588 @@
+// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+// See the LICENCE file in the repository root for full licence text.
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using osu.Framework.Allocation;
+using osu.Framework.Audio;
+using osu.Framework.Audio.Sample;
+using osu.Framework.Extensions.LocalisationExtensions;
+using osu.Framework.Graphics.Sprites;
+using osu.Framework.Localisation;
+using osu.Framework.Screens;
+using osu.Game.Beatmaps;
+using osu.Game.Database;
+using osu.Game.Graphics.Carousel;
+using osu.Game.Graphics.UserInterface;
+using osu.Game.Localisation;
+using osu.Game.Online.API;
+using osu.Game.Online.API.Requests.Responses;
+using osu.Game.Online.Steam;
+using osu.Game.Overlays;
+using osu.Game.Overlays.Notifications;
+using osu.Game.Rulesets.Mods;
+using osu.Game.Scoring;
+using osu.Game.Screens.Edit;
+using osu.Game.Screens.Play;
+using osu.Game.Users;
+using osu.Game.Utils;
+using Realms;
+using WebCommonStrings = osu.Game.Resources.Localisation.Web.CommonStrings;
+
+namespace osu.Game.Screens.Select
+{
+    public partial class SoloSongSelect : SongSelect
+    {
+        protected override UserActivity InitialActivity => new UserActivity.ChoosingBeatmap();
+
+        private PlayerLoader? playerLoader;
+        private IReadOnlyList<Mod>? modsAtGameplayStart;
+
+        [Resolved]
+        private BeatmapSetOverlay? beatmapOverlay { get; set; }
+
+        [Resolved]
+        private BeatmapManager beatmaps { get; set; } = null!;
+
+        [Resolved]
+        private IAPIProvider api { get; set; } = null!;
+
+        [Resolved]
+        private INotificationOverlay? notifications { get; set; }
+
+        [Resolved]
+        private IDialogOverlay? dialogOverlay { get; set; }
+
+        [Resolved(canBeNull: true)]
+        private CoopGameplaySync? peersuGameplaySync { get; set; }
+
+        [Resolved]
+        private PeersuBeatmapDownloader peersuBeatmapDownloader { get; set; } = null!;
+
+        [Resolved]
+        private OsuGame? game { get; set; }
+
+        private Sample? sampleConfirmSelection { get; set; }
+
+        [BackgroundDependencyLoader]
+        private void load(AudioManager audio)
+        {
+            sampleConfirmSelection = audio.Samples.Get(@"SongSelect/confirm-selection");
+
+            AddInternal(new SongSelectTouchInputDetector());
+        }
+
+        public override IEnumerable<OsuMenuItem> GetForwardActions(BeatmapInfo beatmap)
+        {
+            yield return new OsuMenuItem(ButtonSystemStrings.Play.ToSentence(), MenuItemType.Highlighted, () => SelectAndRun(beatmap, OnStart)) { Icon = FontAwesome.Solid.Check };
+            yield return new OsuMenuItem(ButtonSystemStrings.Edit.ToSentence(), MenuItemType.Standard, () => Edit(beatmap)) { Icon = FontAwesome.Solid.PencilAlt };
+
+            yield return new OsuMenuItemSpacer();
+
+            if (beatmap.OnlineID > 0)
+            {
+                yield return new OsuMenuItem(LocalisableString.Interpolate($@"{CommonStrings.Details}..."), MenuItemType.Standard, () => beatmapOverlay?.FetchAndShowBeatmap(beatmap.OnlineID));
+
+                if (beatmap.GetOnlineURL(api, Ruleset.Value) is string url)
+                    yield return new OsuMenuItem(CommonStrings.CopyLink, MenuItemType.Standard, () => game?.CopyToClipboard(url));
+
+                yield return new OsuMenuItemSpacer();
+            }
+
+            foreach (var i in CreateCollectionMenuActions(beatmap))
+                yield return i;
+
+            if (beatmap.LastPlayed == null)
+                yield return new OsuMenuItem(SongSelectStrings.MarkAsPlayed, MenuItemType.Standard, () => beatmaps.MarkPlayed(beatmap)) { Icon = FontAwesome.Solid.TimesCircle };
+            else
+                yield return new OsuMenuItem(SongSelectStrings.RemoveFromPlayed, MenuItemType.Standard, () => beatmaps.MarkNotPlayed(beatmap)) { Icon = FontAwesome.Solid.TimesCircle };
+
+            yield return new OsuMenuItem(SongSelectStrings.ClearAllLocalScores, MenuItemType.Destructive, () => dialogOverlay?.Push(new BeatmapClearScoresDialog(beatmap)))
+            {
+                Icon = FontAwesome.Solid.Eraser
+            };
+
+            if (beatmaps.CanHide(beatmap))
+                yield return new OsuMenuItem(WebCommonStrings.ButtonsHide.ToSentence(), MenuItemType.Standard, () => beatmaps.Hide(beatmap));
+        }
+
+        protected override void OnStart()
+        {
+            if (playerLoader != null) return;
+
+            // Peersu!: the host selected a map this client does not own — it is only mirrored online
+            // (preview audio + cover). Gameplay cannot run against the empty preview beatmap, so
+            // acquire the real .osz now (on-demand download policy) and let the client join next round.
+            if (Beatmap.Value is OnlineWorkingBeatmap)
+            {
+                acquirePeersuOnlineBeatmap();
+                return;
+            }
+
+            // Peersu!: flush any debounced selection push first so the client's synced beatmap matches
+            // this map before the start announcement arrives (guards make this a no-op for the client).
+            game?.flushPeersuSelectionPush();
+
+            // Peersu!: the host announces the round so the client begins the same map; both players
+            // then hold their clocks until the ready handshake completes (see Player.StartGameplay).
+            peersuGameplaySync?.BroadcastGameplayStart(Beatmap.Value.BeatmapInfo.OnlineID, Beatmap.Value.BeatmapInfo.MD5Hash);
+
+            modsAtGameplayStart = Mods.Value.Select(m => m.DeepClone()).ToArray();
+
+            // Ctrl+Enter should start map with autoplay enabled.
+            if (GetContainingInputManager()?.CurrentState?.Keyboard.ControlPressed == true)
+            {
+                var autoInstance = getAutoplayMod();
+
+                if (autoInstance == null)
+                {
+                    notifications?.Post(new SimpleNotification
+                    {
+                        Text = NotificationsStrings.NoAutoplayMod
+                    });
+                    return;
+                }
+
+                var mods = Mods.Value.Append(autoInstance).ToArray();
+
+                if (!ModUtils.CheckCompatibleSet(mods, out var invalid))
+                    mods = mods.Except(invalid).Append(autoInstance).ToArray();
+
+                Mods.Value = mods;
+            }
+
+            sampleConfirmSelection?.Play();
+
+            this.Push(playerLoader = new PlayerLoader(createPlayer));
+
+            Player createPlayer()
+            {
+                Player player;
+
+                var replayGeneratingMod = Mods.Value.OfType<ICreateReplayData>().FirstOrDefault();
+
+                if (replayGeneratingMod != null)
+                {
+                    player = new ReplayPlayer(replayGeneratingMod.CreateScoreFromReplayData);
+                }
+                else
+                {
+                    player = new SoloPlayer();
+                }
+
+                return player;
+            }
+        }
+
+        /// <summary>
+        /// Peersu!: acquire the real .osz for an online-preview beatmap the host selected but this
+        /// client does not own. The download pipeline only needs the online set id (title/artist feed
+        /// the download notification); the standard mirror-chain download + import runs from here.
+        /// </summary>
+        private void acquirePeersuOnlineBeatmap()
+        {
+            var beatmapInfo = Beatmap.Value.BeatmapInfo;
+            var setInfo = beatmapInfo.BeatmapSet;
+
+            if (setInfo == null || setInfo.OnlineID <= 0)
+                return;
+
+            peersuBeatmapDownloader.Download(new APIBeatmapSet
+            {
+                OnlineID = setInfo.OnlineID,
+                Title = beatmapInfo.Metadata?.Title ?? string.Empty,
+                Artist = beatmapInfo.Metadata?.Artist ?? string.Empty,
+            });
+
+            notifications?.Post(new SimpleNotification
+            {
+                Text = $@"Downloading ""{beatmapInfo.Metadata?.Title}"" — it isn't installed on this device yet. You'll be able to play it once the download finishes.",
+            });
+        }
+
+        /// <summary>
+        /// Peersu! client-side entry point: starts the globally-synced beatmap. Invoked from OsuGame
+        /// when the host broadcasts a gameplay start while this screen is already the current one.
+        /// </summary>
+        public void StartCoopGameplay()
+        {
+            peersuAutoStarted = true;
+            OnStart();
+        }
+
+        private bool peersuAutoStarted;
+
+        public override void OnEntering(ScreenTransitionEvent e)
+        {
+            base.OnEntering(e);
+
+            // Peersu!: if the host started a round while this screen was not current (e.g. the client
+            // was still on the main menu), auto-start the globally-synced beatmap once, here.
+            if (!peersuAutoStarted && peersuGameplaySync?.IsActive == true)
+            {
+                peersuAutoStarted = true;
+                OnStart();
+            }
+
+            startPeersuViewportStreaming();
+
+            // Peersu!: when mirroring a connected host, drive the carousel from the host's streamed
+            // viewport snapshots instead of the local beatmap database.
+            if (PeersuIsCoopClient)
+                startPeersuClientMirror();
+        }
+
+        public void Edit(BeatmapInfo beatmap)
+        {
+            if (!this.IsCurrentScreen())
+                return;
+
+            SelectAndRun(beatmap, () => this.Push(new EditorLoader()));
+        }
+
+        public override void OnResuming(ScreenTransitionEvent e)
+        {
+            base.OnResuming(e);
+            revertMods();
+        }
+
+        public override bool OnExiting(ScreenExitEvent e)
+        {
+            if (base.OnExiting(e))
+                return true;
+
+            stopPeersuViewportStreaming();
+
+            stopPeersuClientMirror();
+
+            revertMods();
+            return false;
+        }
+
+        private ModAutoplay? getAutoplayMod() => Ruleset.Value.CreateInstance().GetAutoplayMod();
+
+        private void revertMods()
+        {
+            if (playerLoader == null) return;
+
+            Mods.Value = modsAtGameplayStart;
+            playerLoader = null;
+        }
+
+        #region Peersu! client song select mirror
+
+        /// <summary>
+        /// True when this instance is a Peersu! client mirroring a connected host's song select
+        /// (connected but not hosting). The carousel is then driven by the host's streamed viewport
+        /// snapshots rather than the local beatmap database.
+        /// </summary>
+        protected override bool PeersuIsCoopClient
+            => peersuSession?.State.Value == SteamSessionState.Connected && !peersuSession.IsHost;
+
+        private CoopClientCarouselSource? peersuClientSource;
+
+        private void startPeersuClientMirror()
+        {
+            if (peersuClientSource != null)
+                return;
+
+            peersuClientSource = new CoopClientCarouselSource(Ruleset.Value);
+            PeersuCarousel.EnablePeersuCoopClientMode(peersuClientSource);
+
+            peersuSongSelectSync.PeerViewportReceived += onPeersuViewportReceived;
+
+            // Seed with the latest viewport (if one has already arrived) so the mirror renders immediately.
+            if (peersuSongSelectSync.LatestViewport != null)
+                peersuClientSource.ApplySnapshot(peersuSongSelectSync.LatestViewport);
+        }
+
+        private void stopPeersuClientMirror()
+        {
+            if (peersuClientSource == null)
+                return;
+
+            peersuSongSelectSync.PeerViewportReceived -= onPeersuViewportReceived;
+            PeersuCarousel.DisablePeersuCoopClientMode();
+            peersuClientSource = null;
+        }
+
+        private void onPeersuViewportReceived(CoopSongSelectViewport viewport)
+            => peersuClientSource?.ApplySnapshot(viewport);
+
+        #endregion
+
+        #region Peersu! host viewport streaming
+
+        [Resolved]
+        private CoopSongSelectSync peersuSongSelectSync { get; set; } = null!;
+
+        [Resolved]
+        private SteamP2PSession peersuSession { get; set; } = null!;
+
+        [Resolved]
+        private RealmAccess peersuRealm { get; set; } = null!;
+
+        private bool peersuViewportStreaming;
+
+        /// <summary>Minimum interval between viewport pushes (~30 Hz) — mirrors the host's scroll rate
+        /// without flooding the relay.</summary>
+        private const double peersuViewportPushInterval = 33;
+
+        private double nextPeersuViewportPushTime;
+        private double lastPeersuScrollOffset = double.NaN;
+        private int? lastPeersuSelectionIndex;
+        private bool peersuViewportDirty;
+        private long peersuViewportSequenceId;
+
+        private void startPeersuViewportStreaming()
+        {
+            if (peersuViewportStreaming)
+                return;
+
+            peersuViewportStreaming = true;
+            FilterControl.CriteriaChanged += onPeersuFilterCriteriaChanged;
+            peersuViewportDirty = true;
+        }
+
+        private void stopPeersuViewportStreaming()
+        {
+            if (!peersuViewportStreaming)
+                return;
+
+            peersuViewportStreaming = false;
+            FilterControl.CriteriaChanged -= onPeersuFilterCriteriaChanged;
+        }
+
+        protected override void Update()
+        {
+            base.Update();
+
+            if (!peersuViewportStreaming)
+                return;
+
+            var carousel = PeersuCarousel;
+
+            if (carousel == null)
+                return;
+
+            if (carousel.PeersuScrollOffset != lastPeersuScrollOffset || carousel.PeersuSelectionIndex != lastPeersuSelectionIndex)
+                peersuViewportDirty = true;
+
+            if (!peersuViewportDirty || !canStreamPeersuViewport() || Time.Current < nextPeersuViewportPushTime)
+                return;
+
+            lastPeersuScrollOffset = carousel.PeersuScrollOffset;
+            lastPeersuSelectionIndex = carousel.PeersuSelectionIndex;
+            peersuViewportDirty = false;
+            nextPeersuViewportPushTime = Time.Current + peersuViewportPushInterval;
+
+            pushPeersuViewport();
+        }
+
+        private bool canStreamPeersuViewport()
+            => peersuSession?.State.Value == SteamSessionState.Connected && peersuSession.IsHost;
+
+        private void onPeersuFilterCriteriaChanged(FilterCriteria criteria)
+            => peersuViewportDirty = true;
+
+        private void pushPeersuViewport()
+        {
+            var viewport = buildPeersuViewport();
+
+            if (viewport != null)
+                peersuSongSelectSync.PushViewport(viewport);
+        }
+
+        /// <summary>
+        /// Builds the compact viewport snapshot: the carousel items intersecting the visible range
+        /// (plus an off-screen buffer so the mirror can interpolate scroll), the scroll geometry, and
+        /// the filter/sort/group/mod state shown in the mirror's header bars.
+        /// </summary>
+        private CoopSongSelectViewport? buildPeersuViewport()
+        {
+            var carousel = PeersuCarousel;
+
+            if (carousel == null)
+                return null;
+
+            var items = carousel.GetCarouselItems();
+
+            if (items == null)
+                return null;
+
+            double scrollOffset = carousel.PeersuScrollOffset;
+            double viewportHeight = carousel.PeersuViewportHeight;
+
+            // ~4 set-panel heights of off-screen buffer on each side.
+            const double bufferPx = 288;
+
+            var viewport = new CoopSongSelectViewport
+            {
+                SequenceId = ++peersuViewportSequenceId,
+                SelectedIndex = carousel.PeersuSelectionIndex ?? -1,
+                ScrollOffset = scrollOffset,
+                ViewportHeight = viewportHeight,
+                ContentHeight = carousel.PeersuContentHeight,
+                TotalFilteredCount = carousel.MatchedBeatmapsCount,
+                SearchText = FilterControl.PeersuSearchQuery,
+                SortMode = FilterControl.PeersuSortMode.ToString(),
+                GroupMode = FilterControl.PeersuGroupMode.ToString(),
+                Mods = Mods.Value?.Select(m => m.Acronym).ToArray() ?? Array.Empty<string>(),
+            };
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                var item = items[i];
+
+                BeatmapInfo? beatmap = item.Model switch
+                {
+                    GroupedBeatmapSet grouped => getDisplayedBeatmap(grouped.BeatmapSet),
+                    GroupedBeatmap grouped => grouped.Beatmap,
+                    _ => null,
+                };
+
+                if (beatmap == null)
+                    continue;
+
+                double itemTop = item.CarouselYPosition;
+                double itemBottom = itemTop + item.DrawHeight;
+
+                if (itemBottom < scrollOffset - bufferPx || itemTop > scrollOffset + viewportHeight + bufferPx)
+                    continue;
+
+                viewport.Cards.Add(buildPeersuCard(beatmap, i, itemTop));
+            }
+
+            populatePeersuLocalGrades(viewport);
+
+            return viewport;
+        }
+
+        /// <summary>
+        /// A set panel shows its difficulties as separate entries; the card represents the set, so it
+        /// carries the beatmap the host currently has selected when that set is displayed, otherwise
+        /// the set's first difficulty.
+        /// </summary>
+        private BeatmapInfo? getDisplayedBeatmap(BeatmapSetInfo set)
+        {
+            var selected = Beatmap.Value?.BeatmapInfo;
+
+            if (selected != null && set.Beatmaps.Any(b => b.Hash == selected.Hash))
+                return selected;
+
+            return set.Beatmaps.FirstOrDefault();
+        }
+
+        private CoopViewportCard buildPeersuCard(BeatmapInfo beatmap, int cardIndex, double contentTop)
+        {
+            var metadata = beatmap.Metadata;
+            var difficulty = beatmap.Difficulty;
+            var set = beatmap.BeatmapSet;
+
+            return new CoopViewportCard
+            {
+                CardIndex = cardIndex,
+                ContentTop = contentTop,
+                BeatmapSetOnlineId = set?.OnlineID ?? -1,
+                BeatmapOnlineId = beatmap.OnlineID,
+                Md5Hash = beatmap.MD5Hash ?? string.Empty,
+                Title = metadata?.Title ?? string.Empty,
+                Artist = metadata?.Artist ?? string.Empty,
+                Mapper = metadata?.Author?.Username ?? string.Empty,
+                DifficultyName = beatmap.DifficultyName ?? string.Empty,
+                StarRating = beatmap.StarRating >= 0 ? beatmap.StarRating : 0,
+                CircleSize = difficulty?.CircleSize ?? 0,
+                ApproachRate = difficulty?.ApproachRate ?? 0,
+                OverallDifficulty = difficulty?.OverallDifficulty ?? 0,
+                DrainRate = difficulty?.DrainRate ?? 0,
+                Bpm = beatmap.BPM,
+                // BeatmapInfo.Length is in milliseconds (see IBeatmap.CalculatePlayableLength).
+                LengthSeconds = beatmap.Length / 1000.0,
+                // Hit-object counts are API-only (never stored locally); -1 tells the mirror "unknown".
+                CountCircles = -1,
+                CountSliders = -1,
+                CountSpinners = -1,
+                RankedStatus = beatmap.StatusInt == (int)BeatmapOnlineStatus.None ? -1 : beatmap.StatusInt,
+            };
+        }
+
+        /// <summary>
+        /// Attaches the host's local best rank (XH/X/S/…) to each card, matching the local score rows
+        /// against the cards' difficulty md5s. Only scores owned by the local user count.
+        /// </summary>
+        /// <remarks>
+        /// Realm's LINQ provider can't translate <c>localArray.Contains(property)</c> or relationship
+        /// traversals inside a query, so the user/ruleset/DeletePending filter runs as a string-based
+        /// <c>Filter</c> query (Realm's query engine supports link traversal) and card md5 matching
+        /// happens in memory. Best ranks are cached for the lifetime of this screen — scores only
+        /// change after gameplay, which recreates it — and invalidated if the user or ruleset changes
+        /// mid-screen.
+        /// </remarks>
+        private Dictionary<string, (long TotalScore, int RankInt)>? peersuBestScoreCache;
+        private string? peersuBestScoreCacheKey;
+
+        private void populatePeersuLocalGrades(CoopSongSelectViewport viewport)
+        {
+            bool anyHashedCards = false;
+
+            foreach (var card in viewport.Cards)
+            {
+                if (!string.IsNullOrEmpty(card.Md5Hash))
+                {
+                    anyHashedCards = true;
+                    break;
+                }
+            }
+
+            if (!anyHashedCards)
+                return;
+
+            string cacheKey = $"{api.LocalUser.Value.Id}:{Ruleset.Value.ShortName}";
+
+            var bestScores = peersuBestScoreCache;
+
+            if (bestScores == null || peersuBestScoreCacheKey != cacheKey)
+            {
+                bestScores = fetchPeersuLocalBestScoreCache();
+                peersuBestScoreCache = bestScores;
+                peersuBestScoreCacheKey = cacheKey;
+            }
+
+            foreach (var card in viewport.Cards)
+            {
+                if (!string.IsNullOrEmpty(card.Md5Hash) && bestScores.TryGetValue(card.Md5Hash, out var best))
+                    card.LocalGrade = ((ScoreRank)best.RankInt).ToString();
+            }
+        }
+
+        private Dictionary<string, (long TotalScore, int RankInt)> fetchPeersuLocalBestScoreCache()
+        {
+            int localUserId = api.LocalUser.Value.Id;
+            string rulesetShortName = Ruleset.Value.ShortName;
+
+            // Realm's LINQ translator rejects relationship traversals in `Where` (`s.RealmUser.OnlineID == x`
+            // → "The left-hand side of the Equal operator must be a direct access to a persisted property"),
+            // but the string-based `Filter` query engine supports link traversal + `$n` arguments — same
+            // pattern as `ScoreInfoExtensions.GetAllLocalScoresForUser` / `BeatmapCarousel`. The user link's
+            // Realm name is `User` (`[MapTo("User")]` on `ScoreInfo.RealmUser`). Everything is read inside
+            // the realm scope; the cache only holds detached primitives.
+            return peersuRealm.Run(r =>
+            {
+                var cache = new Dictionary<string, (long TotalScore, int RankInt)>();
+
+                foreach (var score in r.All<ScoreInfo>().Filter(
+                             @"User.OnlineID == $0 && Ruleset.ShortName == $1 && DeletePending == false",
+                             localUserId, rulesetShortName))
+                {
+                    if (!cache.TryGetValue(score.BeatmapHash, out var best) || score.TotalScore > best.TotalScore)
+                        cache[score.BeatmapHash] = (score.TotalScore, score.RankInt);
+                }
+
+                return cache;
+            });
+        }
+
+        #endregion
+    }
+}

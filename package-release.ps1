@@ -1,0 +1,50 @@
+# Assembles a packaged Peersu! release into dist\peersu!\ :
+#
+#   peersu!.exe  — the launcher (single-file, framework-dependent; needs the .NET 10 runtime)
+#   bin\         — the full game output (osu.Desktop Release build)
+#   logs\        — empty; the game writes its logs here on first launch
+#
+# Usage:  ./package-release.ps1        (requires the .NET 10 SDK on PATH)
+
+$ErrorActionPreference = 'Stop'
+
+$repoRoot        = $PSScriptRoot
+$gameProject     = Join-Path $repoRoot 'osu.Desktop\osu.Desktop.csproj'
+$launcherProject = Join-Path $repoRoot 'Peersu.Launcher\Peersu.Launcher.csproj'
+$gameOutput      = Join-Path $repoRoot 'osu.Desktop\bin\Release\net10.0'
+$launcherPublish = Join-Path $repoRoot 'Peersu.Launcher\bin\Release\net10.0-windows\win-x64\publish'
+$distRoot        = Join-Path $repoRoot 'dist'
+$packageRoot     = Join-Path $distRoot 'peersu!'
+
+Write-Host '== Building game (osu.Desktop, Release) =='
+dotnet build $gameProject -c Release --nologo -v m
+if ($LASTEXITCODE -ne 0) { throw "Game build failed (exit code $LASTEXITCODE)." }
+
+Write-Host '== Publishing launcher (single-file, win-x64) =='
+dotnet publish $launcherProject -c Release -r win-x64 --nologo -v m
+if ($LASTEXITCODE -ne 0) { throw "Launcher publish failed (exit code $LASTEXITCODE)." }
+
+# Refuse to clobber a package that is currently running.
+$running = Get-Process -Name 'osu!', 'peersu!' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -and $_.Path.StartsWith($packageRoot, [StringComparison]::OrdinalIgnoreCase) }
+if ($running) {
+    throw "A packaged Peersu! instance is running from '$packageRoot' - close it before packaging."
+}
+
+Write-Host '== Assembling dist\peersu! =='
+if (Test-Path $packageRoot) { Remove-Item $packageRoot -Recurse -Force }
+New-Item -ItemType Directory -Path (Join-Path $packageRoot 'bin') | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $packageRoot 'logs') | Out-Null
+
+# Game binaries. linux-x64 is a stray RID folder that ended up in the Windows
+# output tree (a Linux build's output copied in wholesale); it is never used
+# on Windows and would only bloat the package, so it is removed after copying.
+Copy-Item (Join-Path $gameOutput '*') (Join-Path $packageRoot 'bin') -Recurse -Force
+Remove-Item (Join-Path $packageRoot 'bin\linux-x64') -Recurse -Force -ErrorAction SilentlyContinue
+
+# Launcher: only the single-file exe (skip debug symbols and generated docs).
+Copy-Item (Join-Path $launcherPublish 'peersu!.exe') $packageRoot -Force
+
+Write-Host ''
+Write-Host "Packaged release ready: $packageRoot"
+Get-ChildItem $packageRoot | Select-Object Name, Length

@@ -1,0 +1,173 @@
+// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+// See the LICENCE file in the repository root for full licence text.
+
+using System;
+using System.IO;
+using System.Threading.Tasks;
+using osu.Framework.Bindables;
+using osu.Framework.Logging;
+using osu.Game.Database;
+using osu.Game.Online.API;
+using osu.Game.Online.API.Requests;
+using osu.Game.Overlays.Notifications;
+
+namespace osu.Game.Beatmaps
+{
+    /// <summary>
+    /// Peersu!: beatmap downloader used by co-op sessions. Behaves exactly like the standard
+    /// osu!lazer download pipeline (same request, mirror-chain fallback, import system and
+    /// notifications) with two additions:
+    /// <list type="number">
+    /// <item><description>every successfully downloaded <c>.osz</c> is additionally persisted into the
+    /// repository's <see cref="PeersuSongsFolder"/> — the only location co-op downloads write to;</description></item>
+    /// <item><description><see cref="ImportFromPeersuSongsFolder"/> imports the folder's archives through the
+    /// standard osu! import system on startup, so the game reads beatmaps from both the standard
+    /// library and the co-op folder.</description></item>
+    /// </list>
+    /// </summary>
+    public class PeersuBeatmapDownloader : ModelDownloader<BeatmapSetInfo, IBeatmapSetInfo>
+    {
+        private readonly BeatmapManager beatmapManager;
+        private readonly IAPIProvider apiProvider;
+
+        public readonly Bindable<bool> PreferNoVideo = new Bindable<bool>();
+
+        public PeersuBeatmapDownloader(BeatmapManager beatmapManager, IAPIProvider api)
+            : base(beatmapManager, api)
+        {
+            this.beatmapManager = beatmapManager;
+            apiProvider = api;
+        }
+
+        public override ArchiveDownloadRequest<IBeatmapSetInfo>? GetExistingDownload(IBeatmapSetInfo model)
+            => CurrentDownloads.Find(r => r.Model.OnlineID == model.OnlineID);
+
+        public void Download(IBeatmapSetInfo model, bool? noVideoOverride = null)
+        {
+            // safety net: never re-download a set that is already usable in the local library.
+            if (model.OnlineID > 0
+                && beatmapManager.QueryBeatmapSet(s => s.OnlineID == model.OnlineID && !s.DeletePending) != null)
+            {
+                PostNotification?.Invoke(new SimpleNotification
+                {
+                    Text = $@"{model.Metadata.Title} is already installed.",
+                });
+                return;
+            }
+
+            startWithMirrorFallback(model, noVideoOverride ?? PreferNoVideo.Value, 0);
+        }
+
+        /// <summary>
+        /// Peersu: mirror-chain download identical to <see cref="BeatmapModelDownloader"/> — try each
+        /// <see cref="BeatmapMirrorChain"/> mirror in turn until one succeeds.
+        /// </summary>
+        private void startWithMirrorFallback(IBeatmapSetInfo model, bool noVideo, int mirrorIndex)
+        {
+            var request = new DownloadBeatmapSetRequest(model, noVideo)
+            {
+                MirrorIndex = mirrorIndex,
+            };
+
+            if (mirrorIndex + 1 < BeatmapMirrorChain.Mirrors.Length)
+                request.Failure += _ => apiProvider.Schedule(() => startWithMirrorFallback(model, noVideo, mirrorIndex + 1));
+
+            // Peersu: persist the archive into the Peersu Songs folder. This handler is subscribed
+            // before the base downloader's import handler, so events fire in order: the copy runs
+            // while the temp file still exists, then the base importer consumes (and deletes) the
+            // temp file — the folder copy survives as the persistent source.
+            request.Success += filename => saveToPeersuSongsFolder(filename, model);
+
+            base.Download(request, null);
+        }
+
+        private void saveToPeersuSongsFolder(string tempFile, IBeatmapSetInfo model)
+        {
+            try
+            {
+                if (!PeersuSongsFolder.EnsureExists())
+                {
+                    Logger.Log("Peersu! could not create the Peersu Songs folder — the downloaded beatmap will not be persisted there.");
+                    return;
+                }
+
+                string peersuFolder = PeersuSongsFolder.FolderPath;
+                string downloadedFileName = Path.GetFileName(tempFile);
+
+                string destination = model.OnlineID > 0
+                    ? PeersuSongsFolder.GetPathForOnlineSet(model.OnlineID)
+                    : Path.Combine(peersuFolder, downloadedFileName);
+
+                File.Copy(tempFile, destination, true);
+
+                Logger.Log($"Peersu! saved downloaded beatmap to {destination}.");
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(ex, "Peersu! failed to save the downloaded beatmap into the Peersu Songs folder.");
+            }
+        }
+
+        /// <summary>
+        /// Peersu: import every <c>.osz</c> found in the <see cref="PeersuSongsFolder"/> that is not
+        /// already part of the local library, through the standard osu! import system (same code path
+        /// as drag-and-drop / normal downloads). Archive files are matched against the library by
+        /// their <c>&lt;online set id&gt;.osz</c> naming; anything else falls through to the importer's
+        /// own duplicate detection. The folder's archives are never deleted — imports run against
+        /// temporary copies.
+        /// </summary>
+        public void ImportFromPeersuSongsFolder()
+        {
+            string folder = PeersuSongsFolder.FolderPath;
+
+            if (!Directory.Exists(folder))
+                return;
+
+            string[] files;
+
+            try
+            {
+                files = Directory.GetFiles(folder, "*.osz");
+            }
+            catch (Exception ex)
+            {
+                Logger.Error(ex, "Peersu! could not enumerate the Peersu Songs folder.");
+                return;
+            }
+
+            if (files.Length == 0)
+                return;
+
+            Task.Factory.StartNew(async () =>
+            {
+                foreach (string file in files)
+                {
+                    try
+                    {
+                        string idPart = Path.GetFileNameWithoutExtension(file);
+
+                        // skip archives whose online set is already usable in the local library.
+                        if (int.TryParse(idPart, out int onlineSetId) && onlineSetId > 0
+                            && beatmapManager.QueryBeatmapSet(s => s.OnlineID == onlineSetId && !s.DeletePending) != null)
+                        {
+                            continue;
+                        }
+
+                        // import a copy so the folder archive survives (the importer deletes its source file).
+                        string importDirectory = Path.Combine(Path.GetTempPath(), @"osu\peersu-import");
+                        Directory.CreateDirectory(importDirectory);
+
+                        string tempCopy = Path.Combine(importDirectory, Path.GetFileName(file));
+                        File.Copy(file, tempCopy, true);
+
+                        await beatmapManager.Import(new[] { tempCopy }).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Error(ex, $"Peersu! failed to import \"{Path.GetFileName(file)}\" from the Peersu Songs folder.");
+                    }
+                }
+            }, TaskCreationOptions.LongRunning);
+        }
+    }
+}

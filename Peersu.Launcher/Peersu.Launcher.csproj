@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Peersu!: native launcher for the packaged release (dist\peersu!\peersu!.exe).
+       Starts bin\osu!.exe (the game) relative to the launcher's own directory and forwards
+       every command-line argument. Kept dependency-free — no project references, so the
+       single-file exe stays tiny; the game itself is framework-dependent too. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>peersu!</AssemblyName>
+    <ApplicationIcon>..\osu.Desktop\lazer.ico</ApplicationIcon>
+    <!-- Single-file, framework-dependent: one small exe at the package root; the .NET 10
+         runtime is provided by the shared install (same requirement as the game). -->
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>false</SelfContained>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Directory.Build.props adds this to every project; the launcher doesn't need it
+         (removing it keeps the single-file exe small). -->
+    <PackageReference Remove="SixLabors.ImageSharp" />
+  </ItemGroup>
+
+</Project>
