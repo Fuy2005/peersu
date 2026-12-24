@@ -114,6 +114,11 @@ namespace osu.Game.Overlays.Toolbar
 
         protected override bool OnClick(ClickEvent e)
         {
+            // Peersu!: client input lock (GOALS.md Part 4) — only the host may swap roles; the client's
+            // switch remains a mirror of the host's state.
+            if (session?.IsClientInputLocked == true)
+                return true;
+
             session?.SwitchRole();
             return true;
         }

@@ -15,6 +15,7 @@ using osu.Framework.Input.Events;
 using osu.Framework.Utils;
 using osu.Game.Graphics.Containers;
 using osu.Game.Input.Bindings;
+using osu.Game.Online.Steam;
 using osu.Game.Overlays;
 using osuTK;
 using osuTK.Graphics;
@@ -48,7 +49,18 @@ namespace osu.Game.Graphics.Carousel
             /// <summary>
             /// Allow handling right click scroll outside of the carousel's display area.
             /// </summary>
-            public override bool ReceivePositionalInputAt(Vector2 screenSpacePos) => true;
+            /// <summary>
+            /// Peersu!: client input lock (GOALS.md Part 4) — while mirroring a connected host, the scroll
+            /// container ignores all positional input so the wheel / right-drag cannot move the mirrored list.
+            /// </summary>
+            public override bool ReceivePositionalInputAt(Vector2 screenSpacePos)
+                => peersuSession?.IsClientInputLocked != true && base.ReceivePositionalInputAt(screenSpacePos);
+
+            /// <summary>
+            /// Peersu!: co-op session used to enforce the client input lock (GOALS.md Part 4).
+            /// </summary>
+            [Resolved(canBeNull: true)]
+            private SteamP2PSession? peersuSession { get; set; }
 
             public ScrollContainer()
             {
@@ -135,6 +147,11 @@ namespace osu.Game.Graphics.Carousel
 
             protected override bool OnKeyDown(KeyDownEvent e)
             {
+                // Peersu!: client input lock (GOALS.md Part 4) — Page Up / Page Down cannot move the
+                // mirrored selection while a host session is active.
+                if (peersuSession?.IsClientInputLocked == true && (e.Key == Key.PageUp || e.Key == Key.PageDown))
+                    return true;
+
                 switch (e.Key)
                 {
                     case Key.PageUp:
@@ -151,6 +168,12 @@ namespace osu.Game.Graphics.Carousel
 
             public new bool OnPressed(KeyBindingPressEvent<PlatformAction> e)
             {
+                // Peersu!: client input lock (GOALS.md Part 4) — the list-start / list-end bindings cannot
+                // jump the mirrored list while a host session is active.
+                if (peersuSession?.IsClientInputLocked == true
+                    && (e.Action == PlatformAction.MoveBackwardLine || e.Action == PlatformAction.MoveForwardLine))
+                    return true;
+
                 if (IsHandlingKeyboardScrolling)
                 {
                     switch (e.Action)
@@ -173,6 +196,11 @@ namespace osu.Game.Graphics.Carousel
                 switch (e.Action)
                 {
                     case GlobalAction.AbsoluteScrollSongList:
+                        // Peersu!: client input lock (GOALS.md Part 4) — absolute scrolling (right-drag)
+                        // cannot move the mirrored list while a host session is active.
+                        if (peersuSession?.IsClientInputLocked == true)
+                            return true;
+
                         beginAbsoluteScrolling(e);
                         return true;
                 }
@@ -244,6 +272,12 @@ namespace osu.Game.Graphics.Carousel
 
                 private bool capturingMouseDown;
 
+                /// <summary>
+                /// Peersu!: co-op session used to enforce the client input lock (GOALS.md Part 4).
+                /// </summary>
+                [Resolved(canBeNull: true)]
+                private SteamP2PSession? peersuSession { get; set; }
+
                 protected override float MinimumDimSize => SCROLL_BAR_WIDTH * 3;
 
                 private const float expanded_size_ratio = 2;
@@ -299,6 +333,13 @@ namespace osu.Game.Graphics.Carousel
                 {
                     updateVisuals(e);
                 }
+
+                /// <summary>
+                /// Peersu!: client input lock (GOALS.md Part 4) — the scrollbar ignores hover / drag input
+                /// while the client input lock is active.
+                /// </summary>
+                public override bool ReceivePositionalInputAt(Vector2 screenSpacePos)
+                    => peersuSession?.IsClientInputLocked != true && base.ReceivePositionalInputAt(screenSpacePos);
 
                 protected override bool OnMouseDown(MouseDownEvent e)
                 {

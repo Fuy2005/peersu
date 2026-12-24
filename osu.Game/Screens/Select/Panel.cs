@@ -19,6 +19,7 @@ using osu.Game.Graphics;
 using osu.Game.Graphics.Carousel;
 using osu.Game.Graphics.Containers;
 using osu.Game.Graphics.UserInterface;
+using osu.Game.Online.Steam;
 using osu.Game.Overlays;
 using osuTK;
 using osuTK.Graphics;
@@ -75,8 +76,19 @@ namespace osu.Game.Screens.Select
             }
         }
 
+        /// <summary>
+        /// Peersu!: co-op session used to enforce the client input lock (GOALS.md Part 4).
+        /// </summary>
+        [Resolved(canBeNull: true)]
+        private SteamP2PSession? peersuSession { get; set; }
+
         public sealed override bool ReceivePositionalInputAt(Vector2 screenSpacePos)
         {
+            // Peersu!: client input lock (GOALS.md Part 4) — panels are display-only mirrors while a host
+            // session is active; they never receive click/hover input.
+            if (peersuSession?.IsClientInputLocked == true)
+                return false;
+
             if (item == null)
                 return TopLevelContent.ReceivePositionalInputAt(screenSpacePos);
 
@@ -310,6 +322,11 @@ namespace osu.Game.Screens.Select
 
         protected override bool OnClick(ClickEvent e)
         {
+            // Peersu!: client input lock (GOALS.md Part 4) — clicks cannot activate panels; the host's
+            // synced selection state drives the mirror.
+            if (peersuSession?.IsClientInputLocked == true)
+                return true;
+
             // Item may be set to null before actual `FreeAfterUse`.
             // This is because Carousel knows to do this ahead of time and let the drawable fade/animate away.
             // See https://github.com/ppy/osu/blob/033e13cb3b79e6195ddcd9f659b04095aa52fd2f/osu.Game/Graphics/Carousel/Carousel.cs#L1132-L1135.
@@ -382,12 +399,19 @@ namespace osu.Game.Screens.Select
 
         protected override bool OnHover(HoverEvent e)
         {
+            // Peersu!: client input lock (GOALS.md Part 4) — no hover highlight on mirrored panels.
+            if (peersuSession?.IsClientInputLocked == true)
+                return true;
+
             hoverLayer.FadeIn(100, Easing.OutQuint);
             return true;
         }
 
         protected override void OnHoverLost(HoverLostEvent e)
         {
+            if (peersuSession?.IsClientInputLocked == true)
+                return;
+
             hoverLayer.FadeOut(1000, Easing.OutQuint);
             base.OnHoverLost(e);
         }

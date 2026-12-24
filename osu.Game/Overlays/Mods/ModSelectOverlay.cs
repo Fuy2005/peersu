@@ -26,6 +26,7 @@ using osu.Game.Graphics.Cursor;
 using osu.Game.Graphics.UserInterface;
 using osu.Game.Input.Bindings;
 using osu.Game.Localisation;
+using osu.Game.Online.Steam;
 using osu.Game.Rulesets;
 using osu.Game.Rulesets.Mods;
 using osu.Game.Screens.Footer;
@@ -585,6 +586,11 @@ namespace osu.Game.Overlays.Mods
             if (e.Repeat)
                 return false;
 
+            // Peersu!: client input lock (GOALS.md Part 4) — opening / closing the overlay remains
+            // allowed, but mod-changing bindings (deselect all, preselect toggle) are swallowed while
+            // mirroring a host.
+            bool inputLocked = peersuSession?.IsClientInputLocked == true;
+
             switch (e.Action)
             {
                 // If the customisation panel is expanded, the back action will be handled by it first.
@@ -600,6 +606,11 @@ namespace osu.Game.Overlays.Mods
                 // wherein activating the binding will both change the contents of the search text box and deselect all mods.
                 case GlobalAction.DeselectAllMods:
                 {
+                    // Peersu!: client input lock (GOALS.md Part 4) — the deselect-all binding cannot change
+                    // mod state while mirroring a host.
+                    if (inputLocked)
+                        return true;
+
                     if (!SearchTextBox.HasFocus && customisationPanel.ExpandedState.Value == ModCustomisationPanel.ModCustomisationPanelState.Collapsed)
                     {
                         DisplayedFooterContent?.DeselectAllModsButton?.TriggerClick();
@@ -611,6 +622,11 @@ namespace osu.Game.Overlays.Mods
 
                 case GlobalAction.Select:
                 {
+                    // Peersu!: client input lock (GOALS.md Part 4) — Enter cannot toggle the preselected mod
+                    // while mirroring a host.
+                    if (inputLocked)
+                        return true;
+
                     // Pressing select should select first filtered mod if a search is in progress.
                     // If there is no search in progress, it should exit the dialog (a bit weird, but this is the expectation from stable).
                     if (string.IsNullOrEmpty(SearchTerm))
@@ -643,6 +659,12 @@ namespace osu.Game.Overlays.Mods
         }
 
         /// <inheritdoc cref="IKeyBindingHandler{PlatformAction}"/>
+        /// <summary>
+        /// Peersu!: co-op session used to enforce the client input lock (GOALS.md Part 4).
+        /// </summary>
+        [Resolved(canBeNull: true)]
+        private SteamP2PSession? peersuSession { get; set; }
+
         /// <remarks>
         /// This is handled locally here due to conflicts in input handling between the search text box and the select all mods button.
         /// Attempting to handle this action locally in both places leads to a possible scenario
@@ -652,6 +674,11 @@ namespace osu.Game.Overlays.Mods
         {
             if (e.Repeat || e.Action != PlatformAction.SelectAll || SelectAllModsButton == null)
                 return false;
+
+            // Peersu!: client input lock (GOALS.md Part 4) — the select-all-mods binding cannot change
+            // mod state while mirroring a host.
+            if (peersuSession?.IsClientInputLocked == true)
+                return true;
 
             SelectAllModsButton.TriggerClick();
             return true;
@@ -665,6 +692,11 @@ namespace osu.Game.Overlays.Mods
         {
             if (e.Repeat || e.Key != Key.Tab)
                 return false;
+
+            // Peersu!: client input lock (GOALS.md Part 4) — Tab cannot focus the search box / toggle the
+            // preselected mod while mirroring a host.
+            if (peersuSession?.IsClientInputLocked == true)
+                return true;
 
             if (customisationPanel.ExpandedState.Value != ModCustomisationPanel.ModCustomisationPanelState.Collapsed)
                 return true;

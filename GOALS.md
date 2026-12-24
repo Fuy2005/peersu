@@ -51,7 +51,7 @@ PART 3: TOP TOOLBAR "TRANSFER HOST" BUTTON (MSG_HOST_TRANSFER = 0x0F)
 Verification:
 - Ensure "dotnet build osu.Desktop" passes with 0 warnings and 0 errors, and update PROGRESS.md.
 
-[ ] Implement Part 4 (Client Input Lock on Song Select & Role Switch) for peersu!:
+[x] Implement Part 4 (Client Input Lock on Song Select & Role Switch) for peersu!:
 
 ================================================================================
 PART 4: CLIENT INPUT LOCK ON SONG SELECT & ROLE SWITCH

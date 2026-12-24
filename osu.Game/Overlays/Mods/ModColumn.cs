@@ -18,6 +18,7 @@ using osu.Game.Configuration;
 using osu.Game.Graphics;
 using osu.Game.Graphics.UserInterface;
 using osu.Game.Localisation;
+using osu.Game.Online.Steam;
 using osu.Game.Overlays.Mods.Input;
 using osu.Game.Rulesets.Mods;
 using osuTK;
@@ -28,6 +29,12 @@ namespace osu.Game.Overlays.Mods
     public partial class ModColumn : ModSelectColumn
     {
         public readonly ModType ModType;
+
+        /// <summary>
+        /// Peersu!: co-op session used to enforce the client input lock (GOALS.md Part 4).
+        /// </summary>
+        [Resolved(canBeNull: true)]
+        private SteamP2PSession? peersuSession { get; set; }
 
         private IReadOnlyList<ModState> availableMods = Array.Empty<ModState>();
 
@@ -347,6 +354,11 @@ namespace osu.Game.Overlays.Mods
         {
             if (e.ControlPressed || e.AltPressed || e.SuperPressed || e.Repeat)
                 return false;
+
+            // Peersu!: client input lock (GOALS.md Part 4) — hotkeys cannot toggle mods while a host
+            // session is active; the host's synced mod state drives the mirror.
+            if (peersuSession?.IsClientInputLocked == true)
+                return true;
 
             return hotkeyHandler.HandleModHotkeyPressed(e, availableMods);
         }

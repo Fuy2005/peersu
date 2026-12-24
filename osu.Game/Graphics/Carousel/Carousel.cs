@@ -26,6 +26,7 @@ using osu.Framework.Logging;
 using osu.Framework.Utils;
 using osu.Game.Input.Bindings;
 using osu.Game.Online.Multiplayer;
+using osu.Game.Online.Steam;
 using osuTK;
 using osuTK.Input;
 
@@ -38,6 +39,19 @@ namespace osu.Game.Graphics.Carousel
     public abstract partial class Carousel<T> : CompositeDrawable, IKeyBindingHandler<GlobalAction>
         where T : notnull
     {
+        /// <summary>
+        /// Peersu!: co-op session used to enforce the client input lock (GOALS.md Part 4).
+        /// </summary>
+        [Resolved(canBeNull: true)]
+        private SteamP2PSession? peersuSession { get; set; }
+
+        /// <summary>
+        /// Peersu!: client input lock (GOALS.md Part 4) — while mirroring a connected host, the carousel
+        /// ignores all positional input (clicks, hover, wheel) so the local list cannot be moved.
+        /// </summary>
+        public override bool ReceivePositionalInputAt(Vector2 screenSpacePos)
+            => peersuSession?.IsClientInputLocked != true && base.ReceivePositionalInputAt(screenSpacePos);
+
         #region Properties and methods for external usage
 
         /// <summary>
@@ -500,6 +514,11 @@ namespace osu.Game.Graphics.Carousel
                 // matching with exact modifier consideration (so Ctrl+Enter would be ignored).
                 case Key.Enter:
                 case Key.KeypadEnter:
+                    // Peersu!: client input lock (GOALS.md Part 4) — Enter cannot activate the selection
+                    // while mirroring a host; only the host's start packet begins a round.
+                    if (peersuSession?.IsClientInputLocked == true)
+                        return true;
+
                     return activateSelection();
             }
 
@@ -508,6 +527,11 @@ namespace osu.Game.Graphics.Carousel
 
         public bool OnPressed(KeyBindingPressEvent<GlobalAction> e)
         {
+            // Peersu!: client input lock (GOALS.md Part 4) — all carousel navigation / selection / group
+            // toggling bindings are swallowed while mirroring a host.
+            if (peersuSession?.IsClientInputLocked == true)
+                return true;
+
             switch (e.Action)
             {
                 case GlobalAction.Select:

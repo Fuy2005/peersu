@@ -110,6 +110,12 @@ namespace osu.Game.Screens.Select
 
         protected override void OnStart()
         {
+            // Peersu!: client input lock (GOALS.md Part 4) — local start attempts are swallowed while
+            // mirroring a host. Host-driven starts (host start packet, auto-start on entering,
+            // post-import resolution) set `peersuStartBypassInputLock` for the duration of their call.
+            if (peersuSession?.IsClientInputLocked == true && !peersuStartBypassInputLock)
+                return;
+
             if (playerLoader != null) return;
 
             // Peersu!: the host selected a map this client does not own — it is only mirrored online
@@ -292,7 +298,16 @@ namespace osu.Game.Screens.Select
             if (!this.IsCurrentScreen())
                 return;
 
-            OnStart();
+            // Peersu!: host-driven start (post-import) — bypass the client input lock for this OnStart() call only.
+            peersuStartBypassInputLock = true;
+            try
+            {
+                OnStart();
+            }
+            finally
+            {
+                peersuStartBypassInputLock = false;
+            }
         }
 
         protected override void Dispose(bool isDisposing)
@@ -317,10 +332,24 @@ namespace osu.Game.Screens.Select
             peersuPendingStartOnlineBeatmapId = beatmapOnlineId;
             peersuPendingStartMD5Hash = beatmapHash;
 
-            OnStart();
+            // Peersu!: host-driven start — bypass the client input lock for this OnStart() call only.
+            peersuStartBypassInputLock = true;
+            try
+            {
+                OnStart();
+            }
+            finally
+            {
+                peersuStartBypassInputLock = false;
+            }
         }
 
         private bool peersuAutoStarted;
+
+        // Peersu!: client input lock (GOALS.md Part 4) bypass. Set only around OnStart() calls that are
+        // driven by the host (host start packet, auto-start on entering, post-import resolution) so those
+        // pass through the OnStart() guard above; local start attempts leave it false and are swallowed.
+        private bool peersuStartBypassInputLock;
 
         // Peersu!: pending co-op start target. When the host starts a map this client doesn't own, the
         // .osz is downloaded + imported in the background; these fields remember the host's exact target
@@ -341,7 +370,17 @@ namespace osu.Game.Screens.Select
             if (!peersuAutoStarted && peersuGameplaySync?.IsActive == true)
             {
                 peersuAutoStarted = true;
-                OnStart();
+
+                // Peersu!: host-driven auto-start — bypass the client input lock for this OnStart() call only.
+                peersuStartBypassInputLock = true;
+                try
+                {
+                    OnStart();
+                }
+                finally
+                {
+                    peersuStartBypassInputLock = false;
+                }
             }
 
             startPeersuViewportStreaming();

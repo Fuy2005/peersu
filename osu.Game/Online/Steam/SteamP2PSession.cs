@@ -468,6 +468,14 @@ namespace osu.Game.Online.Steam
         public bool IsCoopSessionActive => State.Value == SteamSessionState.Connected;
 
         /// <summary>
+        /// Whether this is a client mirroring a connected host — i.e. a co-op session is active and we are
+        /// not the host. While true, local song-select input (carousel navigation/selection, start attempts,
+        /// mod toggles, filters, role switch) is silently ignored and the host's synced state drives the
+        /// screen instead (GOALS.md Part 4).
+        /// </summary>
+        public bool IsClientInputLocked => IsCoopSessionActive && !IsHost;
+
+        /// <summary>
         /// Swaps the local Aim/Tap role and notifies the peer so both switches stay inverse mirrors.
         /// No-op when no co-op session is active.
         /// </summary>

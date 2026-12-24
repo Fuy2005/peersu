@@ -25,6 +25,7 @@ using osu.Game.Input.Bindings;
 using osu.Game.Localisation;
 using osu.Game.Online.API;
 using osu.Game.Online.API.Requests.Responses;
+using osu.Game.Online.Steam;
 using osu.Game.Rulesets;
 using osu.Game.Rulesets.Mods;
 using osu.Game.Screens.Select.Filter;
@@ -53,6 +54,20 @@ namespace osu.Game.Screens.Select
         /// An optional method which can force certain criteria adjustments.
         /// </summary>
         public Action<FilterCriteria>? ApplyRequiredCriteria { get; set; }
+
+        /// <summary>
+        /// Peersu!: co-op session used to enforce the client input lock (GOALS.md Part 4).
+        /// </summary>
+        [Resolved(canBeNull: true)]
+        private SteamP2PSession? peersuSession { get; set; }
+
+        /// <summary>
+        /// Peersu!: client input lock (GOALS.md Part 4) — while mirroring a host, the filter control
+        /// (search box, sort/group/collection dropdowns, star-rating range, converted toggle) ignores all
+        /// input; the host's synced criteria drive the mirror instead.
+        /// </summary>
+        public override bool ReceivePositionalInputAt(Vector2 screenSpacePos)
+            => peersuSession?.IsClientInputLocked != true && base.ReceivePositionalInputAt(screenSpacePos);
 
         [Resolved]
         private ISongSelect? songSelect { get; set; }

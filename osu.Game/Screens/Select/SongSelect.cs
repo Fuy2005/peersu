@@ -574,6 +574,12 @@ namespace osu.Game.Screens.Select
         /// <param name="startAction">The action to perform if conditions are met to be able to proceed. May not be invoked if in an invalid state.</param>
         protected void SelectAndRun(BeatmapInfo beatmap, Action startAction)
         {
+            // Peersu!: client input lock (GOALS.md Part 4) — forced selection (osu! cookie click, context
+            // menu, host-driven paths routed through here) is ignored while mirroring a host; gameplay is
+            // driven by the host's start packet via StartCoopGameplay / resolvePeersuPendingStart.
+            if (PeersuIsCoopClient)
+                return;
+
             if (!this.IsCurrentScreen())
                 return;
 
@@ -1080,6 +1086,11 @@ namespace osu.Game.Screens.Select
             switch (e.Action)
             {
                 case GlobalAction.Select:
+                    // Peersu!: client input lock (GOALS.md Part 4) — Enter cannot start gameplay locally;
+                    // only the host's start packet begins a round.
+                    if (PeersuIsCoopClient)
+                        return true;
+
                     // in most circumstances this is handled already by the carousel itself, but there are cases where it will not be.
                     // one of which is filtering out all visible beatmaps and attempting to start gameplay.
                     // in that case, users still expect a `Select` press to advance to gameplay anyway, using the ambient selected beatmap if there is one,

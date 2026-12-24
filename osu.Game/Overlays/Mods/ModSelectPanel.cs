@@ -20,6 +20,7 @@ using osu.Game.Graphics;
 using osu.Game.Graphics.Containers;
 using osu.Game.Graphics.Sprites;
 using osu.Game.Graphics.UserInterface;
+using osu.Game.Online.Steam;
 using osuTK.Graphics;
 using osuTK.Input;
 
@@ -64,6 +65,12 @@ namespace osu.Game.Overlays.Mods
 
         [Resolved]
         protected OverlayColourProvider ColourProvider { get; private set; } = null!;
+
+        /// <summary>
+        /// Peersu!: co-op session used to enforce the client input lock (GOALS.md Part 4).
+        /// </summary>
+        [Resolved(canBeNull: true)]
+        private SteamP2PSession? peersuSession { get; set; }
 
         private readonly OsuSpriteText titleText;
         private readonly OsuSpriteText descriptionText;
@@ -150,6 +157,12 @@ namespace osu.Game.Overlays.Mods
 
             Action = () =>
             {
+                // Peersu!: client input lock (GOALS.md Part 4) — clicks and keyboard activation routed
+                // through Action cannot toggle mods while a host session is active. This also covers
+                // preset panels, whose Select()/Deselect() apply saved mod configurations.
+                if (peersuSession?.IsClientInputLocked == true)
+                    return;
+
                 if (!Active.Value)
                     Select();
                 else
