@@ -350,6 +350,11 @@ namespace osu.Game.Screens.Select
             // viewport snapshots instead of the local beatmap database.
             if (PeersuIsCoopClient)
                 startPeersuClientMirror();
+
+            // Peersu!: a mid-session host transfer (MSG_HOST_TRANSFER) can flip our host/client role
+            // while this screen is current — react by swapping streaming/mirror mode.
+            if (peersuSession != null)
+                peersuSession.HostChanged += onPeersuHostRoleChanged;
         }
 
         public void Edit(BeatmapInfo beatmap)
@@ -370,6 +375,9 @@ namespace osu.Game.Screens.Select
         {
             if (base.OnExiting(e))
                 return true;
+
+            if (peersuSession != null)
+                peersuSession.HostChanged -= onPeersuHostRoleChanged;
 
             stopPeersuViewportStreaming();
 
@@ -428,6 +436,25 @@ namespace osu.Game.Screens.Select
 
         private void onPeersuViewportReceived(CoopSongSelectViewport viewport)
             => peersuClientSource?.ApplySnapshot(viewport);
+
+        /// <summary>
+        /// Peersu!: a host transfer (MSG_HOST_TRANSFER) fired while this screen is current. Swap between
+        /// host mode (drive the carousel locally and stream viewports) and client mirror mode (drive the
+        /// carousel from the new host's viewport snapshots).
+        /// </summary>
+        private void onPeersuHostRoleChanged()
+        {
+            if (PeersuIsCoopClient)
+            {
+                stopPeersuViewportStreaming();
+                startPeersuClientMirror();
+            }
+            else
+            {
+                stopPeersuClientMirror();
+                startPeersuViewportStreaming();
+            }
+        }
 
         #endregion
 

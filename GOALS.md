@@ -33,7 +33,7 @@ PART 2: BIDIRECTIONAL PEER MENU GHOST CURSOR (MSG_MENU_CURSOR = 0x0E)
 Verification:
 - Ensure "dotnet build osu.Desktop" passes with 0 warnings and 0 errors, and update PROGRESS.md.
 
-[ ] Implement Part 3 (Top Toolbar "Transfer Host" Button) for peersu!:
+[x] Implement Part 3 (Top Toolbar "Transfer Host" Button) for peersu!:
 
 ================================================================================
 PART 3: TOP TOOLBAR "TRANSFER HOST" BUTTON (MSG_HOST_TRANSFER = 0x0F)

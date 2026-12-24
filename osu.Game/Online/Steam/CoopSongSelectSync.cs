@@ -53,6 +53,7 @@ namespace osu.Game.Online.Steam
             session.MessageReceived += ProcessIncomingMessage;
             session.PeerConnected += onPeerConnected;
             session.PeerDisconnected += onPeerDisconnected;
+            session.HostChanged += onHostTransfer;
         }
 
         /// <summary>Whether the peer already owns the beatmap set with the given online ID.</summary>
@@ -149,6 +150,19 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
+        /// Host transfer (MSG_HOST_TRANSFER): both peers' host/client roles just swapped. Re-send the
+        /// installed-library manifest so each side's "Installed" badges reflect the new arrangement.
+        /// </summary>
+        private void onHostTransfer()
+        {
+            if (disposed)
+                return;
+
+            if (localInstalledMaps.Count > 0)
+                sendManifestWithRetry(0);
+        }
+
+        /// <summary>
         /// Processes a raw relay message from the peer: song-select state updates <see cref="State"/> and
         /// raises <see cref="PeerStateChanged"/>; an installed-library manifest updates <see cref="PeerInstalledSetIds"/>.
         /// Public so headless tests can simulate peer messages without a live Steam connection.
@@ -190,6 +204,7 @@ namespace osu.Game.Online.Steam
             session.MessageReceived -= ProcessIncomingMessage;
             session.PeerConnected -= onPeerConnected;
             session.PeerDisconnected -= onPeerDisconnected;
+            session.HostChanged -= onHostTransfer;
         }
     }
 }

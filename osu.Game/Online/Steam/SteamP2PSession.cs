@@ -104,10 +104,33 @@ namespace osu.Game.Online.Steam
         private bool isHost;
 
         /// <summary>
-        /// Whether this player created the lobby (song-select authority, ready-handshake initiator).
-        /// True from lobby creation until leaving/disposing.
+        /// Whether this player created the lobby (song-select authority, ready-handshake initiator)
+        /// or received host authority via a mid-session transfer (MSG_HOST_TRANSFER). True until the
+        /// authority is transferred away or the session is left/disposed.
         /// </summary>
         public bool IsHost => isHost;
+
+        /// <summary>
+        /// Reactive mirror of <see cref="IsHost"/> for UI binding (the toolbar transfer-host button
+        /// and the song-select mirror visibility). Only refreshed on the update thread.
+        /// </summary>
+        public readonly BindableBool IsHostBindable = new BindableBool();
+
+        /// <summary>Raised on the update thread when the co-op host authority moved between peers (in either direction).</summary>
+        public event Action HostChanged;
+
+        /// <summary>
+        /// Sets <see cref="isHost"/> and refreshes the reactive mirror when on the update thread.
+        /// The mirror is deliberately skipped on non-update threads (the dispose/teardown path),
+        /// where firing UI listeners would mutate drawables off-thread.
+        /// </summary>
+        private void setIsHost(bool value)
+        {
+            isHost = value;
+
+            if (ThreadSafety.IsUpdateThread)
+                IsHostBindable.Value = value;
+        }
 
         /// <summary>Raised on the update thread when a complete message arrives from the peer.</summary>
         public event Action<byte[]> MessageReceived;
@@ -240,7 +263,7 @@ namespace osu.Game.Online.Steam
             loopback.OnDisconnected += onLoopbackDisconnected;
             loopback.OnMessage += HandleLoopbackMessage;
 
-            isHost = true;
+            setIsHost(true);
             State.Value = SteamSessionState.Hosting;
 
             // synthetic room code: identifies the session in the room file; the real transport is the bound port.
@@ -390,7 +413,7 @@ namespace osu.Game.Online.Steam
                     loopback?.Dispose();
                     loopback = null;
                     loopbackConnected = false;
-                    isHost = false;
+                    setIsHost(false);
                     RoomCode.Value = string.Empty;
                     PeerCount.Value = 0;
                     State.Value = SteamSessionState.Idle;
@@ -463,12 +486,41 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
+        /// Hands co-op host authority to the connected peer without dropping the relay connection
+        /// (MSG_HOST_TRANSFER, reliable). Song-select authority, ready-handshake initiation and the
+        /// Aim role move to the peer (deterministic host = Aim); the former host becomes a client.
+        /// Only valid while hosting an active session.
+        /// </summary>
+        /// <returns>
+        /// True if the transfer packet was handed to the transport; false otherwise (the local host
+        /// state is left untouched on failure).
+        /// </returns>
+        public bool TransferHost()
+        {
+            if (disposed || !isHost || !IsCoopSessionActive)
+                return false;
+
+            if (!SendMessage(CoopProtocol.HostTransferPayload(), SendType.Reliable))
+            {
+                Logger.Log("Peersu!: host transfer failed — could not send the transfer packet. Staying as host.");
+                return false;
+            }
+
+            setIsHost(false);
+            assignDeterministicRoles();
+            HostChanged?.Invoke();
+
+            Logger.Log("Peersu!: host authority transferred to the peer; local role reassigned (host = Aim).");
+            return true;
+        }
+
+        /// <summary>
         /// Deterministically assigns roles the moment a peer connection becomes active: the host takes
         /// Aim and the joining client takes Tap, so both switches start as inverse mirrors without any
         /// handshake packet (both sides compute the same result independently). Runs on the update thread
-        /// before <see cref="PeerConnected"/> fires; supersedes any role toggled while waiting.
+        /// before <see cref="PeerConnected"/> fires; re-run after a mid-session host transfer (MSG_HOST_TRANSFER).
         /// </summary>
-        private void assignInitialRoles()
+        private void assignDeterministicRoles()
         {
             LocalRole.Value = isHost ? CoopRole.Aim : CoopRole.Tap;
             PeerRole.Value = CoopProtocol.Opposite(LocalRole.Value);
@@ -492,7 +544,7 @@ namespace osu.Game.Online.Steam
 
             currentLobby = lobby;
             hasLobby = true;
-            isHost = true;
+            setIsHost(true);
 
             currentLobby.SetData(HOST_STEAM_ID_KEY, SteamClient.SteamId.ToString());
             currentLobby.SetData(RELAY_PORT_KEY, RELAY_PORT.ToString());
@@ -574,7 +626,7 @@ namespace osu.Game.Online.Steam
                     activeConnection = connection;
                     hasActiveConnection = true;
                     relayFirstMessageLogged = false;
-                    assignInitialRoles();
+                    assignDeterministicRoles();
                     State.Value = SteamSessionState.Connected;
                     PeerConnected?.Invoke();
                     break;
@@ -619,6 +671,15 @@ namespace osu.Game.Online.Steam
 
             RunOnUpdateThread(() =>
             {
+                if (CoopProtocol.TryParseHostTransfer(buffer))
+                {
+                    // host authority transferred in: take over, reassign the deterministic roles
+                    // (new host = Aim) and let UI / song-select sync react via HostChanged.
+                    setIsHost(true);
+                    assignDeterministicRoles();
+                    HostChanged?.Invoke();
+                }
+
                 if (CoopProtocol.TryParseRoleChange(buffer, out CoopRole peerRole))
                 {
                     PeerRole.Value = peerRole;
@@ -672,7 +733,7 @@ namespace osu.Game.Online.Steam
                 return;
 
             loopbackConnected = true;
-            assignInitialRoles();
+            assignDeterministicRoles();
             State.Value = SteamSessionState.Connected;
             PeerCount.Value = 1;
             PeerConnected?.Invoke();
@@ -709,6 +770,14 @@ namespace osu.Game.Online.Steam
 
             RunOnUpdateThread(() =>
             {
+                if (CoopProtocol.TryParseHostTransfer(buffer))
+                {
+                    // mirrors the relay path's built-in host-transfer handling.
+                    setIsHost(true);
+                    assignDeterministicRoles();
+                    HostChanged?.Invoke();
+                }
+
                 if (CoopProtocol.TryParseRoleChange(buffer, out CoopRole peerRole))
                 {
                     PeerRole.Value = peerRole;
@@ -727,7 +796,7 @@ namespace osu.Game.Online.Steam
         private void LeaveCore()
         {
             expectingJoin = false;
-            isHost = false;
+            setIsHost(false);
 
             if (hasLobby)
             {
@@ -845,5 +914,24 @@ namespace osu.Game.Online.Steam
             if (Current == this)
                 Current = null;
         }
+    }
+
+    /// <summary>
+    /// Session-level protocol messages. Other message families live in their feature files;
+    /// all parts merge into this single static class.
+    /// </summary>
+    public static partial class CoopProtocol
+    {
+        /// <summary>
+        /// Logical host-authority transfer: 1 byte, reliable (SendType.NoNagle). The relay connection
+        /// and lobby stay alive; only the co-op host role swaps. The receiver becomes host and both
+        /// peers reassign the deterministic roles (host = Aim).
+        /// </summary>
+        public const byte MSG_HOST_TRANSFER = 0x0F;
+
+        public static byte[] HostTransferPayload() => new[] { MSG_HOST_TRANSFER };
+
+        public static bool TryParseHostTransfer(byte[] data) =>
+            data != null && data.Length == 1 && data[0] == MSG_HOST_TRANSFER;
     }
 }
