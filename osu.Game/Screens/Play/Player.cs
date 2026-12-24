@@ -4,6 +4,7 @@
 #nullable disable
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -32,7 +33,9 @@ using osu.Game.Online.API;
 using osu.Game.Online.Steam;
 using osu.Game.Overlays;
 using osu.Game.Rulesets;
+using osu.Game.Rulesets.Judgements;
 using osu.Game.Rulesets.Mods;
+using osu.Game.Rulesets.Objects;
 using osu.Game.Rulesets.Scoring;
 using osu.Game.Rulesets.UI;
 using osu.Game.Rulesets.UI.Scrolling;
@@ -161,6 +164,16 @@ namespace osu.Game.Screens.Play
         private bool peersuAwaitingPeerCompletion;
         private ScoreInfo peersuPendingResults;
 
+        // Peersu! Part 5: diff-only hit correction state (non-authoritative players), keyed by beatmap
+        // hit-object index. All touched on the update thread (co-op sync events fire there).
+        private readonly Dictionary<int, JudgementResult> peersuLocalResults = new();
+        private readonly Dictionary<int, HitResult> peersuPendingCorrections = new();
+        private readonly Dictionary<int, JudgementResult> peersuDeferredMisses = new();
+        private Action<JudgementResult> peersuOnNewJudgement;
+
+        // Peersu! Part 5: authoritative HUD snapshot sender loop (~30 Hz + on every judgement).
+        private bool peersuHudSyncActive;
+
         [Resolved]
         private MusicController musicController { get; set; }
 
@@ -250,6 +263,15 @@ namespace osu.Game.Screens.Play
                 peersuGameplaySync.PlaybackControlReceived += onPeersuPlaybackControlReceived;
                 peersuGameplaySync.GameplayCompleteReceived += onPeersuGameplayComplete;
                 peersuGameplaySync.BreakSkipReceived += onPeersuBreakSkipReceived;
+
+                // Peersu! Part 5: judgement corrections and authoritative HUD snapshots.
+                peersuGameplaySync.JudgmentSyncReceived += onPeersuJudgmentSync;
+                peersuGameplaySync.HudSyncReceived += onPeersuHudSync;
+
+                // Peersu! Part 5: push an authoritative HUD snapshot immediately on every judgement
+                // (SendHudSnapshot no-ops unless this player holds HUD authority).
+                peersuOnNewJudgement = _ => sendPeersuHudSnapshot();
+                ScoreProcessor.NewJudgement += peersuOnNewJudgement;
 
                 peersuOnTotalScoreChanged = _ => onPeersuScoreChanged();
                 peersuOnHealthChanged = _ => onPeersuScoreChanged();
@@ -448,12 +470,7 @@ namespace osu.Game.Screens.Play
             if (peersuGameplaySync != null)
                 ((IBindable<bool>)peersuGameplaySync.IsPaused).BindTo(GameplayClockContainer.IsPaused);
 
-            DrawableRuleset.NewResult += r =>
-            {
-                HealthProcessor.ApplyResult(r);
-                ScoreProcessor.ApplyResult(r);
-                GameplayState.ApplyResult(r);
-            };
+            DrawableRuleset.NewResult += onPeersuNewResult;
 
             DrawableRuleset.RevertResult += r =>
             {
@@ -1366,6 +1383,9 @@ namespace osu.Game.Screens.Play
         /// <summary>How often the waiting side re-requests the peer's ready confirmation (lost-packet recovery).</summary>
         private const double PEERSU_READY_RESEND_INTERVAL = 2000;
 
+        /// <summary>How often the authoritative player broadcasts a HUD snapshot (Peersu! Part 5).</summary>
+        private const double PEERSU_HUD_SYNC_INTERVAL = 33;
+
         private void onPeersuReadyTimeoutFallback()
         {
             if (!peersuHoldActive)
@@ -1426,6 +1446,19 @@ namespace osu.Game.Screens.Play
 
             GameplayClockContainer.Reset(startClock: true);
 
+            // Peersu! Part 5: role-based clock stagger — the side whose input stream is forwarded to the
+            // authority (Tapper in AimBias, Aimer in TapBias) starts half a round-trip ahead so its packets
+            // land aligned with the authority's live beatmap time. Zero for every other role / mode.
+            if (peersuGameplaySync != null && peersuGameplaySync.ClockStartStaggerMs > 0)
+                GameplayClockContainer.Seek(GameplayClockContainer.CurrentTime + peersuGameplaySync.ClockStartStaggerMs);
+
+            // Peersu! Part 5: clear any stale correction / deferral state and start the authoritative HUD
+            // snapshot loop (both no-op outside an active co-op round).
+            peersuLocalResults.Clear();
+            peersuPendingCorrections.Clear();
+            peersuDeferredMisses.Clear();
+            startPeersuHudSyncLoop();
+
             if (Configuration.AutomaticallySkipIntro)
                 SkipIntroOverlay.SkipWhenReady();
         }
@@ -1464,6 +1497,228 @@ namespace osu.Game.Screens.Play
             peersuGameplaySync.SendReadyRequest();
             schedulePeersuReadyResend();
         }
+
+        #region Peersu! Part 5 — sync bias: judgment correction + authoritative HUD sync
+
+        /// <summary>
+        /// Routes a local judgement: the authoritative player (AimBias Aimer / TapBias Tapper) applies it
+        /// normally and broadcasts it for correction; a non-authoritative player adopts any correction that
+        /// already arrived, or defers the miss feedback until the authoritative result confirms it.
+        /// </summary>
+        private void onPeersuNewResult(JudgementResult result)
+        {
+            bool coOpActive = peersuGameplaySync != null && peersuGameplaySync.IsActive;
+
+            // Authority (or no co-op round): apply normally; the authority additionally broadcasts the judgment.
+            if (!coOpActive || peersuGameplaySync.IsSimulationAuthority)
+            {
+                applyJudgementResultLocally(result);
+
+                if (coOpActive)
+                {
+                    int index = getPeersuHitObjectIndex(result.HitObject);
+
+                    if (index >= 0)
+                        peersuGameplaySync.SendJudgmentSync(index, result.Type);
+                }
+
+                return;
+            }
+
+            int hitObjectIndex = getPeersuHitObjectIndex(result.HitObject);
+
+            // Case 3 (inverted): a correction arrived before this local judgement happened — adopt it if different.
+            HitResult authoritativeJudgment = HitResult.None;
+            bool correctionPending = hitObjectIndex >= 0
+                                     && peersuPendingCorrections.TryGetValue(hitObjectIndex, out authoritativeJudgment);
+
+            if (correctionPending)
+            {
+                peersuPendingCorrections.Remove(hitObjectIndex);
+
+                if (authoritativeJudgment != result.Type)
+                    result.Type = authoritativeJudgment;
+            }
+
+            if (result.Type == HitResult.Miss && !correctionPending)
+            {
+                // Defer the miss feedback until the authoritative result confirms it (or the fallback fires).
+                // The drawable already resolved the object locally; only the scoring / health application waits.
+                if (hitObjectIndex >= 0)
+                {
+                    peersuDeferredMisses[hitObjectIndex] = result;
+                    schedulePeersuDeferredMissFallback(hitObjectIndex);
+                }
+
+                return;
+            }
+
+            applyJudgementResultLocally(result);
+
+            if (result.Type != HitResult.Miss && hitObjectIndex >= 0)
+                peersuLocalResults[hitObjectIndex] = result;
+        }
+
+        /// <summary>
+        /// An authoritative judgment arrived for a hit object: resolve a deferred local miss with it, revert and
+        /// re-apply a differing local hit result, or queue it for the local judgement that has not happened yet.
+        /// </summary>
+        private void onPeersuJudgmentSync(int hitObjectIndex, HitResult judgment)
+        {
+            if (peersuGameplaySync == null || !peersuGameplaySync.IsActive || peersuGameplaySync.IsSimulationAuthority)
+                return;
+
+            // Case 1: a local miss was deferred awaiting exactly this confirmation.
+            if (peersuDeferredMisses.TryGetValue(hitObjectIndex, out JudgementResult deferredMiss))
+            {
+                peersuDeferredMisses.Remove(hitObjectIndex);
+
+                if (judgment != deferredMiss.Type)
+                    deferredMiss.Type = judgment;
+
+                applyJudgementResultLocally(deferredMiss);
+
+                if (judgment != HitResult.Miss)
+                    peersuLocalResults[hitObjectIndex] = deferredMiss;
+
+                return;
+            }
+
+            // Case 2: a local hit result exists — revert it and re-apply the authoritative judgment (diff-only).
+            if (peersuLocalResults.TryGetValue(hitObjectIndex, out JudgementResult localResult))
+            {
+                if (localResult.Type == judgment)
+                    return;
+
+                HealthProcessor.RevertResult(localResult);
+                ScoreProcessor.RevertResult(localResult);
+
+                localResult.Type = judgment;
+                applyJudgementResultLocally(localResult);
+
+                if (judgment == HitResult.Miss)
+                    peersuLocalResults.Remove(hitObjectIndex);
+
+                return;
+            }
+
+            // Case 3: the local judgement for this object has not happened yet — queue the correction.
+            peersuPendingCorrections[hitObjectIndex] = judgment;
+        }
+
+        private void applyJudgementResultLocally(JudgementResult result)
+        {
+            HealthProcessor.ApplyResult(result);
+            ScoreProcessor.ApplyResult(result);
+            GameplayState.ApplyResult(result);
+        }
+
+        /// <summary>
+        /// Fallback for a deferred miss: if no authoritative correction arrives within the round-trip slack,
+        /// apply the local miss after all.
+        /// </summary>
+        private void schedulePeersuDeferredMissFallback(int hitObjectIndex)
+        {
+            double fallbackDelay = Math.Max(200, peersuGameplaySync.SmoothedRttMs + 100);
+            Scheduler.AddDelayed(() => applyDeferredPeersuMiss(hitObjectIndex), fallbackDelay);
+        }
+
+        private void applyDeferredPeersuMiss(int hitObjectIndex)
+        {
+            // No-ops once the screen has exited (dictionaries cleared) or a correction resolved the miss.
+            if (!peersuDeferredMisses.TryGetValue(hitObjectIndex, out JudgementResult deferredMiss))
+                return;
+
+            peersuDeferredMisses.Remove(hitObjectIndex);
+            applyJudgementResultLocally(deferredMiss);
+        }
+
+        private int getPeersuHitObjectIndex(HitObject hitObject)
+        {
+            if (GameplayState?.Beatmap == null)
+                return -1;
+
+            IReadOnlyList<HitObject> hitObjects = GameplayState.Beatmap.HitObjects;
+
+            for (int i = 0; i < hitObjects.Count; i++)
+            {
+                if (ReferenceEquals(hitObjects[i], hitObject))
+                    return i;
+            }
+
+            return -1;
+        }
+
+        /// <summary>
+        /// Broadcasts the authoritative HUD snapshot (~30 Hz loop plus an immediate push on every judgement;
+        /// SendHudSnapshot no-ops unless this player holds HUD authority).
+        /// </summary>
+        private void sendPeersuHudSnapshot()
+        {
+            if (peersuGameplaySync == null)
+                return;
+
+            peersuGameplaySync.SendHudSnapshot(new CoopHudSnapshot
+            {
+                TotalScore = ScoreProcessor.TotalScore.Value,
+                Accuracy = ScoreProcessor.Accuracy.Value,
+                Combo = ScoreProcessor.Combo.Value,
+                MaxCombo = ScoreProcessor.HighestCombo.Value,
+                Health = HealthProcessor.Health.Value,
+                Count300 = getPeersuScoreCount(HitResult.Great),
+                Count100 = getPeersuScoreCount(HitResult.Ok),
+                Count50 = getPeersuScoreCount(HitResult.Meh),
+                CountMiss = getPeersuScoreCount(HitResult.Miss),
+                HasFailed = HealthProcessor.HasFailed,
+            });
+        }
+
+        private int getPeersuScoreCount(HitResult result)
+            => ScoreProcessor.Statistics.TryGetValue(result, out int count) ? count : 0;
+
+        private void startPeersuHudSyncLoop()
+        {
+            if (peersuHudSyncActive)
+                return;
+
+            peersuHudSyncActive = true;
+            schedulePeersuHudSyncTick();
+        }
+
+        private void schedulePeersuHudSyncTick()
+        {
+            Scheduler.AddDelayed(peersuHudSyncTick, PEERSU_HUD_SYNC_INTERVAL);
+        }
+
+        private void peersuHudSyncTick()
+        {
+            if (!peersuHudSyncActive)
+                return;
+
+            sendPeersuHudSnapshot();
+            schedulePeersuHudSyncTick();
+        }
+
+        /// <summary>
+        /// Applies the authoritative HUD snapshot locally. TotalScore / Accuracy / Health are set directly (they
+        /// are recomputed from the authority's counters on the next local judgement, and reverting a judgement
+        /// restores absolute health rather than a delta). Combo / HighestCombo are deliberately not mirrored —
+        /// their reverts use deltas a snap would corrupt; judgment sync keeps them converging instead.
+        /// </summary>
+        private void onPeersuHudSync(CoopHudSnapshot snapshot)
+        {
+            if (peersuGameplaySync == null || peersuGameplaySync.IsHudAuthority)
+                return;
+
+            ScoreProcessor.TotalScore.Value = snapshot.TotalScore;
+            ScoreProcessor.Accuracy.Value = snapshot.Accuracy;
+            HealthProcessor.Health.Value = snapshot.Health;
+
+            if (snapshot.HasFailed && !HealthProcessor.HasFailed)
+                HealthProcessor.TriggerFailure();
+        }
+
+        #endregion
 
         /// <summary>
         /// Peersu!: maximum time to wait for the peer's completion before forcing the results screen
@@ -1642,6 +1897,19 @@ namespace osu.Game.Screens.Play
                 peersuGameplaySync.PlaybackControlReceived -= onPeersuPlaybackControlReceived;
                 peersuGameplaySync.GameplayCompleteReceived -= onPeersuGameplayComplete;
                 peersuGameplaySync.BreakSkipReceived -= onPeersuBreakSkipReceived;
+
+                // Peersu! Part 5: stop the HUD snapshot loop, detach the judgment-correction / HUD-sync
+                // handlers, and clear the correction state (pending fallbacks become no-ops).
+                peersuHudSyncActive = false;
+                peersuGameplaySync.JudgmentSyncReceived -= onPeersuJudgmentSync;
+                peersuGameplaySync.HudSyncReceived -= onPeersuHudSync;
+
+                if (peersuOnNewJudgement != null)
+                    ScoreProcessor.NewJudgement -= peersuOnNewJudgement;
+
+                peersuLocalResults.Clear();
+                peersuPendingCorrections.Clear();
+                peersuDeferredMisses.Clear();
 
                 // Peersu! Part 2: detach the gameplay-pause mirror bound during clock setup and reset it, so a
                 // stale paused flag can never gate the menu-cursor overlay after this screen exits.

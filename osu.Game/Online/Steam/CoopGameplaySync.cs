@@ -8,6 +8,7 @@ using System.IO;
 using System.Text;
 using osu.Framework.Bindables;
 using osu.Framework.Logging;
+using osu.Game.Rulesets.Scoring;
 using Steamworks.Data;
 
 namespace osu.Game.Online.Steam
@@ -295,6 +296,19 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public event Action<byte, double> PlaybackControlReceived;
 
+        /// <summary>
+        /// Raised when the authoritative player judges a hit object (AimBias / TapBias only).
+        /// Arguments: hit object index, authoritative judgment result. The local player applies
+        /// it only when it differs from its own local prediction (diff-only correction).
+        /// </summary>
+        public event Action<int, HitResult> JudgmentSyncReceived;
+
+        /// <summary>
+        /// Raised when an authoritative HUD snapshot arrives (~30Hz + on judgment / fail changes).
+        /// The non-authoritative player locks its HUD to the snapshot's values.
+        /// </summary>
+        public event Action<CoopHudSnapshot> HudSyncReceived;
+
         /// <summary>Raised on each throttled score/HUD snapshot from the peer.</summary>
         public event Action<long, double> ScoreSnapshotReceived;
 
@@ -346,6 +360,62 @@ namespace osu.Game.Online.Steam
 
         /// <summary>Most recent health value reported by the peer (for HUD reconciliation).</summary>
         public double PeerHealth { get; private set; }
+
+        /// <summary>
+        /// The active sync bias mode, mirrored from the session's bindable (host-authoritative;
+        /// defaults to <see cref="CoopSyncBias.AimBias"/>).
+        /// </summary>
+        public CoopSyncBias SyncBias => session.SyncBias.Value;
+
+        /// <summary>
+        /// Whether the local player holds hit authority for the current round: the Aimer in
+        /// AimBias, the Tapper in TapBias, nobody in Balanced. The authority sends per-object
+        /// judgment corrections (MSG_JUDGMENT_SYNC).
+        /// </summary>
+        public bool IsSimulationAuthority => SyncBias switch
+        {
+            CoopSyncBias.AimBias => session.LocalRole.Value == CoopRole.Aim,
+            CoopSyncBias.TapBias => session.LocalRole.Value == CoopRole.Tap,
+            _ => false,
+        };
+
+        /// <summary>
+        /// Whether the local player broadcasts authoritative HUD snapshots (MSG_HUD_SYNC): the
+        /// simulation authority in AimBias / TapBias, the host in Balanced (nobody receives one
+        /// in Balanced — both sides run their own raw simulation).
+        /// </summary>
+        public bool IsHudAuthority => SyncBias switch
+        {
+            CoopSyncBias.Balanced => session.IsHost,
+            _ => IsSimulationAuthority,
+        };
+
+        /// <summary>
+        /// Milliseconds the local (non-authoritative) player seeks its gameplay clock forward at
+        /// start so it effectively begins RTT / 2 earlier than the authoritative player: the
+        /// Tapper in AimBias, the Aimer in TapBias. This aligns the non-authority's tap / aim
+        /// packets with the authority's live beatmap time one-way over Steam. 0 in Balanced or
+        /// when no RTT has been measured yet.
+        /// </summary>
+        public double ClockStartStaggerMs => SyncBias switch
+        {
+            CoopSyncBias.AimBias when session.LocalRole.Value == CoopRole.Tap => Math.Max(0, session.SmoothedRttMs / 2),
+            CoopSyncBias.TapBias when session.LocalRole.Value == CoopRole.Aim => Math.Max(0, session.SmoothedRttMs / 2),
+            _ => 0,
+        };
+
+        /// <summary>
+        /// Whether the local player runs invisible Relax-style hit prediction: in TapBias the
+        /// Aimer's cursor auto-judging objects it hovers over on beat (their local taps are
+        /// gated off, and the Tapper is authoritative). False in AimBias / Balanced.
+        /// </summary>
+        public bool ShouldPredictLocalHits => SyncBias == CoopSyncBias.TapBias && session.LocalRole.Value == CoopRole.Aim && session.IsCoopSessionActive;
+
+        /// <summary>
+        /// Latest smoothed round-trip time (ms) reported by the session (EMA of PING / PONG). Used for
+        /// the clock-start stagger and miss-deferral fallback timing on the non-authoritative player.
+        /// </summary>
+        public double SmoothedRttMs => session.SmoothedRttMs;
 
         private readonly SteamP2PSession session;
         private bool disposed;
@@ -474,6 +544,31 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
+        /// Sends the authoritative judgment for a hit object to the peer (the diff-only
+        /// correction source for AimBias / TapBias). No-op unless the local player holds hit
+        /// authority and a round is active. Sent no-nagle.
+        /// </summary>
+        public void SendJudgmentSync(int hitObjectIndex, HitResult judgment)
+        {
+            if (disposed || !IsActive || !IsSimulationAuthority || judgment == HitResult.None)
+                return;
+
+            session.SendMessage(CoopProtocol.JudgmentSyncPayload(hitObjectIndex, judgment), SendType.NoNagle);
+        }
+
+        /// <summary>
+        /// Broadcasts an authoritative HUD snapshot to the peer (~30Hz + on judgment / fail
+        /// changes). No-op unless the local player holds HUD authority. Sent no-delay.
+        /// </summary>
+        public void SendHudSnapshot(CoopHudSnapshot snapshot)
+        {
+            if (disposed || !IsActive || !IsHudAuthority)
+                return;
+
+            session.SendMessage(CoopProtocol.HudSyncPayload(snapshot), SendType.NoDelay);
+        }
+
+        /// <summary>
         /// Routes an incoming relay message into the gameplay-sync protocol. Public so tests (and the
         /// session) can feed raw packets directly. Raises the corresponding events on the caller's
         /// thread — callers are responsible for update-thread dispatch.
@@ -541,6 +636,18 @@ namespace osu.Game.Online.Steam
             if (CoopProtocol.TryParseBreakSkip(data, out double breakSkipTargetMs))
             {
                 BreakSkipReceived?.Invoke(breakSkipTargetMs);
+                return;
+            }
+
+            if (CoopProtocol.TryParseJudgmentSync(data, out int judgmentObjectIndex, out HitResult judgment))
+            {
+                JudgmentSyncReceived?.Invoke(judgmentObjectIndex, judgment);
+                return;
+            }
+
+            if (CoopProtocol.TryParseHudSync(data, out CoopHudSnapshot hudSnapshot))
+            {
+                HudSyncReceived?.Invoke(hudSnapshot);
                 return;
             }
 

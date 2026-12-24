@@ -41,10 +41,10 @@ namespace osu.Game.Rulesets.Osu.UI
         }
 
         [BackgroundDependencyLoader]
-        private void load(ReplayPlayer? replayPlayer, CoopInputSync? peersuInputSync)
+        private void load(ReplayPlayer? replayPlayer, CoopInputSync? peersuInputSync, CoopGameplaySync? peersuGameplaySync)
         {
             if (peersuInputSync != null)
-                KeyBindingInputManager.Add(new CoopInputBridge(KeyBindingInputManager, Playfield, peersuInputSync));
+                KeyBindingInputManager.Add(new CoopInputBridge(KeyBindingInputManager, Playfield, peersuInputSync, peersuGameplaySync, FrameStableClock));
 
             if (replayPlayer != null)
             {

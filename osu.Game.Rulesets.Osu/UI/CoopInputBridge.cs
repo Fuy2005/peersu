@@ -9,6 +9,9 @@ using System.Linq;
 using osu.Framework.Graphics;
 using osu.Framework.Input.StateChanges;
 using osu.Game.Online.Steam;
+using osu.Game.Rulesets.Osu.Objects;
+using osu.Game.Rulesets.Osu.Objects.Drawables;
+using osu.Game.Rulesets.UI;
 using osuTK;
 
 namespace osu.Game.Rulesets.Osu.UI
@@ -50,6 +53,8 @@ namespace osu.Game.Rulesets.Osu.UI
         private readonly OsuInputManager inputManager;
         private readonly OsuPlayfield playfield;
         private readonly CoopInputSync inputSync;
+        private readonly CoopGameplaySync gameplaySync;
+        private readonly IFrameStableClock gameplayClock;
 
         // Remote state received from the peer (events fire on the update thread, possibly between update ticks).
         private bool hasPendingRemoteCursor;
@@ -64,11 +69,19 @@ namespace osu.Game.Rulesets.Osu.UI
         private bool cursorGateOverridden;
         private bool tapGateOverridden;
 
-        public CoopInputBridge(OsuInputManager inputManager, OsuPlayfield playfield, CoopInputSync inputSync)
+        // Local hit prediction state (TapBias Aim role): objects already auto-judged locally, plus the
+        // pending release of a predicted press (held briefly, then released in Update()).
+        private readonly HashSet<OsuHitObject> predictedHitObjects = new();
+        private bool pendingPredictedRelease;
+        private double pendingPredictedReleaseTime;
+
+        public CoopInputBridge(OsuInputManager inputManager, OsuPlayfield playfield, CoopInputSync inputSync, CoopGameplaySync gameplaySync, IFrameStableClock gameplayClock)
         {
             this.inputManager = inputManager;
             this.playfield = playfield;
             this.inputSync = inputSync;
+            this.gameplaySync = gameplaySync;
+            this.gameplayClock = gameplayClock;
 
             inputSync.PeerCursorMoved += onPeerCursorMoved;
             inputSync.PeerTap += onPeerTap;
@@ -85,12 +98,14 @@ namespace osu.Game.Rulesets.Osu.UI
                 clearQueuedRemoteInput();
                 restoreCursorGate();
                 restoreTapGate();
+                drainPendingPredictedPress();
                 return;
             }
 
             applyRoleGating();
             applyRemoteInput();
             captureLocalInput();
+            updateLocalHitPrediction();
         }
 
         protected override void Dispose(bool isDisposing)
@@ -312,6 +327,99 @@ namespace osu.Game.Rulesets.Osu.UI
             }
 
             lastTapSenderState = isTapSender;
+        }
+
+        #endregion
+
+        #region local hit prediction (TapBias)
+
+        /// <summary>
+        /// How early before an object's start time a predicted hit may fire (mirrors OsuModRelax's leniency).
+        /// </summary>
+        private const double prediction_leniency_ms = 12;
+
+        /// <summary>
+        /// How long a predicted press is held before releasing. A same-frame press + release is a no-op in the
+        /// input pipeline (the net state change is zero), so predicted taps hold briefly, then release.
+        /// </summary>
+        private const double predicted_hold_ms = 25;
+
+        /// <summary>
+        /// Peersu! Part 5: invisible Relax-style hit prediction for the Aim role in TapBias. The Aimer's own
+        /// taps are gated off, so their cursor auto-judges objects it hovers over on beat — giving zero-latency
+        /// local hit feedback while the Tapper stays the authoritative player. Predicted hits run through the
+        /// normal judgement pipeline (the Tapper's authoritative judgments correct them via the co-op sync) and
+        /// are never sent over the wire (only the Tap role captures taps).
+        /// </summary>
+        private void updateLocalHitPrediction()
+        {
+            bool active = gameplaySync != null && gameplaySync.ShouldPredictLocalHits
+                          && gameplayClock != null && !gameplayClock.IsPaused.Value && !gameplayClock.IsRewinding;
+
+            if (!active)
+            {
+                // Prediction stopped (session ended, paused, rewinding): drain any pending press so the
+                // injected button can never stay stuck down.
+                drainPendingPredictedPress();
+                return;
+            }
+
+            double time = playfield.Clock.CurrentTime;
+
+            if (pendingPredictedRelease && time >= pendingPredictedReleaseTime)
+            {
+                inputManager.KeyBindingContainer.TriggerReleased(OsuAction.LeftButton);
+                pendingPredictedRelease = false;
+            }
+
+            foreach (var drawable in playfield.HitObjectContainer.AliveObjects.OfType<DrawableOsuHitObject>())
+            {
+                // AliveObjects is time-ordered: nothing later than this can be within the leniency window yet.
+                if (time < drawable.HitObject.StartTime - prediction_leniency_ms)
+                    break;
+
+                if (drawable.IsHit)
+                    continue;
+
+                switch (drawable)
+                {
+                    case DrawableHitCircle circle:
+                        triggerPredictedHit(circle, time);
+                        break;
+
+                    case DrawableSlider slider when !slider.HeadCircle.IsHit:
+                        triggerPredictedHit(slider.HeadCircle, time);
+                        break;
+                }
+            }
+        }
+
+        private void triggerPredictedHit(DrawableHitCircle drawable, double time)
+        {
+            if (!drawable.HitArea.IsHovered)
+                return;
+
+            // Only fire while the object is actually inside its hit window (relax leniency is baked into CanBeHit).
+            if (drawable.HitObject.HitWindows == null || !drawable.HitObject.HitWindows.CanBeHit(time - drawable.HitObject.StartTime))
+                return;
+
+            // Dedup: a press is judged over the following frames, during which the object stays un-hit —
+            // re-triggering every frame would queue multiple judgements on the same object.
+            if (!predictedHitObjects.Add(drawable.HitObject))
+                return;
+
+            inputManager.KeyBindingContainer.TriggerPressed(OsuAction.LeftButton);
+            pendingPredictedRelease = true;
+            pendingPredictedReleaseTime = time + predicted_hold_ms;
+        }
+
+        private void drainPendingPredictedPress()
+        {
+            if (pendingPredictedRelease)
+            {
+                inputManager.KeyBindingContainer.TriggerReleased(OsuAction.LeftButton);
+                pendingPredictedRelease = false;
+            }
         }
 
         #endregion

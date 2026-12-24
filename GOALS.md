@@ -77,7 +77,7 @@ When SteamP2PSession.IsCoopSessionActive && !IsHost, keep the client's UI lookin
 Verification:
 - Ensure "dotnet build osu.Desktop" passes with 0 warnings and 0 errors, and update PROGRESS.md.
 
-[ ] Implement Part 5 (Sync Bias Modes, Diff-Only Hit Correction & Authoritative HUD Sync) for peersu!:
+[x] Implement Part 5 (Sync Bias Modes, Diff-Only Hit Correction & Authoritative HUD Sync) for peersu!:
 
 ================================================================================
 PART 5: SYNC BIAS MODES, DIFF-ONLY HIT CORRECTION & AUTHORITATIVE HUD SYNC

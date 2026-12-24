@@ -50,6 +50,7 @@ namespace osu.Game.Overlays.Settings.Sections
         private MaskedRoomCodeBox roomCodeBox;
         private ClickableContainer eyeToggle;
         private SpriteIcon eyeIcon;
+        private SettingsEnumDropdown<CoopSyncBias> syncBiasDropdown;
 
         public PeersuConnectionSettings()
         {
@@ -210,6 +211,41 @@ namespace osu.Game.Overlays.Settings.Sections
             codeRow.Add(roomCodeBox);
             codeRow.Add(eyeToggle);
             AddInternal(codeRow);
+
+            // sync bias mode (GOALS.md Part 5): host-only control — clients mirror the host's value
+            // through the built-in MSG_SYNC_BIAS packet and see the dropdown disabled.
+            syncBiasDropdown = new SettingsEnumDropdown<CoopSyncBias>
+            {
+                LabelText = "Sync bias mode (host controls)",
+            };
+            syncBiasDropdown.Current.Value = session.SyncBias.Value;
+            syncBiasDropdown.Current.Disabled = !session.IsHost;
+
+            syncBiasDropdown.Current.ValueChanged += value =>
+            {
+                if (!session.IsHost)
+                {
+                    // clients mirror the host's bias; reject local edits.
+                    syncBiasDropdown.Current.Value = session.SyncBias.Value;
+                    return;
+                }
+
+                session.SetSyncBias(value.NewValue);
+            };
+
+            session.SyncBias.ValueChanged += value =>
+            {
+                if (syncBiasDropdown != null && value.NewValue != syncBiasDropdown.Current.Value)
+                    syncBiasDropdown.Current.Value = value.NewValue;
+            };
+
+            session.IsHostBindable.ValueChanged += _ =>
+            {
+                if (syncBiasDropdown != null)
+                    syncBiasDropdown.Current.Disabled = !session.IsHost;
+            };
+
+            AddInternal(syncBiasDropdown);
 
             // State/RoomCode fire from Steam callback threads — marshal UI updates to the update thread.
             session.State.BindValueChanged(_ => Schedule(updateVisibility), true);

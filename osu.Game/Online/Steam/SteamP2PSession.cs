@@ -101,6 +101,25 @@ namespace osu.Game.Online.Steam
         /// <summary>The peer's current co-op role. Always the inverse of <see cref="LocalRole"/> while connected.</summary>
         public readonly Bindable<CoopRole> PeerRole = new Bindable<CoopRole>(CoopRole.Tap);
 
+        /// <summary>
+        /// The active sync bias mode (GOALS.md Part 5). Host-authoritative: the host changes it via
+        /// <see cref="SetSyncBias"/> (pushed reliably to the peer); clients mirror the host's value
+        /// through the built-in <see cref="CoopProtocol.MSG_SYNC_BIAS"/> message.
+        /// </summary>
+        public readonly Bindable<CoopSyncBias> SyncBias = new Bindable<CoopSyncBias>(CoopSyncBias.AimBias);
+
+        /// <summary>
+        /// Smoothed round-trip time to the peer in milliseconds (EMA of ping/pong probes), 0 until
+        /// the first probe completes. Drives the RTT / 2 gameplay-clock stagger for the authoritative
+        /// player in AimBias / TapBias.
+        /// </summary>
+        public double SmoothedRttMs { get; private set; }
+
+        private long lastPingSentTimeMs;
+
+        /// <summary>Interval between RTT probes while a peer is connected.</summary>
+        private const long PING_INTERVAL_MS = 1000;
+
         private bool isHost;
 
         /// <summary>
@@ -417,6 +436,8 @@ namespace osu.Game.Online.Steam
                     RoomCode.Value = string.Empty;
                     PeerCount.Value = 0;
                     State.Value = SteamSessionState.Idle;
+                    SyncBias.Value = CoopSyncBias.AimBias;
+                    resetRttState();
                     return;
                 }
 
@@ -491,6 +512,42 @@ namespace osu.Game.Online.Steam
         {
             LocalRole.Value = role;
             SendMessage(CoopProtocol.RoleChangePayload(role));
+        }
+
+        /// <summary>
+        /// Sets the sync bias mode and pushes it reliably to the peer. Host-only: clients mirror the
+        /// host's setting through the built-in <see cref="CoopProtocol.MSG_SYNC_BIAS"/> message and
+        /// must not change it themselves. No-op while not host or not connected.
+        /// </summary>
+        public void SetSyncBias(CoopSyncBias bias)
+        {
+            if (disposed || !isHost || !IsCoopSessionActive)
+                return;
+
+            SyncBias.Value = bias;
+            SendMessage(CoopProtocol.SyncBiasPayload(bias), SendType.Reliable);
+        }
+
+        /// <summary>
+        /// Folds a ping/pong probe reply into <see cref="SmoothedRttMs"/> (exponential moving
+        /// average). Stale, implausible or clock-skewed probes are ignored.
+        /// </summary>
+        private void updateRttFromPong(long sentTimestampMs)
+        {
+            double rtt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - sentTimestampMs;
+
+            // reject stale probes and gross clock skew between the two machines
+            if (rtt < 0 || rtt > 10000)
+                return;
+
+            SmoothedRttMs = SmoothedRttMs <= 0 ? rtt : SmoothedRttMs * 0.8 + rtt * 0.2;
+        }
+
+        /// <summary>Resets the RTT probe state (called whenever a peer connection becomes active).</summary>
+        private void resetRttState()
+        {
+            SmoothedRttMs = 0;
+            lastPingSentTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         }
 
         /// <summary>
@@ -635,6 +692,12 @@ namespace osu.Game.Online.Steam
                     hasActiveConnection = true;
                     relayFirstMessageLogged = false;
                     assignDeterministicRoles();
+                    resetRttState();
+
+                    // the host pushes the current sync bias so the peer mirrors it before gameplay starts.
+                    if (isHost)
+                        SendMessage(CoopProtocol.SyncBiasPayload(SyncBias.Value), SendType.Reliable);
+
                     State.Value = SteamSessionState.Connected;
                     PeerConnected?.Invoke();
                     break;
@@ -694,6 +757,25 @@ namespace osu.Game.Online.Steam
                     LocalRole.Value = CoopProtocol.Opposite(peerRole);
                 }
 
+                // built-in Part 5 protocol messages (handled here, not dispatched to consumers):
+                if (CoopProtocol.TryParseSyncBias(buffer, out CoopSyncBias receivedBias) && !isHost)
+                {
+                    SyncBias.Value = receivedBias;
+                    return;
+                }
+
+                if (CoopProtocol.TryParsePing(buffer, out long pingTimestampMs))
+                {
+                    SendMessage(CoopProtocol.PongPayload(pingTimestampMs), SendType.NoDelay);
+                    return;
+                }
+
+                if (CoopProtocol.TryParsePong(buffer, out long pongTimestampMs))
+                {
+                    updateRttFromPong(pongTimestampMs);
+                    return;
+                }
+
                 MessageReceived?.Invoke(buffer);
             });
         }
@@ -709,6 +791,19 @@ namespace osu.Game.Online.Steam
         {
             if (disposed)
                 return;
+
+            // periodically probe the RTT (ping/pong) while connected so SmoothedRttMs stays fresh
+            // for the AimBias / TapBias clock stagger.
+            if (IsCoopSessionActive)
+            {
+                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+                if (nowMs - lastPingSentTimeMs >= PING_INTERVAL_MS)
+                {
+                    lastPingSentTimeMs = nowMs;
+                    SendMessage(CoopProtocol.PingPayload(nowMs), SendType.NoDelay);
+                }
+            }
 
             try
             {
@@ -742,6 +837,12 @@ namespace osu.Game.Online.Steam
 
             loopbackConnected = true;
             assignDeterministicRoles();
+            resetRttState();
+
+            // the host pushes the current sync bias so the peer mirrors it before gameplay starts.
+            if (isHost)
+                SendMessage(CoopProtocol.SyncBiasPayload(SyncBias.Value), SendType.Reliable);
+
             State.Value = SteamSessionState.Connected;
             PeerCount.Value = 1;
             PeerConnected?.Invoke();
@@ -792,6 +893,25 @@ namespace osu.Game.Online.Steam
                     LocalRole.Value = CoopProtocol.Opposite(peerRole);
                 }
 
+                // built-in Part 5 protocol messages (mirrors HandleRelayMessage):
+                if (CoopProtocol.TryParseSyncBias(buffer, out CoopSyncBias receivedBias) && !isHost)
+                {
+                    SyncBias.Value = receivedBias;
+                    return;
+                }
+
+                if (CoopProtocol.TryParsePing(buffer, out long pingTimestampMs))
+                {
+                    SendMessage(CoopProtocol.PongPayload(pingTimestampMs), SendType.NoDelay);
+                    return;
+                }
+
+                if (CoopProtocol.TryParsePong(buffer, out long pongTimestampMs))
+                {
+                    updateRttFromPong(pongTimestampMs);
+                    return;
+                }
+
                 MessageReceived?.Invoke(buffer);
             });
         }
@@ -805,6 +925,10 @@ namespace osu.Game.Online.Steam
         {
             expectingJoin = false;
             setIsHost(false);
+
+            // a fresh session starts from the default bias with no stale RTT sample.
+            SyncBias.Value = CoopSyncBias.AimBias;
+            resetRttState();
 
             if (hasLobby)
             {
