@@ -154,6 +154,7 @@ namespace osu.Game.Overlays.Toolbar
             if (shouldShow)
             {
                 Width = switch_width;
+                InvalidateParentAutoSize();
                 this.FadeIn(150, Easing.OutQuint);
             }
             else
@@ -162,9 +163,25 @@ namespace osu.Game.Overlays.Toolbar
                 Scheduler.AddDelayed(() =>
                 {
                     if (!shown)
+                    {
                         Width = 0;
+                        InvalidateParentAutoSize();
+                    }
                 }, 150);
             }
+        }
+
+        /// <summary>
+        /// Notifies the toolbar's auto-sizing ancestors that the switch's slot width just changed.
+        /// A Width change only emits DrawSize invalidation, which auto-sizing containers (which
+        /// re-measure on RequiredParentSizeToFit/Presence) ignore — without this the expanded
+        /// switch never receives a layout slot. Same root cause as the "Transfer Host never
+        /// renders" bug fixed in <see cref="CoopTransferHostButton"/>.
+        /// </summary>
+        private void InvalidateParentAutoSize()
+        {
+            for (Drawable d = this; d != null; d = d.Parent)
+                d.Invalidate(Invalidation.RequiredParentSizeToFit);
         }
 
         private void updateRole(CoopRole role)

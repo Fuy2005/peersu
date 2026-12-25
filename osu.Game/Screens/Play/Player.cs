@@ -793,7 +793,19 @@ namespace osu.Game.Screens.Play
 
         protected virtual void RequestIntroSkip()
         {
+            // Peersu! Part 3: in a co-op session only the host may trigger the intro skip — the client's
+            // skip input is hidden/disabled (see SkipOverlay) and the host's broadcast is the single
+            // source of truth. This guard also covers any non-overlay caller.
+            if (peersuGameplaySync != null && peersuGameplaySync.IsCoopSessionActive && !peersuGameplaySync.IsHost)
+                return;
+
             PerformIntroSkip();
+
+            // Peersu! Part 3: broadcast the post-skip clock position (MSG_PLAYBACK_CONTROL / SKIP) so the
+            // peer seeks to the exact same time and both players resume in lockstep. MasterGameplayClock-
+            // Container.Skip seeks synchronously, so CurrentTime is already the skip target here.
+            if (peersuGameplaySync != null && peersuGameplaySync.IsCoopSessionActive)
+                broadcastPeersuPlaybackControl(CoopProtocol.PLAYBACK_SKIP, GameplayClockContainer?.CurrentTime ?? 0);
         }
 
         /// <summary>
@@ -1312,6 +1324,7 @@ namespace osu.Game.Screens.Play
                 case CoopProtocol.PLAYBACK_RESUME: return "RESUME";
                 case CoopProtocol.PLAYBACK_RESTART: return "RESTART";
                 case CoopProtocol.PLAYBACK_EXIT: return "EXIT";
+                case CoopProtocol.PLAYBACK_SKIP: return "SKIP";
                 default: return $"UNKNOWN(0x{control:X2})";
             }
         }
@@ -1357,6 +1370,15 @@ namespace osu.Game.Screens.Play
                     peersuSuppressPlaybackBroadcast = true;
                     PerformExit();
                     peersuSuppressPlaybackBroadcast = false;
+                    break;
+
+                case CoopProtocol.PLAYBACK_SKIP:
+                    // Peersu! Part 3: the host skipped a skippable section (e.g. the intro) and carried its
+                    // post-skip clock position. Seek there so both players resume at the exact same time.
+                    // Ignore stale broadcasts — the local clock already reached or passed the target.
+                    Logger.Log("Peersu!: peer skip received; mirroring skip target.");
+                    if (GameplayClockContainer != null && GameplayClockContainer.CurrentTime < timestampMs)
+                        Seek(timestampMs);
                     break;
             }
         }

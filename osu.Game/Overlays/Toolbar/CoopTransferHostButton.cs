@@ -162,6 +162,7 @@ namespace osu.Game.Overlays.Toolbar
             if (shouldShow)
             {
                 Width = button_width;
+                InvalidateParentAutoSize();
                 this.FadeIn(150, Easing.OutQuint);
 
                 // Run 3 observability: the live-test report could not tell whether the button ever
@@ -174,9 +175,27 @@ namespace osu.Game.Overlays.Toolbar
                 Scheduler.AddDelayed(() =>
                 {
                     if (!shown)
+                    {
                         Width = 0;
+                        InvalidateParentAutoSize();
+                    }
                 }, 150);
             }
+        }
+
+        /// <summary>
+        /// Notifies the toolbar's auto-sizing ancestors that this button's slot width just changed.
+        /// Setting <see cref="Drawable.Width"/> only emits a DrawSize invalidation, but every
+        /// auto-sizing container in the path (the toolbar's FillFlowContainer, the right-button
+        /// container and the toolbar grid) only re-measures its children when
+        /// RequiredParentSizeToFit/Presence is invalidated. Without this notification the expanded
+        /// button never receives a layout slot and the toolbar keeps its old width — the root cause
+        /// of the "Transfer Host never renders" bug.
+        /// </summary>
+        private void InvalidateParentAutoSize()
+        {
+            for (Drawable d = this; d != null; d = d.Parent)
+                d.Invalidate(Invalidation.RequiredParentSizeToFit);
         }
     }
 }

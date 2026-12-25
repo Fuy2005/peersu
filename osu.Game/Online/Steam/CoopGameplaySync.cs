@@ -39,7 +39,7 @@ namespace osu.Game.Online.Steam
         public const byte MSG_GAMEPLAY_COMPLETE = 0x09;
 
         /// <summary>
-        /// Playback control request (pause / resume / restart / exit) with the sender's current
+        /// Playback control request (pause / resume / restart / exit / skip) with the sender's current
         /// beatmap time so the receiver can align its own clock.
         /// Wire format: <c>[id][byte control][double timestampMs]</c> (10 bytes exactly).
         /// </summary>
@@ -82,6 +82,13 @@ namespace osu.Game.Online.Steam
         /// instead of hanging on "Waiting for peer..." until the ready-timeout fallback fires.
         /// </summary>
         public const byte PLAYBACK_CANCEL_LOAD = 4;
+
+        /// <summary>
+        /// Peersu! Part 3: the sender skipped a skippable section (e.g. the intro) and carried its
+        /// post-skip beatmap time, so the receiver seeks to the exact same point and both players
+        /// resume in lockstep (see <see cref="CoopGameplaySync.BroadcastPlaybackControl"/>).
+        /// </summary>
+        public const byte PLAYBACK_SKIP = 5;
 
         /// <summary>Maximum accepted beatmap hash length in a gameplay-start message (defensive bound).</summary>
         private const int MAX_GAMEPLAY_HASH_LENGTH = 64;
@@ -193,7 +200,7 @@ namespace osu.Game.Online.Steam
             if (data == null || data.Length != 10 || data[0] != MSG_PLAYBACK_CONTROL)
                 return false;
 
-            if (data[1] > PLAYBACK_CANCEL_LOAD)
+            if (data[1] > PLAYBACK_SKIP)
                 return false;
 
             if (double.IsNaN(data.ReadDoubleAt(2)) || double.IsInfinity(data.ReadDoubleAt(2)) || data.ReadDoubleAt(2) < 0)
@@ -534,13 +541,13 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
-        /// Broadcasts a playback control request (pause / resume / restart / exit / cancel-load). Either
+        /// Broadcasts a playback control request (pause / resume / restart / exit / cancel-load / skip). Either
         /// player may send; the peer applies it via <see cref="PlaybackControlReceived"/> — except
         /// <see cref="CoopProtocol.PLAYBACK_CANCEL_LOAD"/>, which is intercepted and raised as <see cref="LoadCancelReceived"/>.
         /// </summary>
         public bool BroadcastPlaybackControl(byte control, double timestampMs)
         {
-            if (disposed || !IsActive || control > CoopProtocol.PLAYBACK_CANCEL_LOAD)
+            if (disposed || !IsActive || control > CoopProtocol.PLAYBACK_SKIP)
                 return false;
 
             return session.SendMessage(CoopProtocol.PlaybackControlPayload(control, timestampMs));
