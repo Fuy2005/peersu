@@ -347,3 +347,12 @@ FodyWeavers.xsd
 
 # Peersu! packaged releases (assembled by package-release.ps1)
 /dist/
+
+# Peersu! repo hygiene: runtime/dev artifacts that must never be tracked
+logs/
+VM-logs/
+.tmp/
+reference-src/
+pasted-message-*.txt
+*.lnk
+*.bz2
