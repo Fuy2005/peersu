@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using osu.Framework.Development;
 using osu.Framework.Graphics;
 using osu.Framework.Input.StateChanges;
 using osu.Game.Online.Steam;
@@ -114,8 +115,16 @@ namespace osu.Game.Rulesets.Osu.UI
             inputSync.PeerTap -= onPeerTap;
             inputSync.PeerInputState -= onPeerInputState;
 
-            restoreCursorGate();
-            restoreTapGate();
+            // Peersu!: restoring the role gates touches the Realm-backed key binding store
+            // (AllowUserTapInputs → ReloadMappings), which must only run on the update thread. When
+            // gameplay is exited this bridge can be disposed on a background disposal queue, so the
+            // gates are only restored here when actually on the update thread — otherwise the input
+            // manager is being torn down together with us and there are no live gates left to restore.
+            if (ThreadSafety.IsUpdateThread)
+            {
+                restoreCursorGate();
+                restoreTapGate();
+            }
 
             base.Dispose(isDisposing);
         }

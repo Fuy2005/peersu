@@ -47,6 +47,10 @@ namespace osu.Game.Rulesets.Osu
         /// so only the Tap peer's remotely injected clicks hit circles. Programmatic injection via
         /// <c>KeyBindingContainer.TriggerPressed</c> is unaffected — it does not go through the binding table.
         /// </summary>
+        /// <remarks>
+        /// Setting this reloads the Realm-backed key binding store, so it must only be assigned from the update
+        /// thread — never from a background disposal queue (see <c>CoopInputBridge.Dispose</c>).
+        /// </remarks>
         public bool AllowUserTapInputs
         {
             get => ((OsuKeyBindingContainer)KeyBindingContainer).AllowUserTapInputs;
