@@ -1134,6 +1134,13 @@ namespace osu.Game.Screens.Play
         /// </summary>
         protected virtual void PerformFail()
         {
+            // Peersu!: failing is strictly single-use. Co-op judgement corrections can revert and re-apply
+            // results after the fail has already been triggered (a correction revert clears
+            // HealthProcessor's fail flag), which would otherwise re-enter this path and restart the fail
+            // animation / re-conclude the score. Ignore any repeat trigger cleanly.
+            if (GameplayState.HasFailed)
+                return;
+
             Debug.Assert(!GameplayState.HasFailed);
             Debug.Assert(!GameplayState.HasPassed);
             Debug.Assert(!GameplayState.HasQuit);

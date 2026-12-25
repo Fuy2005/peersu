@@ -1,9 +1,10 @@
 # PROGRESS.md — Peersu!
 
 ## Current Status
-- All `GOALS.md` Live Test Bug Fixes parts `[DONE]` (Parts 1–6); release packaged and verified.
+- `GOALS.md` Live Test Bug Fixes Run 2 in progress (Parts 1–5): Part 1 `[DONE]`, next up: Part 2. Run 1 complete; release packaged and verified.
 
 ## Recent Log Entries
+- **[DONE] GOALS.md Run 2 Part 1 — idempotent fail handling.** `Player.PerformFail()` now returns early when `GameplayState.HasFailed` is already set, and `FailAnimationContainer.Start()` ignores repeat calls instead of throwing — co-op judgement corrections (`RevertResult`) can clear `HealthProcessor`'s fail flag and re-trigger the fail chain after the animation already started, which crashed with `Animation cannot be started more than once` (`dotnet build osu.Desktop` → 0 warnings, 0 errors).
 - **[DONE] GOALS.md Part 6 — build & package verification.** `dotnet build osu.Desktop` passes Debug and Release with 0 warnings / 0 errors, and `package-release.ps1` assembles a complete `dist\peersu!\` (342 files / 653 MB: `peersu!.exe` launcher, full `bin\`, `logs\`).
 - **[DONE] GOALS.md Part 5 — intro skip button preserved across the co-op ready handshake.** `SkipOverlay` now defers its "nothing to skip" expiry decision while the gameplay clock is held paused pre-start, then re-anchors `displayTime` to the clock's actual start position once it runs, so the Skip button survives the handshake and shows for maps with intros (`dotnet build osu.Desktop` → 0 warnings, 0 errors).
 - **[DONE] GOALS.md Part 4 — client routing to mirrored song select, locked `FilterControl`, `0.00★` flicker & preview audio.** Connected non-host peers now enter the mirrored song select via a session-state watcher, and `FilterControl` reverts local edits while mirroring the host's search/sort/group; the wire state syncs ranked status and circle/slider/spinner counts (ruleset-agnostic interface classification), `BeatmapDifficultyCache` skips recalc for file-less remote beatmaps, and already-cached preview clips now switch `MusicController` immediately on difficulty change (`dotnet build osu.Desktop` → 0 warnings, 0 errors).

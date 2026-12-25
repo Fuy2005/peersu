@@ -107,11 +107,14 @@ namespace osu.Game.Screens.Play
         /// <summary>
         /// Start the fail animation playing.
         /// </summary>
-        /// <exception cref="InvalidOperationException">Thrown if started more than once.</exception>
+        /// <remarks>
+        /// Peersu!: strictly idempotent — repeated fail triggers (e.g. co-op judgement corrections re-entering
+        /// the fail path) are ignored cleanly instead of throwing.
+        /// </remarks>
         public void Start()
         {
-            if (started) throw new InvalidOperationException("Animation cannot be started more than once.");
-            if (filtersRemoved) throw new InvalidOperationException("Animation cannot be started after filters have been removed.");
+            if (started || filtersRemoved)
+                return;
 
             started = true;
 
