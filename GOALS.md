@@ -16,5 +16,5 @@
   - Populate each carousel `BeatmapInfo`'s `StarRating` directly from its corresponding entry in the host's streamed manifest/viewport data (and ensure `BeatmapDifficultyCache` returns that per-beatmap star rating rather than `0.00★` or only the active selection's rating).
   - Fix the **Transfer Host** button in `Toolbar.cs` so it is visibly rendered (`Alpha = 1`, proper size/layout) next to the `Aim / Tap` switch whenever connected as the session host (`State == Connected && IsHost && !CoopGameplaySync.IsActive`).
 
-- [ ] **Part 4 — Build & Package Verification:**
+- [x] **Part 4 — Build & Package Verification:**
   - Verify `dotnet build osu.Desktop` passes with 0 warnings and 0 errors, run `package-release.ps1` to update `dist/peersu!/`, and update `PROGRESS.md`.
