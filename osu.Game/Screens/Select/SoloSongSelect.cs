@@ -4,12 +4,14 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading.Tasks;
 using osu.Framework.Allocation;
 using osu.Framework.Audio;
 using osu.Framework.Audio.Sample;
 using osu.Framework.Bindables;
 using osu.Framework.Extensions.LocalisationExtensions;
 using osu.Framework.Graphics.Sprites;
+using osu.Framework.Extensions;
 using osu.Framework.Localisation;
 using osu.Framework.Logging;
 using osu.Framework.Screens;
@@ -764,6 +766,60 @@ namespace osu.Game.Screens.Select
             return set.Beatmaps.FirstOrDefault();
         }
 
+        [Resolved]
+        private BeatmapDifficultyCache peersuDifficultyCache { get; set; } = null!;
+
+        /// <summary>
+        /// Star ratings computed through the local difficulty cache for cards whose Realm StarRating
+        /// field is not yet populated (fresh imports carry -1). Keyed by md5 so repeated viewport
+        /// pushes reuse the computed value; the viewport is marked dirty once a rating finishes so
+        /// the mirror picks it up.
+        /// </summary>
+        private readonly Dictionary<string, double> peersuComputedStarRatings = new Dictionary<string, double>();
+        private readonly HashSet<string> peersuStarRatingsInFlight = new HashSet<string>();
+
+        private double resolvePeersuCardStarRating(BeatmapInfo beatmap)
+        {
+            if (beatmap.StarRating >= 0)
+                return beatmap.StarRating;
+
+            string md5 = beatmap.MD5Hash ?? string.Empty;
+
+            if (string.IsNullOrEmpty(md5))
+                return 0;
+
+            if (peersuComputedStarRatings.TryGetValue(md5, out double computed))
+                return computed;
+
+            requestPeersuStarRatingComputation(beatmap, md5);
+
+            return 0;
+        }
+
+        private void requestPeersuStarRatingComputation(BeatmapInfo beatmap, string md5)
+        {
+            if (!peersuStarRatingsInFlight.Add(md5))
+                return;
+
+            // The difficulty cache computes on its own scheduler; the continuation marshals back to
+            // the update thread via Schedule() before touching the caches or pushing the viewport.
+            peersuDifficultyCache.GetDifficultyAsync(beatmap).ContinueWith(task =>
+            {
+                Schedule(() =>
+                {
+                    peersuStarRatingsInFlight.Remove(md5);
+
+                    StarDifficulty? starDifficulty = task.IsCompletedSuccessfully ? task.GetResultSafely() : null;
+
+                    if (starDifficulty != null && starDifficulty.Value.Stars >= 0)
+                    {
+                        peersuComputedStarRatings[md5] = starDifficulty.Value.Stars;
+                        peersuViewportDirty = true;
+                    }
+                });
+            }, TaskScheduler.Default);
+        }
+
         private CoopViewportCard buildPeersuCard(BeatmapInfo beatmap, int cardIndex, double contentTop)
         {
             var metadata = beatmap.Metadata;
@@ -781,7 +837,7 @@ namespace osu.Game.Screens.Select
                 Artist = metadata?.Artist ?? string.Empty,
                 Mapper = metadata?.Author?.Username ?? string.Empty,
                 DifficultyName = beatmap.DifficultyName ?? string.Empty,
-                StarRating = beatmap.StarRating >= 0 ? beatmap.StarRating : 0,
+                StarRating = resolvePeersuCardStarRating(beatmap),
                 CircleSize = difficulty?.CircleSize ?? 0,
                 ApproachRate = difficulty?.ApproachRate ?? 0,
                 OverallDifficulty = difficulty?.OverallDifficulty ?? 0,

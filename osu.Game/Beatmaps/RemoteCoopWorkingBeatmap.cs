@@ -2,11 +2,17 @@
 
 #nullable disable
 
+using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using osu.Framework.Audio;
 using osu.Framework.Audio.Track;
 using osu.Framework.Graphics.Textures;
+using osu.Game.Localisation;
 using osu.Game.Online.Steam;
+using osu.Game.Rulesets;
+using osu.Game.Rulesets.Mods;
 using osu.Game.Skinning;
 
 namespace osu.Game.Beatmaps
@@ -34,6 +40,13 @@ namespace osu.Game.Beatmaps
         private readonly PeersuAssetRelay relay;
         private readonly int beatmapSetOnlineID;
         private string md5Hash;
+
+        // Hit-object counts synced from the host's selection state (-1 = unknown). Reported through
+        // GetPlayableBeatmap() so the client's song-select details show the real counts instead of
+        // 0/0/0 for the empty underlying beatmap.
+        private int circleCount = -1;
+        private int sliderCount = -1;
+        private int spinnerCount = -1;
 
         /// <summary>CDN cover variants tried in order (highest quality first).</summary>
         private static readonly string[] cdnCoverVariants = { "raw.jpg", "cover@2x.jpg", "cover.jpg" };
@@ -65,6 +78,81 @@ namespace osu.Game.Beatmaps
         {
             this.md5Hash = md5Hash ?? string.Empty;
             BeatmapInfo.MD5Hash = this.md5Hash;
+        }
+
+        /// <summary>
+        /// Syncs the hit-object counts the host classified from its loaded copy of the selected map
+        /// (-1 = unknown). Reported through <see cref="GetPlayableBeatmap"/> so the client's
+        /// song-select details show the real circles/sliders/spinners instead of 0/0/0.
+        /// </summary>
+        public void UpdateHitObjectCounts(int circleCount, int sliderCount, int spinnerCount)
+        {
+            this.circleCount = circleCount;
+            this.sliderCount = sliderCount;
+            this.spinnerCount = spinnerCount;
+        }
+
+        /// <summary>
+        /// Peersu!: when the host synced hit-object counts with the selection, return a statistics
+        /// stand-in reporting them — the underlying beatmap is empty (no local files), so the normal
+        /// conversion would produce a beatmap reporting 0/0/0 for the song-select details display.
+        /// Nothing plays or computes difficulty against this instance (the real map is acquired on
+        /// start), so skipping the conversion is safe.
+        /// </summary>
+        public override IBeatmap GetPlayableBeatmap(IRulesetInfo ruleset, IReadOnlyList<Mod> mods, CancellationToken token)
+        {
+            if (circleCount < 0 || sliderCount < 0 || spinnerCount < 0)
+                return base.GetPlayableBeatmap(ruleset, mods, token);
+
+            return new SyncedStatisticsBeatmap(this);
+        }
+
+        /// <summary>
+        /// A beatmap stand-in reporting the host-synced hit-object counts through
+        /// <see cref="GetStatistics"/> (mirroring <c>OsuBeatmap</c>'s circle/slider/spinner rows).
+        /// </summary>
+        private class SyncedStatisticsBeatmap : Beatmap
+        {
+            private readonly RemoteCoopWorkingBeatmap owner;
+
+            public SyncedStatisticsBeatmap(RemoteCoopWorkingBeatmap owner)
+            {
+                this.owner = owner;
+                BeatmapInfo = owner.BeatmapInfo;
+            }
+
+            public override IEnumerable<BeatmapStatistic> GetStatistics()
+            {
+                int circles = Math.Max(0, owner.circleCount);
+                int sliders = Math.Max(0, owner.sliderCount);
+                int spinners = Math.Max(0, owner.spinnerCount);
+                int sum = Math.Max(1, circles + sliders);
+
+                return new[]
+                {
+                    new BeatmapStatistic
+                    {
+                        Name = BeatmapStatisticStrings.Circles,
+                        Content = circles.ToString(),
+                        CreateIcon = () => new BeatmapStatisticIcon(BeatmapStatisticsIconType.Circles),
+                        BarDisplayLength = circles / (float)sum,
+                    },
+                    new BeatmapStatistic
+                    {
+                        Name = BeatmapStatisticStrings.Sliders,
+                        Content = sliders.ToString(),
+                        CreateIcon = () => new BeatmapStatisticIcon(BeatmapStatisticsIconType.Sliders),
+                        BarDisplayLength = sliders / (float)sum,
+                    },
+                    new BeatmapStatistic
+                    {
+                        Name = BeatmapStatisticStrings.Spinners,
+                        Content = spinners.ToString(),
+                        CreateIcon = () => new BeatmapStatisticIcon(BeatmapStatisticsIconType.Spinners),
+                        BarDisplayLength = Math.Min(spinners / 10f, 1),
+                    },
+                };
+            }
         }
 
         protected override IBeatmap GetBeatmap() => new Beatmap();

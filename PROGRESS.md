@@ -1,9 +1,10 @@
 # PROGRESS.md — Peersu!
 
 ## Current Status
-- `GOALS.md` Live Test Bug Fixes Run 2 in progress (Parts 1–5): Parts 1–2 `[DONE]`, next up: Part 3. Run 1 complete; release packaged and verified.
+- `GOALS.md` Live Test Bug Fixes Run 2 in progress (Parts 1–5): Parts 1–3 `[DONE]`, next up: Part 4. Run 1 complete; release packaged and verified.
 
 ## Recent Log Entries
+- **[DONE] GOALS.md Run 2 Part 3 — per-card star ratings, background reload on every map switch, & exact hit-object counts.** The host now computes star ratings through `BeatmapDifficultyCache` for cards whose Realm field is unpopulated (viewport re-pushed once ready; the client cache refreshes on re-push), `BackgroundScreenBeatmap` compares remote previews by `SourceKey` instead of the null background-file hash (plus reloads when a relayed thumbnail arrives), and `RemoteCoopWorkingBeatmap` accepts the host-synced circle/slider/spinner counts and reports them via a statistics stand-in `GetPlayableBeatmap` so the title wedge shows exact counts instead of `0 / 0 / 0` (`dotnet build osu.Desktop` → 0 warnings, 0 errors).
 - **[DONE] GOALS.md Run 2 Part 2 — aspect-ratio cursor drift.** Verified the gameplay cursor pipeline (`CoopInputBridge`) is already gamefield-space (`512x384`, aspect-ratio independent) end-to-end; closed the remaining normalized-coordinate gap by hiding `CoopMenuCursorOverlay`'s ghost for the whole co-op round (paused included) — normalized `[0..1]` coords now exist only outside gameplay, where the bridge already streams the peer's real cursor (`dotnet build osu.Desktop` → 0 warnings, 0 errors).
 - **[DONE] GOALS.md Run 2 Part 1 — idempotent fail handling.** `Player.PerformFail()` now returns early when `GameplayState.HasFailed` is already set, and `FailAnimationContainer.Start()` ignores repeat calls instead of throwing — co-op judgement corrections (`RevertResult`) can clear `HealthProcessor`'s fail flag and re-trigger the fail chain after the animation already started, which crashed with `Animation cannot be started more than once` (`dotnet build osu.Desktop` → 0 warnings, 0 errors).
 - **[DONE] GOALS.md Part 6 — build & package verification.** `dotnet build osu.Desktop` passes Debug and Release with 0 warnings / 0 errors, and `package-release.ps1` assembles a complete `dist\peersu!\` (342 files / 653 MB: `peersu!.exe` launcher, full `bin\`, `logs\`).

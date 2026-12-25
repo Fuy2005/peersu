@@ -8,7 +8,7 @@
   - When players run different window aspect ratios (e.g., `1920x1080` 16:9 vs `1280x768` 16:10), screen-normalized cursor coordinates drift off-target during gameplay.
   - During active gameplay (`OsuPlayfield` present), convert the Aim player's cursor via `playfield.ToLocalSpace(screenPos)` (`512x384` osu! playfield space) before sending over the relay, and convert back via `playfield.ToScreenSpace(playfieldPos)` on the receiver (keeping screen-normalized `[0..1]` coordinates only when outside gameplay).
 
-- [ ] **Part 3 — Fix Per-Card Carousel Star Ratings, Background Updates on Every Map Switch, & HitObject Counts (`BeatmapDifficultyCache.cs`, `RemoteCoopWorkingBeatmap.cs`, `BackgroundScreenBeatmap.cs`, `OsuGameBase.cs`):**
+- [x] **Part 3 — Fix Per-Card Carousel Star Ratings, Background Updates on Every Map Switch, & HitObject Counts (`BeatmapDifficultyCache.cs`, `RemoteCoopWorkingBeatmap.cs`, `BackgroundScreenBeatmap.cs`, `OsuGameBase.cs`):**
   - Ensure `BeatmapDifficultyCache` looks up each carousel beatmap's own `StarRating` by its `BeatmapOnlineID` / `MD5Hash` from the host's streamed manifest/viewport data instead of returning the selected map's star rating for every card.
   - Ensure `BackgroundScreenBeatmap` reloads the background on **every** host map switch (and when async cover/thumbnail downloads complete), not just the first switch.
   - Populate `RemoteCoopWorkingBeatmap.Beatmap` with synthetic hitobjects matching the host's synced `Circles`, `Sliders`, and `Spinners` counts so `BeatmapDetails` displays exact object counts instead of `0 / 0 / 0`.

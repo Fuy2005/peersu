@@ -105,7 +105,15 @@ namespace osu.Game.Screens.Select
                 : card.Md5Hash;
 
             if (beatmapCache.TryGetValue(key, out var cached))
+            {
+                // The host may compute star ratings for cards whose Realm value is not yet populated
+                // (fresh imports carry -1) and re-push the viewport once done — refresh the cached
+                // instance so panels pick up the new value on the next rebuild.
+                if (cached.StarRating != card.StarRating)
+                    cached.StarRating = card.StarRating;
+
                 return cached;
+            }
 
             var metadata = new BeatmapMetadata
             {

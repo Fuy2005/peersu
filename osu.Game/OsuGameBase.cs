@@ -889,7 +889,12 @@ namespace osu.Game
 
             // keep the relay asset key in sync (difficulty switches change the beatmap md5).
             bool md5Changed = preview.Md5Hash != state.BeatmapMD5Hash;
+            // keep the preview offset in sync (difficulty switches change the md5 the relay resolves against).
             preview.UpdateMd5(state.BeatmapMD5Hash);
+
+            // Part 3: sync the host's hit-object counts with the selection so the client's song-select
+            // details show the real circles/sliders/spinners instead of 0/0/0 for the empty preview.
+            preview.UpdateHitObjectCounts(state.CircleCount, state.SliderCount, state.SpinnerCount);
 
             // Part 4: reusing a preview instance across difficulties leaves both the cached track and
             // the Beatmap bindable untouched (same instance), so MusicController would keep playing the

@@ -12,6 +12,7 @@ using osu.Game.Beatmaps;
 using osu.Game.Configuration;
 using osu.Game.Graphics.Backgrounds;
 using osu.Game.Graphics.Containers;
+using osu.Game.Online.Steam;
 using osu.Game.Screens.Play;
 using osuTK;
 
@@ -76,6 +77,25 @@ namespace osu.Game.Screens.Backgrounds
             var background = new BeatmapBackground(beatmap);
             LoadComponent(background);
             switchBackground(background);
+
+            // Peersu!: remote previews with no CDN cover load blank first — reload once the host's
+            // relayed thumbnail arrives (the working-beatmap instance itself does not change).
+            peersuAssetRelay?.ThumbnailReceived += onPeersuThumbnailReceived;
+        }
+
+        [Resolved(canBeNull: true)]
+        private PeersuAssetRelay peersuAssetRelay { get; set; }
+
+        private void onPeersuThumbnailReceived(string md5Hash)
+        {
+            if (beatmap is RemoteCoopWorkingBeatmap remote && remote.Md5Hash == md5Hash)
+                reloadBackground();
+        }
+
+        protected override void Dispose(bool isDisposing)
+        {
+            peersuAssetRelay?.ThumbnailReceived -= onPeersuThumbnailReceived;
+            base.Dispose(isDisposing);
         }
 
         private CancellationTokenSource cancellationSource;
@@ -92,13 +112,34 @@ namespace osu.Game.Screens.Backgrounds
 
                 Schedule(() =>
                 {
-                    if ((Background as BeatmapBackground)?.Beatmap.BeatmapInfo.BackgroundEquals(beatmap?.BeatmapInfo) ?? false)
+                    if (shouldSkipBackgroundReload())
                         return;
 
-                    cancellationSource?.Cancel();
-                    LoadComponentAsync(new BeatmapBackground(beatmap), switchBackground, (cancellationSource = new CancellationTokenSource()).Token);
+                    reloadBackground();
                 });
             }
+        }
+
+        /// <summary>
+        /// Peersu!: remote preview beatmaps have no local files, so the background-file hash comparison
+        /// cannot tell them apart (both infos carry null hashes — always "equal") and the background
+        /// would never update between remote maps. Compare their stable source keys instead, mirroring
+        /// the guard in PanelSetBackground.
+        /// </summary>
+        private bool shouldSkipBackgroundReload()
+        {
+            var current = (Background as BeatmapBackground)?.Beatmap;
+
+            if (current is RemoteCoopWorkingBeatmap || beatmap is RemoteCoopWorkingBeatmap)
+                return (current as RemoteCoopWorkingBeatmap)?.SourceKey == (beatmap as RemoteCoopWorkingBeatmap)?.SourceKey;
+
+            return current?.BeatmapInfo.BackgroundEquals(beatmap?.BeatmapInfo) ?? false;
+        }
+
+        private void reloadBackground()
+        {
+            cancellationSource?.Cancel();
+            LoadComponentAsync(new BeatmapBackground(beatmap), switchBackground, (cancellationSource = new CancellationTokenSource()).Token);
         }
 
         private void switchBackground(BeatmapBackground b)
