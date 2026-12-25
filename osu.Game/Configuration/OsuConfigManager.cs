@@ -76,6 +76,10 @@ namespace osu.Game.Configuration
             SetDefault(OsuSetting.PeersuDisplayName, string.Empty);
             SetDefault(OsuSetting.PeersuOAuthClientId, string.Empty);
             SetDefault(OsuSetting.PeersuOAuthClientSecret, string.Empty);
+            // Peersu: the OAuth token lives under its own key so the shared
+            // %AppData%\osu\game.ini official `Token` (osu!lazer's login) is never read or
+            // overwritten by this fork.
+            SetDefault(OsuSetting.PeersuToken, string.Empty);
 
             SetDefault(OsuSetting.AutomaticallyDownloadMissingBeatmaps, true);
 
@@ -84,7 +88,7 @@ namespace osu.Game.Configuration
                 if (enabled.NewValue)
                     SetValue(OsuSetting.SaveUsername, true);
                 else
-                    GetBindable<string>(OsuSetting.Token).SetDefault();
+                    GetBindable<string>(OsuSetting.PeersuToken).SetDefault();
             };
 
             SetDefault(OsuSetting.SaveUsername, true).ValueChanged += enabled =>
@@ -262,6 +266,7 @@ namespace osu.Game.Configuration
             switch (lookup)
             {
                 case OsuSetting.Token:
+                case OsuSetting.PeersuToken:
                     return true;
             }
 
@@ -360,6 +365,14 @@ namespace osu.Game.Configuration
         /// Optional BYO osu! OAuth application client secret. Stored locally only; never logged.
         /// </summary>
         PeersuOAuthClientSecret,
+
+        /// <summary>
+        /// Peersu's own osu! OAuth token (user + app level). Kept separate from the official
+        /// <see cref="Token"/> key because this fork shares %AppData%\osu\game.ini with an
+        /// official osu!lazer install — reading/writing <see cref="Token"/> here would clobber
+        /// the official client's login.
+        /// </summary>
+        PeersuToken,
         MenuCursorSize,
         GameplayCursorSize,
         AutoCursorSize,

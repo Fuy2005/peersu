@@ -20,7 +20,7 @@
   - In `SoloSongSelect.resolvePeersuPendingStart`, retry querying `BeatmapManager` a few times (e.g., 3 retries × 150 ms via `Scheduler`) if `ImportCompleted` fires slightly before Realm indexes the imported beatmap set (`04:08:18`).
 
 
-- [ ] **Part 5 — Isolate `peersu!` OAuth Token Key in `OsuConfigManager` (`OsuConfigManager.cs`, `OAuthTokenStore` / `APIAccess.cs`):**
+- [x] **Part 5 — Isolate `peersu!` OAuth Token Key in `OsuConfigManager` (`OsuConfigManager.cs`, `OAuthTokenStore` / `APIAccess.cs`):**
   - Store `peersu!`'s BYO-OAuth token under a separate `OsuSetting.PeersuToken` key in `game.ini` instead of reading or overwriting official `osu!lazer`'s `OsuSetting.Token` key in shared `%AppData%\osu\game.ini`.
   - This keeps beatmaps, skins, and settings shared with `%AppData%\osu` while leaving official `osu!lazer`'s login token and score submission 100% untouched.
 

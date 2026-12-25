@@ -105,8 +105,9 @@ namespace osu.Game.Online.API
 
             // Peersu: restore any token saved in a previous session (e.g. a user token carrying a
             // refresh token) before hooking the change handler, so that the signed-in osu! identity
-            // survives restarts.
-            authentication.TokenString = config.Get<string>(OsuSetting.Token);
+            // survives restarts. Stored under PeersuToken — never the official Token key, which
+            // belongs to the osu!lazer install sharing this game.ini.
+            authentication.TokenString = config.Get<string>(OsuSetting.PeersuToken);
 
             log = Logger.GetLogger(LoggingTarget.Network);
             log.Add($@"API endpoint root: {Endpoints.APIUrl}");
@@ -143,7 +144,7 @@ namespace osu.Game.Online.API
 
 
 
-        private void onTokenChanged(ValueChangedEvent<OAuthToken> e) => config.SetValue(OsuSetting.Token, config.Get<bool>(OsuSetting.SavePassword) ? authentication.TokenString : string.Empty);
+        private void onTokenChanged(ValueChangedEvent<OAuthToken> e) => config.SetValue(OsuSetting.PeersuToken, config.Get<bool>(OsuSetting.SavePassword) ? authentication.TokenString : string.Empty);
 
         /// <summary>
         /// Peersu: the display name used for the placeholder local user until a real osu! identity
