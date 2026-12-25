@@ -13,6 +13,7 @@ using osu.Game.Rulesets.Objects.Types;
 using osu.Game.Rulesets.Osu.Objects;
 using osu.Game.Rulesets.Osu.Objects.Drawables;
 using osu.Game.Rulesets.Osu.UI;
+using osu.Game.Online.Steam;
 using osu.Game.Rulesets.Replays;
 using osu.Game.Rulesets.UI;
 using osu.Game.Screens.Play;
@@ -79,6 +80,13 @@ namespace osu.Game.Rulesets.Osu.Mods
         public void Update(Playfield playfield)
         {
             if (hasReplay && !legacyReplay)
+                return;
+
+            // Peersu!: in an active co-op session taps belong to the Tap player. On the Aim player the
+            // auto-tapping must not run (hits would be doubled once both sides generate them) — the Aim
+            // player's local gameplay input is already blocked in ApplyToPlayer, so nothing is auto-hit
+            // there and the peer's taps arrive over the wire instead.
+            if (CoopRoleGating.SuppressRelax)
                 return;
 
             bool requiresHold = false;

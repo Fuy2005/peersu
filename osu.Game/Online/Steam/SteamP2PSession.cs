@@ -79,9 +79,11 @@ namespace osu.Game.Online.Steam
 
         /// <summary>
         /// The single active session instance. Steam instantiates the relay manager types itself (parameterless
-        /// constructors required), so they locate the session through this hook.
+        /// constructors required), so they locate the session through this hook. Public because mods that
+        /// generate input locally (Autopilot / Relax) gate themselves on the local role via
+        /// <see cref="CoopRoleGating"/>, and mods live outside the dependency container.
         /// </summary>
-        internal static SteamP2PSession Current { get; private set; }
+        public static SteamP2PSession Current { get; private set; }
 
         /// <summary>Current session state. Always updated on the update thread.</summary>
         public readonly Bindable<SteamSessionState> State = new Bindable<SteamSessionState>(SteamSessionState.Unavailable);

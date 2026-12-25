@@ -1,4 +1,4 @@
-﻿// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
 // See the LICENCE file in the repository root for full licence text.
 
 using System;
@@ -12,6 +12,7 @@ using osu.Game.Rulesets.Mods;
 using osu.Game.Rulesets.Osu.Objects;
 using osu.Game.Rulesets.Osu.Replays;
 using osu.Game.Rulesets.Osu.UI;
+using osu.Game.Online.Steam;
 using osu.Game.Rulesets.UI;
 
 namespace osu.Game.Rulesets.Osu.Mods
@@ -42,6 +43,19 @@ namespace osu.Game.Rulesets.Osu.Mods
 
         public void Update(Playfield playfield)
         {
+            // Peersu!: in an active co-op session the cursor belongs to the Aim player. On the Tap
+            // player the automation must not run (it would drive a second local cursor) — instead the
+            // user's own cursor movement is re-enabled there so the tap player stays in control.
+            bool suppressed = CoopRoleGating.SuppressAutopilot;
+
+            if (inputManager == null)
+                return;
+
+            inputManager.AllowUserCursorMovement = !suppressed;
+
+            if (suppressed)
+                return;
+
             if (currentFrame == replayFrames.Count - 1) return;
 
             double time = playfield.Clock.CurrentTime;

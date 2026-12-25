@@ -17,7 +17,7 @@
   - Clicking the pill as the **Host** opens a clean dropdown menu listing the latency bias modes (`Balanced`, `Aim-Biased`, `Tap-Biased`), updating `OsuSetting.PeersuLatencyBias` (staying 100% synced with the Settings menu dropdown) and broadcasting the active bias mode to the peer.
   - Make the dropdown **interactive only for the Host** and read-only (non-clickable, mirrored text) for the non-host peer.
 
-- [ ] **Part 5 — Mirror All Selected Mods Live on Song Select & Prevent `Autopilot` / `Relax` Double Cursor/Inputs (`OsuGameBase.cs`, `CoopInputBridge.cs`, `OsuModAutopilot.cs`, `OsuModRelax.cs`):**
+- [x] **Part 5 — Mirror All Selected Mods Live on Song Select & Prevent `Autopilot` / `Relax` Double Cursor/Inputs (`OsuGameBase.cs`, `CoopInputBridge.cs`, `OsuModAutopilot.cs`, `OsuModRelax.cs`):**
   - **Live Song Select Mod Mirroring:** Ensure **all** mods (`DT`, `NC`, `HT`, `HR`, `EZ`, `HD`, `FL`, `SD`, `PF`, `RX`, `AP`, `SO`, `NF`, etc., plus their customized settings) selected by the Host in `UserModSelectOverlay` immediately deserialize and update `SelectedMods.Value` on the Peer in Song Select (showing the active mod icons and updated star rating/stats live).
   - **Prevent `Autopilot` (`AP`) & `Relax` (`RX`) Duplication in Co-op:**
     - When `Autopilot` is active during co-op gameplay, run `OsuModAutopilot` cursor movement **only** on the `Aim` player (which streams that single cursor to the peer) and suppress local `OsuModAutopilot` cursor control on the `Tap` player so two cursors never appear.

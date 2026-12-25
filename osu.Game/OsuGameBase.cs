@@ -702,7 +702,9 @@ namespace osu.Game
         {
             var state = new CoopSongSelectState
             {
-                Mods = SelectedMods.Value?.Select(m => m.Acronym).ToArray() ?? Array.Empty<string>(),
+                // Mods travel in wire form (acronym + customized settings) so the peer reproduces the
+                // exact selection — e.g. a non-default DoubleTime speed — not just default instances.
+                Mods = SelectedMods.Value?.Select(m => new APIMod(m)).ToArray() ?? Array.Empty<APIMod>(),
             };
 
             var beatmap = Beatmap.Value?.BeatmapInfo;
@@ -821,9 +823,6 @@ namespace osu.Game
 
             try
             {
-                // mods: match by acronym against locally available mods; unknown acronyms are skipped.
-                var localMods = AvailableMods.Value.Values.SelectMany(m => m).ToArray();
-
                 // Mods are locked (bindable disabled / leased) during gameplay — assigning to a disabled
                 // bindable throws and kills the relay receive pump, so the mirror is skipped entirely in
                 // that case. The assignment is additionally wrapped in try-catch as a last resort, so a
@@ -833,9 +832,15 @@ namespace osu.Game
                 {
                     try
                     {
+                        // Reconstruct the host's mods against the local ruleset — the wire form carries
+                        // customized settings (non-default DT speed, Relax's PerfectTiming, ...), so the
+                        // mirror is the exact selection, not just default instances. Acronyms unknown to
+                        // the local ruleset come back as UnknownMod and are skipped.
+                        var ruleset = Ruleset.Value?.CreateInstance();
+
                         SelectedMods.Value = state.Mods
-                            .Select(acronym => localMods.FirstOrDefault(m => m.Acronym == acronym))
-                            .Where(m => m != null)
+                            .Select(wire => ruleset != null ? wire.ToMod(ruleset) : null)
+                            .Where(m => m != null && m is not UnknownMod)
                             .ToArray();
                     }
                     catch (Exception ex)

@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using osu.Game.Online.API;
 
 namespace osu.Game.Online.Steam
 {
@@ -43,8 +44,12 @@ namespace osu.Game.Online.Steam
         public double BPM { get; set; }
         public double Length { get; set; }
 
-        /// <summary>Acronyms of the host's active mods (e.g. "HD", "DT").</summary>
-        public string[] Mods { get; set; } = Array.Empty<string>();
+        /// <summary>
+        /// The host's active mods in wire form — acronym plus customized settings (e.g. a non-default
+        /// DoubleTime speed or Relax "Perfect timing"), so the peer's mirror reproduces the exact
+        /// selection instead of only the default mod instances.
+        /// </summary>
+        public APIMod[] Mods { get; set; } = Array.Empty<APIMod>();
 
         /// <summary>Unicode title of the selected difficulty's metadata (fallback to <see cref="Title"/> when empty).</summary>
         public string TitleUnicode { get; set; } = string.Empty;
@@ -130,6 +135,18 @@ namespace osu.Game.Online.Steam
         private const int MAX_MANIFEST_ENTRIES = 131_070;
         private const int MAX_MOD_COUNT = 16;
 
+        /// <summary>Cap on per-mod setting entries, to reject hostile payloads (a mod realistically has &lt; 8).</summary>
+        private const int MAX_MOD_SETTINGS = 32;
+
+        // Type tags for mod setting values. Booleans and the numeric/primitive types travel natively;
+        // enums and any other bindable value travel as their string representation — the receiving
+        // side's IParseable.Parse resolves enum names (and convertible numerics) on its own bindables.
+        private const byte SETTING_BOOL = 0;
+        private const byte SETTING_INT = 1;
+        private const byte SETTING_FLOAT = 2;
+        private const byte SETTING_DOUBLE = 3;
+        private const byte SETTING_STRING = 4;
+
         public static byte[] SongSelectStatePayload(CoopSongSelectState state)
         {
             ArgumentNullException.ThrowIfNull(state);
@@ -159,11 +176,11 @@ namespace osu.Game.Online.Steam
                 writer.Write(state.SliderCount);
                 writer.Write(state.SpinnerCount);
 
-                var mods = state.Mods ?? Array.Empty<string>();
+                var mods = state.Mods ?? Array.Empty<APIMod>();
                 writer.Write(mods.Length);
 
                 foreach (var mod in mods)
-                    writer.Write(mod ?? string.Empty);
+                    WriteConfiguredMod(writer, mod);
 
                 // Part 6 additions (appended after mods to keep the existing layout stable).
                 writer.Write(state.TitleUnicode ?? string.Empty);
@@ -217,10 +234,10 @@ namespace osu.Game.Online.Steam
                 if (modCount < 0 || modCount > MAX_MOD_COUNT)
                     return false;
 
-                var mods = new string[modCount];
+                var mods = new APIMod[modCount];
 
                 for (int i = 0; i < modCount; i++)
-                    mods[i] = reader.ReadString();
+                    mods[i] = ReadConfiguredMod(reader);
 
                 state.Mods = mods;
 
@@ -240,6 +257,103 @@ namespace osu.Game.Online.Steam
             {
                 return false;
             }
+            catch (InvalidDataException)
+            {
+                // malformed mod section (bad setting count/tag) — reject the whole payload.
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Writes one mod in wire form: acronym, then its customized settings (key + type-tagged value).
+        /// Settings equal to the mod's defaults are never present (the APIMod constructor only records
+        /// non-default values), so the wire stays small.
+        /// </summary>
+        private static void WriteConfiguredMod(BinaryWriter writer, APIMod mod)
+        {
+            writer.Write(mod?.Acronym ?? string.Empty);
+
+            var settings = mod?.Settings;
+            int count = Math.Min(settings?.Count ?? 0, MAX_MOD_SETTINGS);
+            writer.Write(count);
+
+            if (settings == null)
+                return;
+
+            foreach (var kvp in settings.Take(count))
+            {
+                writer.Write(kvp.Key ?? string.Empty);
+                WriteSettingValue(writer, kvp.Value);
+            }
+        }
+
+        private static void WriteSettingValue(BinaryWriter writer, object value)
+        {
+            switch (value)
+            {
+                case bool b:
+                    writer.Write(SETTING_BOOL);
+                    writer.Write(b);
+                    break;
+
+                case int i:
+                    writer.Write(SETTING_INT);
+                    writer.Write(i);
+                    break;
+
+                case float f:
+                    writer.Write(SETTING_FLOAT);
+                    writer.Write(f);
+                    break;
+
+                case double d:
+                    writer.Write(SETTING_DOUBLE);
+                    writer.Write(d);
+                    break;
+
+                case string s:
+                    writer.Write(SETTING_STRING);
+                    writer.Write(s ?? string.Empty);
+                    break;
+
+                default:
+                    // enum or other exotic bindable value: its string representation round-trips through
+                    // IParseable.Parse (Enum.Parse for names, Convert.ChangeType for numerics) on the peer.
+                    writer.Write(SETTING_STRING);
+                    writer.Write(value?.ToString() ?? string.Empty);
+                    break;
+            }
+        }
+
+        /// <summary>Reads one mod written by <see cref="WriteConfiguredMod"/>.</summary>
+        private static APIMod ReadConfiguredMod(BinaryReader reader)
+        {
+            var mod = new APIMod
+            {
+                Acronym = reader.ReadString(),
+            };
+
+            int count = reader.ReadInt32();
+            if (count < 0 || count > MAX_MOD_SETTINGS)
+                throw new InvalidDataException($"mod settings count {count} out of range");
+
+            for (int i = 0; i < count; i++)
+            {
+                string key = reader.ReadString();
+                byte tag = reader.ReadByte();
+
+                mod.Settings[key] = tag switch
+                {
+                    SETTING_BOOL => reader.ReadBoolean(),
+                    SETTING_INT => reader.ReadInt32(),
+                    SETTING_FLOAT => reader.ReadSingle(),
+                    SETTING_DOUBLE => reader.ReadDouble(),
+                    SETTING_STRING => reader.ReadString(),
+                    _ => throw new InvalidDataException($"unknown mod setting tag {tag}"),
+                };
+            }
+
+            return mod;
         }
 
         public static byte[] InstalledManifestPayload(IEnumerable<CoopInstalledMap> maps)
