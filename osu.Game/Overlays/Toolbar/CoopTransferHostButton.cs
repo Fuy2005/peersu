@@ -8,6 +8,7 @@ using osu.Framework.Graphics;
 using osu.Framework.Graphics.Containers;
 using osu.Framework.Graphics.Shapes;
 using osu.Framework.Input.Events;
+using osu.Framework.Logging;
 using osu.Game.Graphics;
 using osu.Game.Graphics.Sprites;
 using osu.Game.Online.Steam;
@@ -162,6 +163,10 @@ namespace osu.Game.Overlays.Toolbar
             {
                 Width = button_width;
                 this.FadeIn(150, Easing.OutQuint);
+
+                // Run 3 observability: the live-test report could not tell whether the button ever
+                // rendered, so log the exact moment the host-side visibility condition is met.
+                Logger.Log("Peersu! transfer host button now visible (connected + host + not in gameplay).");
             }
             else
             {

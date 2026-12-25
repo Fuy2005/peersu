@@ -803,6 +803,9 @@ namespace osu.Game.Screens.Select
         [Resolved]
         private BeatmapDifficultyCache peersuDifficultyCache { get; set; } = null!;
 
+        [Resolved]
+        private RealmAccess peersuRealmAccess { get; set; } = null!;
+
         /// <summary>
         /// Star ratings computed through the local difficulty cache for cards whose Realm StarRating
         /// field is not yet populated (fresh imports carry -1). Keyed by md5 so repeated viewport
@@ -811,6 +814,15 @@ namespace osu.Game.Screens.Select
         /// </summary>
         private readonly Dictionary<string, double> peersuComputedStarRatings = new Dictionary<string, double>();
         private readonly HashSet<string> peersuStarRatingsInFlight = new HashSet<string>();
+
+        /// <summary>
+        /// Per-md5 computation attempt counters. A failed computation (corrupt/missing file,
+        /// interrupted lookup) is retried with a short backoff up to <see cref="peersuStarRatingMaxAttempts"/>
+        /// times so transient failures self-heal instead of leaving the streamed card at "-" for the
+        /// rest of the session.
+        /// </summary>
+        private const int peersuStarRatingMaxAttempts = 3;
+        private readonly Dictionary<string, int> peersuStarRatingAttempts = new Dictionary<string, int>();
 
         private double resolvePeersuCardStarRating(BeatmapInfo beatmap)
         {
@@ -849,9 +861,58 @@ namespace osu.Game.Screens.Select
                     {
                         peersuComputedStarRatings[md5] = starDifficulty.Value.Stars;
                         peersuViewportDirty = true;
+                        writeBackPeersuStarRating(beatmap, md5, starDifficulty.Value.Stars);
+                        return;
                     }
+
+                    // Computation failed (corrupt/missing file, interrupted lookup) — retry with a
+                    // short backoff so transient failures self-heal; give up after a few attempts so
+                    // a permanently broken map doesn't loop forever. The card keeps its "-" display
+                    // until a retry succeeds.
+                    int attempts = peersuStarRatingAttempts.TryGetValue(md5, out int previous) ? previous + 1 : 1;
+                    peersuStarRatingAttempts[md5] = attempts;
+
+                    if (attempts >= peersuStarRatingMaxAttempts)
+                    {
+                        Logger.Log($"Peersu! star rating computation failed {attempts}x for md5 {md5} — leaving the card unrated.", level: LogLevel.Important);
+                        return;
+                    }
+
+                    Scheduler.AddDelayed(() =>
+                    {
+                        // A concurrent viewport push may have resolved the rating in the meantime.
+                        if (peersuComputedStarRatings.ContainsKey(md5) || peersuStarRatingsInFlight.Contains(md5))
+                            return;
+
+                        requestPeersuStarRatingComputation(beatmap, md5);
+                    }, 1500);
                 });
             }, TaskScheduler.Default);
+        }
+
+        /// <summary>
+        /// Persists a freshly computed star rating to the host's Realm record so the host's own
+        /// carousel, later viewport pushes and future sessions all see the real value instead of
+        /// recomputing (or streaming "-"). Only writes when the stored value is still unpopulated,
+        /// matching <see cref="osu.Game.Database.BackgroundDataStoreProcessor"/> semantics. Best
+        /// effort — the in-memory cache keeps serving the current session regardless.
+        /// </summary>
+        private void writeBackPeersuStarRating(BeatmapInfo beatmap, string md5, double stars)
+        {
+            try
+            {
+                Guid id = beatmap.ID;
+
+                peersuRealmAccess.Write(realm =>
+                {
+                    if (realm.Find<BeatmapInfo>(id) is BeatmapInfo live && live.StarRating < 0)
+                        live.StarRating = stars;
+                });
+            }
+            catch (Exception e)
+            {
+                Logger.Log($"Peersu! star rating write-back failed for md5 {md5}: {e}", level: LogLevel.Important);
+            }
         }
 
         private CoopViewportCard buildPeersuCard(BeatmapInfo beatmap, int cardIndex, double contentTop)

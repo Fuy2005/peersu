@@ -12,7 +12,7 @@
   - When `SoloSongSelect` loads or resumes while connected as a mirrored co-op client, immediately apply the latest cached host selection state so background, metadata, and preview audio match immediately without waiting for the host to change maps.
   - Stop `CoopCarouselDrive` from triggering full carousel rebuilds and resetting `MusicController` preview playback on every scroll-offset tick (`Carousel[op ...]` 50x/sec spam), which was repeatedly cancelling the 100 ms debounced `PeersuAssetRelay` preview audio request before it could play, and ensure `PeersuAssetRelay` P2P preview audio works with zero OAuth/Bancho login required.
 
-- [ ] **Part 3 — Fix Per-Card Carousel Star Ratings & Restore `Transfer Host` Toolbar Button (`BeatmapDifficultyCache.cs`, `CoopCarouselDrive.cs`, `Toolbar.cs`):**
+- [x] **Part 3 — Fix Per-Card Carousel Star Ratings & Restore `Transfer Host` Toolbar Button (`BeatmapDifficultyCache.cs`, `CoopCarouselDrive.cs`, `Toolbar.cs`):**
   - Populate each carousel `BeatmapInfo`'s `StarRating` directly from its corresponding entry in the host's streamed manifest/viewport data (and ensure `BeatmapDifficultyCache` returns that per-beatmap star rating rather than `0.00★` or only the active selection's rating).
   - Fix the **Transfer Host** button in `Toolbar.cs` so it is visibly rendered (`Alpha = 1`, proper size/layout) next to the `Aim / Tap` switch whenever connected as the session host (`State == Connected && IsHost && !CoopGameplaySync.IsActive`).
 
