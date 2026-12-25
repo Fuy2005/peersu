@@ -37,12 +37,15 @@ namespace osu.Game.Overlays.Toolbar
         private Box backgroundBox;
         private Container tooltip;
 
-        /// <summary>Current visibility state — guards Show/Hide so the per-frame poll doesn't retrigger fades.</summary>
+        /// <summary>Current visibility state — guards the visibility transitions so the per-frame poll doesn't retrigger them.</summary>
         private bool shown;
 
         public CoopTransferHostButton()
         {
-            Width = button_width;
+            // Part 4 (Run 2): start collapsed (width 0) so the toolbar has no invisible gap before the
+            // first session. The button stays in the tree permanently and collapses/expands via width —
+            // see updateVisibility.
+            Width = 0;
             Height = button_height;
             Margin = new MarginPadding { Top = (Toolbar.HEIGHT - button_height) / 2 };
             Alpha = 0;
@@ -151,10 +154,24 @@ namespace osu.Game.Overlays.Toolbar
 
             shown = shouldShow;
 
+            // Part 4 (Run 2): never use Show()/Hide() here — Hide() expires the drawable's lifetime and
+            // the framework removes it from the toolbar for good, after which Show() can't bring it back
+            // (this is why the button vanished after the first round). Instead the button stays in the
+            // tree permanently and collapses its toolbar slot via width when hidden.
             if (shouldShow)
-                Show();
+            {
+                Width = button_width;
+                this.FadeIn(150, Easing.OutQuint);
+            }
             else
-                Hide();
+            {
+                this.FadeOut(150, Easing.OutQuint);
+                Scheduler.AddDelayed(() =>
+                {
+                    if (!shown)
+                        Width = 0;
+                }, 150);
+            }
         }
     }
 }

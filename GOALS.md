@@ -13,11 +13,19 @@
   - Ensure `BackgroundScreenBeatmap` reloads the background on **every** host map switch (and when async cover/thumbnail downloads complete), not just the first switch.
   - Populate `RemoteCoopWorkingBeatmap.Beatmap` with synthetic hitobjects matching the host's synced `Circles`, `Sliders`, and `Spinners` counts so `BeatmapDetails` displays exact object counts instead of `0 / 0 / 0`.
 
-- [ ] **Part 4 — Fix Missing Transfer Host Button, Remaining `TapBias` Guard, Tap Role Gating, & Import Query Retry (`Toolbar.cs`, `OsuGameBase.cs`, `CoopInputBridge.cs`, `SoloSongSelect.cs`):**
+- [x] **Part 4 — Fix Missing Transfer Host Button, Preserve Host `Aim / Tap` Role, Guard Disabled Mod Bindables, & Add Import Query Retry (`Toolbar.cs`, `CoopSessionManager.cs`, `OsuGameBase.cs`, `SoloSongSelect.cs`):**
   - Restore the **Transfer Host** button on the top `Toolbar` whenever connected in a co-op session (`State == Connected && !CoopGameplaySync.IsActive`), ensuring it stays visible for the host in menus and Song Select.
-  - Guard all remaining `TapBias` / `ClassicMod` setting copies against `.Disabled` so `Can not set value to "TapBias" as bindable is disabled` never fires (`04:12:34`).
-  - Audit `CoopInputBridge` tap gating when non-host has `Tap` role (`!IsHost && Role == Tap`) so local tap inputs have zero unintended delay/filtering while remote `Aim`-player taps are strictly ignored.
+  - Ensure the Host's chosen **`Aim` / `Tap` role** (set via the top-HUD sliding pill switch) is never overwritten back to default `Host = Aim / Client = Tap` on connect, song change, or gameplay start—always re-broadcasting the Host's current role state on peer connect and round start so both peers stay inverse-mirrored.
+  - Guard all mod-setting bindable writes in `OsuGameBase` against `.Disabled` (so locked mod bindables like `TapBias` during gameplay never throw in the relay receive pump).
   - In `SoloSongSelect.resolvePeersuPendingStart`, retry querying `BeatmapManager` a few times (e.g., 3 retries × 150 ms via `Scheduler`) if `ImportCompleted` fires slightly before Realm indexes the imported beatmap set (`04:08:18`).
 
-- [ ] **Part 5 — Build & Package Verification:**
+
+- [ ] **Part 5 — Isolate `peersu!` OAuth Token Key in `OsuConfigManager` (`OsuConfigManager.cs`, `OAuthTokenStore` / `APIAccess.cs`):**
+  - Store `peersu!`'s BYO-OAuth token under a separate `OsuSetting.PeersuToken` key in `game.ini` instead of reading or overwriting official `osu!lazer`'s `OsuSetting.Token` key in shared `%AppData%\osu\game.ini`.
+  - This keeps beatmaps, skins, and settings shared with `%AppData%\osu` while leaving official `osu!lazer`'s login token and score submission 100% untouched.
+
+- [ ] **Part 6 — Build & Package Verification:**
   - Verify `dotnet build osu.Desktop` passes with 0 warnings and 0 errors, run `package-release.ps1` to update `dist/peersu!/`, and update `PROGRESS.md`.
+
+
+

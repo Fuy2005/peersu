@@ -439,6 +439,11 @@ namespace osu.Game.Online.Steam
                 return false;
 
             resetRoundState();
+
+            // Part 4 (Run 2): re-broadcast the host's current role on every round start (reliable) so
+            // both peers' switches stay inverse-mirrored even if an earlier role packet was lost.
+            session.SendMessage(CoopProtocol.RoleChangePayload(session.LocalRole.Value), SendType.Reliable);
+
             return session.SendMessage(CoopProtocol.GameplayStartPayload(beatmapOnlineId, beatmapHash));
         }
 

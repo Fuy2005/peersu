@@ -40,10 +40,17 @@ namespace osu.Game.Overlays.Toolbar
         private OsuSpriteText aimLabel;
         private OsuSpriteText tapLabel;
 
+        /// <summary>Current visibility state — guards the visibility transitions so repeated state changes don't retrigger them.</summary>
+        private bool shown;
+
         public CoopRoleSwitch()
         {
-            Width = switch_width;
+            // Part 4 (Run 2): start collapsed (width 0) so the toolbar has no invisible gap before the
+            // first session. The switch stays in the tree permanently and collapses/expands via width —
+            // see updateVisibility.
+            Width = 0;
             Height = switch_height;
+            Alpha = 0;
             Margin = new MarginPadding { Top = (Toolbar.HEIGHT - switch_height) / 2 };
 
             Children = new Drawable[]
@@ -101,10 +108,7 @@ namespace osu.Game.Overlays.Toolbar
         private void load()
         {
             if (session == null)
-            {
-                Hide();
                 return;
-            }
 
             session.State.BindValueChanged(_ => updateVisibility(), true);
             session.LocalRole.BindValueChanged(role => updateRole(role.NewValue), true);
@@ -136,10 +140,31 @@ namespace osu.Game.Overlays.Toolbar
 
         private void updateVisibility()
         {
-            if (session?.IsCoopSessionActive == true)
-                Show();
+            bool shouldShow = session?.IsCoopSessionActive == true;
+
+            if (shouldShow == shown)
+                return;
+
+            shown = shouldShow;
+
+            // Part 4 (Run 2): never use Show()/Hide() here — Hide() expires the drawable's lifetime and
+            // the framework removes it from the toolbar for good, after which Show() can't bring it back
+            // (the switch would vanish forever after a session ends). Instead the switch stays in the
+            // tree permanently and collapses its toolbar slot via width when hidden.
+            if (shouldShow)
+            {
+                Width = switch_width;
+                this.FadeIn(150, Easing.OutQuint);
+            }
             else
-                Hide();
+            {
+                this.FadeOut(150, Easing.OutQuint);
+                Scheduler.AddDelayed(() =>
+                {
+                    if (!shown)
+                        Width = 0;
+                }, 150);
+            }
         }
 
         private void updateRole(CoopRole role)

@@ -311,24 +311,41 @@ namespace osu.Game.Screens.Select
         /// </summary>
         private void resolvePeersuPendingStart()
         {
+            if (!IsAlive)
+                return;
+
             int setOnlineId = peersuPendingStartSetOnlineId;
             string? targetMD5Hash = peersuPendingStartMD5Hash;
             int targetOnlineBeatmapId = peersuPendingStartOnlineBeatmapId;
-
-            // clear the pending target so a re-entrant resolution doesn't redo the work.
-            peersuPendingStartSetOnlineId = 0;
-            peersuPendingStartMD5Hash = null;
-            peersuPendingStartOnlineBeatmapId = 0;
 
             var liveSet = beatmaps.QueryBeatmapSet(s => s.OnlineID == setOnlineId && !s.DeletePending);
 
             if (liveSet == null)
             {
+                // Part 4 (Run 2): Realm can index the imported set a frame or two after ImportCompleted
+                // fires, so retry the query a few times before giving up on the round.
+                if (peersuPendingStartResolveRetries < 3)
+                {
+                    peersuPendingStartResolveRetries++;
+                    Logger.Log($"Peersu! pending start set {setOnlineId} was not queryable yet — retry {peersuPendingStartResolveRetries}/3 in 150 ms.");
+                    Scheduler.AddDelayed(resolvePeersuPendingStart, 150);
+                    return;
+                }
+
+                peersuPendingStartResolveRetries = 0;
+
                 // the import didn't land (or failed); nothing to resolve — the client keeps the preview.
                 Logger.Log($"Peersu! pending start set {setOnlineId} was not queryable after import — aborting the round.", level: LogLevel.Important);
                 peersuGameplaySync?.AbortRound();
                 return;
             }
+
+            peersuPendingStartResolveRetries = 0;
+
+            // clear the pending target so a re-entrant resolution doesn't redo the work.
+            peersuPendingStartSetOnlineId = 0;
+            peersuPendingStartMD5Hash = null;
+            peersuPendingStartOnlineBeatmapId = 0;
 
             var detachedSet = liveSet.PerformRead(s => s.Detach());
 
@@ -427,6 +444,11 @@ namespace osu.Game.Screens.Select
         private int peersuPendingStartSetOnlineId;
         private string? peersuPendingStartMD5Hash;
         private int peersuPendingStartOnlineBeatmapId;
+
+        // Part 4 (Run 2): import-completion retry counter — Realm may index the imported set slightly
+        // after ImportCompleted fires, so resolvePeersuPendingStart re-queries up to 3 times (150 ms
+        // apart) before aborting the round.
+        private int peersuPendingStartResolveRetries;
         private bool peersuPendingStartResolutionArmed;
 
         public override void OnEntering(ScreenTransitionEvent e)

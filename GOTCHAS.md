@@ -17,6 +17,8 @@ All verified by compiler/reflection/framework source — keep working around the
 - Touch input (`OsuTouchInputMapper.OnTouchDown`) bypasses bindings via direct `TriggerPressed` — any new input gate must ALSO be checked in `shouldResultInAction`.
 - Never restore `AllowUserTapInputs` / call `ReloadMappings()` inside `Dispose()` on `AsyncDisposalQueue` (non-update thread) — `RealmAccess.ensureUpdateRealm()` throws `InvalidOperationException`; always schedule onto the update thread. (Resolved 2026-12-25: `CoopInputBridge.Dispose` guards the gate restores with `ThreadSafety.IsUpdateThread` and skips them on background teardown — the input manager is disposed with the bridge, so there is nothing left to restore.)
 - `osu.Game.Tests` had no `InternalsVisibleTo` to `osu.Game` — keep testable surfaces public (e.g. `CoopProtocol` members). (Project removed 2026-12-22; only `osu.Game.Rulesets.Osu.Tests` remains.)
+- `Hide()` sets `LifetimeEnd = Clock.CurrentTime` and the framework (`ShouldBeAlive`/`RemoveWhenAfterFade`) PERMANENTLY removes the expired drawable from its parent — a later `Show()` cannot re-add it (this silently killed `CoopTransferHostButton`/`CoopRoleSwitch` after the first round). For toggleable HUD elements keep them in the tree and animate `Alpha` + collapse `Width = 0` instead.
+- Inside `Container` subclasses, bare `FadeIn(...)`/`FadeOut(...)` fail CS0103 — qualify as `this.FadeIn(...)`; bare `Schedule(action, ms)` resolves to the `Action<int>` overload (CS1593) — use `Scheduler.AddDelayed(action, ms)` instead.
 
 ## Steamworks (FacePunch)
 - `Steamworks.Data.Lobby` and `Connection` are **structs**: no null checks — use a `hasLobby` bool + `default`. `SteamId` lives in `Steamworks` (not `Steamworks.Data`); compare via `.Id.Value`.

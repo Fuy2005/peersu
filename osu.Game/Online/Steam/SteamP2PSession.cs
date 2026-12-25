@@ -102,6 +102,15 @@ namespace osu.Game.Online.Steam
         public readonly Bindable<CoopRole> PeerRole = new Bindable<CoopRole>(CoopRole.Tap);
 
         /// <summary>
+        /// Whether the Aim/Tap roles have been explicitly chosen or exchanged at least once in this
+        /// session (host pill switch, received RoleChange packet or host transfer). Part 4 (Run 2):
+        /// once true, peer connects must not reset the roles back to the deterministic defaults — the
+        /// host keeps its chosen role and re-broadcasts it on connect and round start, and the client
+        /// keeps mirroring until a fresh broadcast corrects it.
+        /// </summary>
+        private bool rolesExplicitlySet;
+
+        /// <summary>
         /// The active sync bias mode (GOALS.md Part 5). Host-authoritative: the host changes it via
         /// <see cref="SetSyncBias"/> (pushed reliably to the peer); clients mirror the host's value
         /// through the built-in <see cref="CoopProtocol.MSG_SYNC_BIAS"/> message.
@@ -511,7 +520,8 @@ namespace osu.Game.Online.Steam
         private void SetRole(CoopRole role)
         {
             LocalRole.Value = role;
-            SendMessage(CoopProtocol.RoleChangePayload(role));
+            rolesExplicitlySet = true;
+            SendMessage(CoopProtocol.RoleChangePayload(role), SendType.Reliable);
         }
 
         /// <summary>
@@ -691,7 +701,22 @@ namespace osu.Game.Online.Steam
                     activeConnection = connection;
                     hasActiveConnection = true;
                     relayFirstMessageLogged = false;
-                    assignDeterministicRoles();
+
+                    // Part 4 (Run 2): never reset explicitly chosen roles on connect. The host keeps
+                    // its current role and re-broadcasts it (reliable) so the client mirrors it; the
+                    // client keeps its mirrored role — the host's broadcast corrects it — and only the
+                    // very first connect (no role ever exchanged) falls back to the deterministic
+                    // defaults (host = Aim, client = Tap).
+                    if (isHost)
+                    {
+                        if (rolesExplicitlySet)
+                            SendMessage(CoopProtocol.RoleChangePayload(LocalRole.Value), SendType.Reliable);
+                    }
+                    else if (!rolesExplicitlySet)
+                    {
+                        assignDeterministicRoles();
+                    }
+
                     resetRttState();
 
                     // the host pushes the current sync bias so the peer mirrors it before gameplay starts.
@@ -755,12 +780,23 @@ namespace osu.Game.Online.Steam
                 {
                     PeerRole.Value = peerRole;
                     LocalRole.Value = CoopProtocol.Opposite(peerRole);
+                    rolesExplicitlySet = true;
                 }
 
                 // built-in Part 5 protocol messages (handled here, not dispatched to consumers):
                 if (CoopProtocol.TryParseSyncBias(buffer, out CoopSyncBias receivedBias) && !isHost)
                 {
-                    SyncBias.Value = receivedBias;
+                    // Part 4 (Run 2): a locked/disabled UI subscriber on SyncBias.ValueChanged used to
+                    // throw here and kill the relay receive pump; never let the mirror fail the pump.
+                    try
+                    {
+                        SyncBias.Value = receivedBias;
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Log($"Peersu!: failed to mirror the host's sync bias ({ex.Message}).");
+                    }
+
                     return;
                 }
 
@@ -891,12 +927,21 @@ namespace osu.Game.Online.Steam
                 {
                     PeerRole.Value = peerRole;
                     LocalRole.Value = CoopProtocol.Opposite(peerRole);
+                    rolesExplicitlySet = true;
                 }
 
                 // built-in Part 5 protocol messages (mirrors HandleRelayMessage):
                 if (CoopProtocol.TryParseSyncBias(buffer, out CoopSyncBias receivedBias) && !isHost)
                 {
-                    SyncBias.Value = receivedBias;
+                    try
+                    {
+                        SyncBias.Value = receivedBias;
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Log($"Peersu!: failed to mirror the host's sync bias ({ex.Message}).");
+                    }
+
                     return;
                 }
 

@@ -225,8 +225,10 @@ namespace osu.Game.Overlays.Settings.Sections
             {
                 if (!session.IsHost)
                 {
-                    // clients mirror the host's bias; reject local edits.
-                    syncBiasDropdown.Current.Value = session.SyncBias.Value;
+                    // clients mirror the host's bias; reject local edits. (Part 4, Run 2: the dropdown's
+                    // bindable is disabled for clients — writing to it would throw.)
+                    if (!syncBiasDropdown.Current.Disabled)
+                        syncBiasDropdown.Current.Value = session.SyncBias.Value;
                     return;
                 }
 
@@ -235,14 +237,32 @@ namespace osu.Game.Overlays.Settings.Sections
 
             session.SyncBias.ValueChanged += value =>
             {
-                if (syncBiasDropdown != null && value.NewValue != syncBiasDropdown.Current.Value)
+                if (syncBiasDropdown == null)
+                    return;
+
+                // Part 4 (Run 2): while the dropdown is disabled (client — host-only control) it must
+                // not be written to; a disabled-bindable write here threw inside the relay receive pump
+                // and killed it mid-gameplay. The value re-syncs when the dropdown becomes enabled again
+                // (see the IsHostBindable handler below).
+                if (syncBiasDropdown.Current.Disabled)
+                    return;
+
+                if (value.NewValue != syncBiasDropdown.Current.Value)
                     syncBiasDropdown.Current.Value = value.NewValue;
             };
 
             session.IsHostBindable.ValueChanged += _ =>
             {
-                if (syncBiasDropdown != null)
-                    syncBiasDropdown.Current.Disabled = !session.IsHost;
+                if (syncBiasDropdown == null)
+                    return;
+
+                bool isHost = session.IsHost;
+                syncBiasDropdown.Current.Disabled = !isHost;
+
+                // Part 4 (Run 2): while disabled the incoming host bias was ignored, so re-sync the
+                // dropdown once it becomes editable again to avoid showing a stale value.
+                if (isHost && session.SyncBias.Value != syncBiasDropdown.Current.Value)
+                    syncBiasDropdown.Current.Value = session.SyncBias.Value;
             };
 
             AddInternal(syncBiasDropdown);
