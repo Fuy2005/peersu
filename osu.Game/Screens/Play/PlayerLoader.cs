@@ -129,6 +129,13 @@ namespace osu.Game.Screens.Play
         private bool peersuExitDelayPending;
         private ScheduledDelegate? peersuHoldTimeoutTask;
 
+        /// <summary>
+        /// Peersu! (Run 4 Part 1): true once gameplay has been pushed from this loader instance. The
+        /// normal end-of-round pop must stay silent — only a genuine pre-start cancel (Esc / back button
+        /// or load failure) broadcasts <see cref="CoopGameplaySync.BroadcastLoadCancel"/> to the peer.
+        /// </summary>
+        private bool peersuGameplayStarted;
+
         /// <summary>Peersu!: fallback release if the peer never confirms ready (the ready-retry loop recovers from lost packets long before this fires).</summary>
         private const double PEERSU_HOLD_TIMEOUT = 60000;
 
@@ -229,6 +236,10 @@ namespace osu.Game.Screens.Play
             muteWarningShownOnce = sessionStatics.GetBindable<bool>(Static.MutedAudioNotificationShownOnce);
             batteryWarningShownOnce = sessionStatics.GetBindable<bool>(Static.LowBatteryNotificationShownOnce);
             showStoryboards = config.GetBindable<bool>(OsuSetting.ShowStoryboard);
+
+            // Peersu! (Run 4 Part 1): if the peer cancels its own loader, exit this one immediately
+            // instead of hanging on "Waiting for peer..." until the ready-timeout fallback.
+            peersuGameplaySync?.LoadCancelReceived += onPeersuLoadCancelReceived;
 
             const float padding = 25;
 
@@ -452,6 +463,9 @@ namespace osu.Game.Screens.Play
             cancelLoad();
             // Peersu!: re-run the co-op ready handshake for the fresh player instance.
             resetPeersuHold();
+            // Peersu! (Run 4 Part 1): the retry player has not started gameplay — a cancel of this
+            // resumed loader must notify the peer again (its retry loader is holding too).
+            peersuGameplayStarted = false;
 
             sampleRestart.Play();
 
@@ -479,6 +493,19 @@ namespace osu.Game.Screens.Play
         public override bool OnExiting(ScreenExitEvent e)
         {
             cancelLoad();
+            // Peersu! (Run 4 Part 1): the local player cancelled/exited the loader before gameplay
+            // started (Esc / back button, or a load failure). Tell the peer so it exits its own loader
+            // and resets its round state immediately, instead of hanging on "Waiting for peer..."
+            // until the ready-timeout fallback. The normal end-of-round pop stays silent because
+            // peersuGameplayStarted is set when gameplay is pushed (see pushWhenLoaded), and a
+            // peer-initiated cancel already deactivated the round locally (no echo).
+            if (!peersuGameplayStarted && peersuGameplaySync?.IsActive == true)
+            {
+                Logger.Log("Peersu!: map load cancelled before gameplay start — notifying peer to exit its loader.", level: LogLevel.Important);
+                peersuGameplaySync.BroadcastLoadCancel();
+                peersuGameplaySync.AbortRound();
+            }
+
             // Peersu!: stop any pending hold timers / indicators as the screen goes away.
             resetPeersuHold();
             ContentOut();
@@ -782,7 +809,12 @@ namespace osu.Game.Screens.Play
                         ValidForResume = false;
 
                         if (consumedPlayer.LoadedBeatmapSuccessfully)
+                        {
+                            // Peersu! (Run 4 Part 1): mark gameplay as started so the subsequent pop
+                            // of this loader is not mistaken for a pre-start cancel.
+                            peersuGameplayStarted = true;
                             this.Push(consumedPlayer);
+                        }
                         else
                             this.Exit();
                     });
@@ -916,6 +948,20 @@ namespace osu.Game.Screens.Play
             peersuWaitingLabel.FadeTo(0, 250, Easing.OutQuint);
         }
 
+        /// <summary>
+        /// Peersu! (Run 4 Part 1): the peer cancelled its own loader — leave this loader immediately
+        /// instead of hanging on "Waiting for peer...". The round was already deactivated by the
+        /// receive handler, so <see cref="OnExiting"/> will not echo the cancel back.
+        /// </summary>
+        private void onPeersuLoadCancelReceived()
+        {
+            Schedule(() =>
+            {
+                if (this.IsCurrentScreen() && !peersuGameplayStarted)
+                    this.Exit();
+            });
+        }
+
         #endregion
 
         private void endHighPerformance()
@@ -931,6 +977,9 @@ namespace osu.Game.Screens.Play
         protected override void Dispose(bool isDisposing)
         {
             base.Dispose(isDisposing);
+
+            // Peersu!: stop observing peer load-cancels once this loader is gone.
+            peersuGameplaySync?.LoadCancelReceived -= onPeersuLoadCancelReceived;
 
             if (isDisposing)
             {

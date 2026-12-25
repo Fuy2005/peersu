@@ -37,6 +37,13 @@ namespace osu.Game.Graphics.Carousel
         public double? ScrollPin { get; set; }
 
         /// <summary>
+        /// Whether the client carousel should track the host's scroll (pin to <see cref="ScrollPin"/>
+        /// every frame). Re-armed by song select on resume / re-entry, so a mirrored carousel can never
+        /// remain stuck in a paused/suppressed scroll state after returning from gameplay.
+        /// </summary>
+        public bool ScrollTrackingEnabled { get; set; } = true;
+
+        /// <summary>
         /// The total scrollable content height reported by the host, used as the client's scroll
         /// container layout height.
         /// </summary>

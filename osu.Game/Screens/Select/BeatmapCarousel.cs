@@ -859,7 +859,9 @@ namespace osu.Game.Screens.Select
         {
             // Peersu! co-op client: re-pin scroll to the host offset each frame so the mirrored view tracks the host.
             // Done before base.Update() so the base reads the corrected Scroll.Current when computing the visible range.
-            if (PeersuCoopDrive is CoopCarouselDrive { ScrollPin: double hostScrollOffset } && Math.Abs(Scroll.Current - hostScrollOffset) > 0.5f)
+            // Skipped while scroll tracking is suppressed (see CoopCarouselDrive.ScrollTrackingEnabled) so the
+            // carousel can never stay locked to a stale host offset.
+            if (PeersuCoopDrive is CoopCarouselDrive { ScrollTrackingEnabled: true, ScrollPin: double hostScrollOffset } && Math.Abs(Scroll.Current - hostScrollOffset) > 0.5f)
                 Scroll.ScrollTo(hostScrollOffset, animated: false);
 
             base.Update();

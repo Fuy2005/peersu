@@ -485,6 +485,10 @@ namespace osu.Game.Screens.Select
                 // and preview audio) so the mirror never sits on a stale global beatmap — e.g. a main
                 // menu fallback track — while waiting for the host's next selection push.
                 game?.reapplyLatestPeersuSelection();
+
+                // Peersu! (Run 4 Part 1): explicitly re-arm carousel scroll tracking on entry too, in
+                // case a drive survived from a previous mirror session.
+                reenablePeersuCarouselScrollTracking();
             }
 
             // Peersu!: a mid-session host transfer (MSG_HOST_TRANSFER) can flip our host/client role
@@ -515,7 +519,20 @@ namespace osu.Game.Screens.Select
             // Peersu!: returning from gameplay (or any other screen) while mirroring — re-sync the
             // global beatmap to the host's latest cached selection instead of keeping the map just played.
             if (PeersuIsCoopClient)
+            {
                 game?.reapplyLatestPeersuSelection();
+
+                // Peersu! (Run 4 Part 1): make sure the mirrored carousel is never left stuck in a
+                // paused/suppressed scroll state — re-arm scroll tracking and re-apply the latest host
+                // viewport (fresh scroll pin + content height).
+                reenablePeersuCarouselScrollTracking();
+            }
+            else if (peersuViewportStreaming)
+            {
+                // Peersu! (Run 4 Part 1): host side — push a fresh viewport as soon as we resume so a
+                // mirrored client is not left tracking a stale offset from while we were in gameplay.
+                peersuViewportDirty = true;
+            }
         }
 
         public override bool OnExiting(ScreenExitEvent e)
@@ -592,6 +609,21 @@ namespace osu.Game.Screens.Select
             peersuSongSelectSync.PeerViewportReceived -= onPeersuViewportReceived;
             PeersuCarousel.DisablePeersuCoopClientMode();
             peersuClientSource = null;
+        }
+
+        /// <summary>
+        /// Peersu! (Run 4 Part 1): re-arm the mirrored carousel's scroll tracking after returning from
+        /// PlayerLoader / a round abort. Guarantees the client never stays stuck in a paused/suppressed
+        /// scroll state — the drive's tracking flag is re-enabled and the latest host viewport is
+        /// re-applied, refreshing the scroll pin and content height.
+        /// </summary>
+        private void reenablePeersuCarouselScrollTracking()
+        {
+            if (peersuClientSource?.Drive is { } drive)
+                drive.ScrollTrackingEnabled = true;
+
+            if (peersuSongSelectSync.LatestViewport != null)
+                onPeersuViewportReceived(peersuSongSelectSync.LatestViewport);
         }
 
         private void onPeersuViewportReceived(CoopSongSelectViewport viewport)

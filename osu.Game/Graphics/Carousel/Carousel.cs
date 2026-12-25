@@ -947,7 +947,11 @@ namespace osu.Game.Graphics.Carousel
                 if (currentKeyboardSelection.CarouselItem is CarouselItem coopKeyboardItem)
                     currentKeyboardSelection = currentKeyboardSelection with { YPosition = coopKeyboardItem.CarouselYPosition + coopKeyboardItem.DrawHeight / 2 };
 
-                Scroll.SetLayoutHeight((float)coopDrive.ContentHeight);
+                // Peersu! (Run 4 Part 1): only adopt a positive content height — a zero/negative value
+                // would collapse the scroll range and freeze the mirrored carousel until a later
+                // viewport snapshot fixes it.
+                if (coopDrive.ContentHeight > 0)
+                    Scroll.SetLayoutHeight((float)coopDrive.ContentHeight);
                 return;
             }
 

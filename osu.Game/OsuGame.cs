@@ -628,11 +628,35 @@ namespace osu.Game
                 return;
             }
 
+            // Peersu! (Run 4 Part 1): the client is already inside this round's load chain — a duplicate
+            // GAMEPLAY_START arrived while PlayerLoader is current, or gameplay already started. The round
+            // is active locally; aborting it here would strand the round (later pause / resume / exit
+            // controls would be rejected as "no active co-op round").
+            if (ScreenStack.CurrentScreen is PlayerLoader or SoloPlayer)
+            {
+                Logger.Log("Peersu!: gameplay start while already loading/in gameplay — keeping the active round.");
+                return;
+            }
+
             Logger.Log("Peersu!: client is not on the main menu or song select; auto-start skipped.", level: LogLevel.Important);
 
             // Peersu!: no screen here can start the round — abort it so the client doesn't stay stuck
             // in "gameplay active" state (the host releases its own hold via the ready-timeout fallback).
             PeersuGameplaySync.AbortRound();
+        }
+
+        /// <summary>
+        /// Peersu! (Run 4 Part 1): the peer cancelled its own pre-gameplay loader. The local round has
+        /// already been reset and any local loader dismissed by <see cref="Screens.Play.PlayerLoader"/>;
+        /// surface a brief notice so the local player knows why the map did not start.
+        /// </summary>
+        private void onPeersuLoadCancelReceived()
+        {
+            Logger.Log("Peersu!: peer cancelled the map load — notifying local player.", level: LogLevel.Important);
+            Notifications.Post(new SimpleNotification
+            {
+                Text = "The other player cancelled the map load.",
+            });
         }
 
         public void CopyToClipboard(string value) => waitForReady(() => onScreenDisplay, _ =>
@@ -1301,6 +1325,10 @@ namespace osu.Game
             // Peersu! M8b: client-side auto-start — when the host begins a round, navigate to song
             // select (if needed) and start the globally-synced beatmap.
             PeersuGameplaySync.GameplayStartReceived += onPeersuGameplayStartRequested;
+
+            // Peersu! (Run 4 Part 1): when the peer cancels its own pre-gameplay loader, surface a
+            // brief notice (the loader exit / round reset is handled by PlayerLoader + CoopGameplaySync).
+            PeersuGameplaySync.LoadCancelReceived += onPeersuLoadCancelReceived;
 
             // Peersu! M9: live two-window autotest harness — headlessly drives the lobby/relay/
             // handshake sequence when launched with --peersu-autotest host|client.

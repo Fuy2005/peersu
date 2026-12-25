@@ -76,6 +76,13 @@ namespace osu.Game.Online.Steam
         public const byte PLAYBACK_RESTART = 2;
         public const byte PLAYBACK_EXIT = 3;
 
+        /// <summary>
+        /// Peersu! (Run 4 Part 1): the sender cancelled or exited the pre-gameplay loader. The receiver
+        /// should immediately exit its own loader, reset round state and show a cancellation notice —
+        /// instead of hanging on "Waiting for peer..." until the ready-timeout fallback fires.
+        /// </summary>
+        public const byte PLAYBACK_CANCEL_LOAD = 4;
+
         /// <summary>Maximum accepted beatmap hash length in a gameplay-start message (defensive bound).</summary>
         private const int MAX_GAMEPLAY_HASH_LENGTH = 64;
 
@@ -186,7 +193,7 @@ namespace osu.Game.Online.Steam
             if (data == null || data.Length != 10 || data[0] != MSG_PLAYBACK_CONTROL)
                 return false;
 
-            if (data[1] > PLAYBACK_EXIT)
+            if (data[1] > PLAYBACK_CANCEL_LOAD)
                 return false;
 
             if (double.IsNaN(data.ReadDoubleAt(2)) || double.IsInfinity(data.ReadDoubleAt(2)) || data.ReadDoubleAt(2) < 0)
@@ -297,6 +304,13 @@ namespace osu.Game.Online.Steam
         /// current beatmap time in milliseconds.
         /// </summary>
         public event Action<byte, double> PlaybackControlReceived;
+
+        /// <summary>
+        /// Peersu! (Run 4 Part 1): raised when the peer cancelled/exited the pre-gameplay loader
+        /// (<see cref="Screens.Play.PlayerLoader"/>). The round is deactivated locally before this
+        /// fires; listeners should exit any loader, return to song select and show a notice.
+        /// </summary>
+        public event Action LoadCancelReceived;
 
         /// <summary>
         /// Raised when the authoritative player judges a hit object (AimBias / TapBias only).
@@ -520,15 +534,30 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
-        /// Broadcasts a playback control request (pause / resume / restart / exit). Either player may
-        /// send; the peer applies it via <see cref="PlaybackControlReceived"/>.
+        /// Broadcasts a playback control request (pause / resume / restart / exit / cancel-load). Either
+        /// player may send; the peer applies it via <see cref="PlaybackControlReceived"/> — except
+        /// <see cref="CoopProtocol.PLAYBACK_CANCEL_LOAD"/>, which is intercepted and raised as <see cref="LoadCancelReceived"/>.
         /// </summary>
         public bool BroadcastPlaybackControl(byte control, double timestampMs)
         {
-            if (disposed || !IsActive || control > CoopProtocol.PLAYBACK_EXIT)
+            if (disposed || !IsActive || control > CoopProtocol.PLAYBACK_CANCEL_LOAD)
                 return false;
 
             return session.SendMessage(CoopProtocol.PlaybackControlPayload(control, timestampMs));
+        }
+
+        /// <summary>
+        /// Peersu! (Run 4 Part 1): broadcast that the local player cancelled/exited the pre-gameplay
+        /// loader. The peer exits its own loader, resets its round state and shows a cancellation notice
+        /// immediately. Deliberately not gated on <see cref="IsActive"/>: the local round may already
+        /// have been deactivated (e.g. by a duplicate-start abort) while the peer is still holding.
+        /// </summary>
+        public bool BroadcastLoadCancel()
+        {
+            if (disposed)
+                return false;
+
+            return session.SendMessage(CoopProtocol.PlaybackControlPayload(CoopProtocol.PLAYBACK_CANCEL_LOAD, 0));
         }
 
         /// <summary>Sends a throttled score/HUD snapshot. Values are validated before transmission.</summary>
@@ -639,6 +668,16 @@ namespace osu.Game.Online.Steam
 
             if (CoopProtocol.TryParsePlaybackControl(data, out byte control, out double timestampMs))
             {
+                if (control == CoopProtocol.PLAYBACK_CANCEL_LOAD)
+                {
+                    // Deactivate first so any screen reacting to the event (e.g. PlayerLoader exiting)
+                    // observes an inactive round and does not echo the cancel back to the peer.
+                    deactivate();
+                    Logger.Log("Peersu!: peer cancelled the map load — resetting round state and exiting loader.", level: LogLevel.Important);
+                    LoadCancelReceived?.Invoke();
+                    return;
+                }
+
                 PlaybackControlReceived?.Invoke(control, timestampMs);
                 return;
             }
