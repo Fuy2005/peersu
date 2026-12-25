@@ -1,9 +1,10 @@
 # PROGRESS.md — Peersu!
 
 ## Current Status
-- Working through `GOALS.md` Live Test Bug Fixes (Parts 1–5 `[DONE]`, next up: Part 6).
+- All `GOALS.md` Live Test Bug Fixes parts `[DONE]` (Parts 1–6); release packaged and verified.
 
 ## Recent Log Entries
+- **[DONE] GOALS.md Part 6 — build & package verification.** `dotnet build osu.Desktop` passes Debug and Release with 0 warnings / 0 errors, and `package-release.ps1` assembles a complete `dist\peersu!\` (342 files / 653 MB: `peersu!.exe` launcher, full `bin\`, `logs\`).
 - **[DONE] GOALS.md Part 5 — intro skip button preserved across the co-op ready handshake.** `SkipOverlay` now defers its "nothing to skip" expiry decision while the gameplay clock is held paused pre-start, then re-anchors `displayTime` to the clock's actual start position once it runs, so the Skip button survives the handshake and shows for maps with intros (`dotnet build osu.Desktop` → 0 warnings, 0 errors).
 - **[DONE] GOALS.md Part 4 — client routing to mirrored song select, locked `FilterControl`, `0.00★` flicker & preview audio.** Connected non-host peers now enter the mirrored song select via a session-state watcher, and `FilterControl` reverts local edits while mirroring the host's search/sort/group; the wire state syncs ranked status and circle/slider/spinner counts (ruleset-agnostic interface classification), `BeatmapDifficultyCache` skips recalc for file-less remote beatmaps, and already-cached preview clips now switch `MusicController` immediately on difficulty change (`dotnet build osu.Desktop` → 0 warnings, 0 errors).
 - **[DONE] GOALS.md Part 3 — background-thread Realm crash on gameplay exit.** `CoopInputBridge.Dispose` now restores the Aim/Tap input gates only on the update thread (`ThreadSafety.IsUpdateThread` guard) — background disposal-queue teardown skips the Realm-backed binding reload entirely (the input manager is torn down with it), and `OsuInputManager.AllowUserTapInputs` documents the thread constraint (`dotnet build osu.Desktop` → 0 warnings, 0 errors).
