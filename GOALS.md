@@ -23,7 +23,7 @@
     - When `Autopilot` is active during co-op gameplay, run `OsuModAutopilot` cursor movement **only** on the `Aim` player (which streams that single cursor to the peer) and suppress local `OsuModAutopilot` cursor control on the `Tap` player so two cursors never appear.
     - When `Relax` is active during co-op gameplay, run `OsuModRelax` auto-tapping **only** on the `Tap` player (which streams those hits to the peer) and suppress local `OsuModRelax` auto-taps on the `Aim` player so hits are never doubled.
 
-- [ ] **Part 6 — Fix Unowned Map Preview Audio Playback in Song Select (`OsuGameBase.cs`, `RemoteCoopWorkingBeatmap.cs`, `PeersuAssetRelay.cs`, `MusicController.cs`):**
+- [x] **Part 6 — Fix Unowned Map Preview Audio Playback in Song Select (`OsuGameBase.cs`, `RemoteCoopWorkingBeatmap.cs`, `PeersuAssetRelay.cs`, `MusicController.cs`):**
   - Trace why unowned maps in Song Select still play no preview audio on the peer (zero clip transfer/playback logs appeared in the latest VM `runtime.log`).
   - Ensure selecting an unowned map (`RemoteCoopWorkingBeatmap`) triggers `PeersuAssetRelay.RequestPreviewClip(...)` over Steamworks P2P (no OAuth/login required), and when the clip arrives, hot-swap `RemoteCoopWorkingBeatmap`'s track and call `MusicController.Play(requestedByUser: false, restart: true)` (seeking to `PreviewTime`) so the preview song actually plays aloud.
 

@@ -73,7 +73,7 @@ namespace osu.Game.Online.Steam
         private readonly TextureStore textures;
 
         private readonly LruDictionary<string, byte[]> thumbnailCache = new LruDictionary<string, byte[]>(ThumbnailCacheSize);
-        private readonly LruDictionary<string, byte[]> clipCache = new LruDictionary<string, byte[]>(ClipCacheSize);
+        private readonly LruDictionary<string, CachedClip> clipCache = new LruDictionary<string, CachedClip>(ClipCacheSize);
         private readonly ITrackStore clipTrackStore;
 
         private readonly Dictionary<string, long> inFlightThumbnails = new Dictionary<string, long>();
@@ -207,6 +207,7 @@ namespace osu.Game.Online.Steam
 
             if (set == null)
             {
+                Logger.Log($"Peersu!: cannot serve preview audio for {md5Hash} — the beatmap set is not in the local library.", LoggingTarget.Network);
                 sendAudioFailure(md5Hash, previewTimeMs, generation);
                 return;
             }
@@ -215,6 +216,7 @@ namespace osu.Game.Online.Steam
 
             if (string.IsNullOrEmpty(path) || !File.Exists(path))
             {
+                Logger.Log($"Peersu!: cannot serve preview audio for {md5Hash} — the audio file is missing on disk.", LoggingTarget.Network);
                 sendAudioFailure(md5Hash, previewTimeMs, generation);
                 return;
             }
@@ -316,11 +318,20 @@ namespace osu.Game.Online.Steam
                 Buffer.BlockCopy(clip, offset, chunk, 0, length);
 
                 if (!sendAudioChunk(md5Hash, resumeOffsetMs, (ushort)i, (ushort)totalChunks, true, chunk, generation))
+                {
+                    Logger.Log($"Peersu!: preview clip streaming for {md5Hash} aborted — the relay message could not be sent.", LoggingTarget.Network);
                     return;
+                }
             }
 
             if (lastChunkIndex + 1 < totalChunks)
+            {
                 session.ScheduleDelayed(() => sendAudioChunkBatch(md5Hash, resumeOffsetMs, clip, totalChunks, lastChunkIndex + 1, generation), AudioBatchIntervalMs);
+            }
+            else
+            {
+                Logger.Log($"Peersu!: finished streaming preview clip for {md5Hash} ({clip.Length / 1024} KB, resume offset {resumeOffsetMs} ms).", LoggingTarget.Network);
+            }
         }
 
         private bool sendAudioChunk(string md5Hash, int previewTimeMs, ushort chunkIndex, ushort totalChunks, bool success, byte[] data, int generation)
@@ -381,7 +392,10 @@ namespace osu.Game.Online.Steam
 
             pendingClips.Remove(key);
 
-            clipCache.Set(key, assembleClip(pending));
+            var cached = new CachedClip(assembleClip(pending), pending.ResumeOffsetMs);
+            clipCache.Set(key, cached);
+
+            Logger.Log($"Peersu!: preview clip for {md5Hash} received ({cached.Data.Length / 1024} KB, resume offset {pending.ResumeOffsetMs} ms).", LoggingTarget.Network);
             ClipReceived?.Invoke(md5Hash, pending.ResumeOffsetMs);
         }
 
@@ -454,7 +468,14 @@ namespace osu.Game.Online.Steam
             session.ScheduleDelayed(() =>
             {
                 if (!session.SendMessage(CoopProtocol.BeatmapAudioRequestPayload(md5Hash, previewTimeMs), SendType.NoNagle))
+                {
+                    Logger.Log($"Peersu!: preview clip request for {md5Hash} could not be sent (relay not ready); will retry.", LoggingTarget.Network);
                     inFlightClips.Remove(md5Hash);
+                }
+                else
+                {
+                    Logger.Log($"Peersu!: requested preview clip for {md5Hash} from the host (preview time {previewTimeMs} ms).", LoggingTarget.Network);
+                }
             }, 0);
         }
 
@@ -513,6 +534,14 @@ namespace osu.Game.Online.Steam
         /// of waiting for a (no-op) clip request.
         /// </summary>
         public bool HasCachedClip(string md5Hash) => !string.IsNullOrEmpty(md5Hash) && clipCache.ContainsKey(ClipKey(md5Hash));
+
+        /// <summary>
+        /// The offset (in ms) at which playback should resume within the cached clip for <paramref name="md5Hash"/>:
+        /// 0 for pre-cut clips (their sample 0 corresponds to the original preview time), the original preview
+        /// time for whole-file fallback clips. 0 when not cached.
+        /// </summary>
+        public int GetCachedClipResumeOffset(string md5Hash)
+            => !string.IsNullOrEmpty(md5Hash) && clipCache.TryGetValue(ClipKey(md5Hash), out CachedClip clip) ? clip.ResumeOffsetMs : 0;
 
         #endregion
 
@@ -631,6 +660,19 @@ namespace osu.Game.Online.Steam
 
         #endregion
 
+        /// <summary>A fully assembled preview clip plus the offset (ms) at which playback should resume within it.</summary>
+        private class CachedClip
+        {
+            public readonly byte[] Data;
+            public readonly int ResumeOffsetMs;
+
+            public CachedClip(byte[] data, int resumeOffsetMs)
+            {
+                Data = data;
+                ResumeOffsetMs = resumeOffsetMs;
+            }
+        }
+
         private class PendingClip
         {
             /// <summary>Received chunks by index; null until the chunk arrives (strict ordering guarantees no holes at completion).</summary>
@@ -677,21 +719,21 @@ namespace osu.Game.Online.Steam
 
         private class ClipByteStore : IResourceStore<byte[]>
         {
-            private readonly LruDictionary<string, byte[]> cache;
+            private readonly LruDictionary<string, CachedClip> cache;
 
-            public ClipByteStore(LruDictionary<string, byte[]> cache)
+            public ClipByteStore(LruDictionary<string, CachedClip> cache)
             {
                 this.cache = cache;
             }
 
             public byte[] Get(string name)
-                => cache.TryGetValue(name, out byte[] data) && data.Length > 0 ? data : null;
+                => cache.TryGetValue(name, out CachedClip clip) && clip.Data.Length > 0 ? clip.Data : null;
 
             public async Task<byte[]> GetAsync(string name, CancellationToken cancellationToken = default)
                 => await Task.Run(() => Get(name), cancellationToken).ConfigureAwait(false);
 
             public Stream GetStream(string name)
-                => cache.TryGetValue(name, out byte[] data) && data.Length > 0 ? new MemoryStream(data) : null;
+                => cache.TryGetValue(name, out CachedClip clip) && clip.Data.Length > 0 ? new MemoryStream(clip.Data) : null;
 
             public IEnumerable<string> GetAvailableResources() => cache.Keys.ToArray();
 

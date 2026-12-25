@@ -907,6 +907,8 @@ namespace osu.Game
             {
                 preview = new RemoteCoopWorkingBeatmap(createPeersuOnlineBeatmapInfo(state), Audio, dependencies.Get<LargeTextureStore>(), peersuAssetRelay);
                 peersuRemotePreviewBeatmaps[cacheKey] = preview;
+
+                Logger.Log($"Peersu!: host's map is not owned locally — using remote preview and requesting its audio clip.");
             }
             else
             {
@@ -934,7 +936,10 @@ namespace osu.Game
                 // keep the preview offset in sync with the host's clip cut point.
                 preview.Metadata.PreviewTime = state.PreviewTime;
                 MusicController.ReloadCurrentTrack();
-                MusicController.Play(true);
+                applyPeersuPreviewRestartPoint(preview, peersuAssetRelay.GetCachedClipResumeOffset(state.BeatmapMD5Hash));
+                MusicController.Play(restart: true, requestedByUser: false);
+
+                Logger.Log($"Peersu!: preview clip for {state.BeatmapMD5Hash} already cached — hot-swapped without re-transferring.");
             }
 
             setPeersuGlobalBeatmap(preview);
@@ -990,12 +995,36 @@ namespace osu.Game
             // into the clip's own timeline via the track's RestartPoint.
             preview.Metadata.PreviewTime = resumeOffsetMs;
 
-            if (preview.TrackLoaded)
-                preview.Track.RestartPoint = Math.Min(resumeOffsetMs, Math.Max(0, (int)preview.Track.Length - 100));
-
-            // rebuild the audio source (virtual → clip) and restart from the resume point.
+            // rebuild the audio source (virtual → clip)…
             MusicController.ReloadCurrentTrack();
-            MusicController.Play(true);
+
+            // …then set the restart point on the freshly loaded clip track. Setting it before the
+            // reload would leave it on the track being replaced, so whole-file fallback clips would
+            // play from the song start instead of the preview point.
+            applyPeersuPreviewRestartPoint(preview, resumeOffsetMs);
+
+            MusicController.Play(restart: true, requestedByUser: false);
+
+            Logger.Log($"Peersu!: hot-swapped preview track for {md5Hash}; restarting playback from {resumeOffsetMs} ms.");
+        }
+
+        /// <summary>
+        /// Sets the restart point on the remote preview's currently loaded track (forcing the track length
+        /// to materialise first, since freshly created tracks have not loaded yet), clamped so a clip shorter
+        /// than the resume offset never seeks past its end.
+        /// </summary>
+        private void applyPeersuPreviewRestartPoint(RemoteCoopWorkingBeatmap preview, int resumeOffsetMs)
+        {
+            if (!preview.TrackLoaded)
+                return;
+
+            var track = preview.Track;
+
+            // force the track length to materialise (see WorkingBeatmap.PrepareTrackForPreview).
+            if (!track.IsLoaded)
+                track.Seek(track.CurrentTime);
+
+            track.RestartPoint = Math.Clamp(resumeOffsetMs, 0, Math.Max(0, track.Length - 100));
         }
 
         private BeatmapInfo createPeersuOnlineBeatmapInfo(CoopSongSelectState state)
