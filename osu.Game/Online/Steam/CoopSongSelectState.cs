@@ -79,6 +79,24 @@ namespace osu.Game.Online.Steam
 
         /// <summary>Online ruleset ID of the selected difficulty, -1 when unknown.</summary>
         public int RulesetId { get; set; } = -1;
+
+        /// <summary>
+        /// Online ranked status of the selected difficulty (as a <see cref="Beatmaps.BeatmapOnlineStatus"/>
+        /// value), -1 when unknown. API-only metadata (never stored locally) — synced so the client's
+        /// mirror can show the rank badge without an online lookup.
+        /// </summary>
+        public int RankedStatus { get; set; } = -1;
+
+        /// <summary>
+        /// Object counts of the selected difficulty (circles / sliders / spinners), -1 when unknown.
+        /// API-only metadata (never stored locally) — synced so the client's mirror can display the
+        /// counts without re-parsing the beatmap.
+        /// </summary>
+        public int CircleCount { get; set; } = -1;
+
+        public int SliderCount { get; set; } = -1;
+
+        public int SpinnerCount { get; set; } = -1;
     }
 
     /// <summary>One entry of the locally installed library manifest (sent on connect so the host can badge maps).</summary>
@@ -136,6 +154,10 @@ namespace osu.Game.Online.Steam
                 writer.Write(state.DrainRate);
                 writer.Write(state.BPM);
                 writer.Write(state.Length);
+                writer.Write(state.RankedStatus);
+                writer.Write(state.CircleCount);
+                writer.Write(state.SliderCount);
+                writer.Write(state.SpinnerCount);
 
                 var mods = state.Mods ?? Array.Empty<string>();
                 writer.Write(mods.Length);
@@ -186,6 +208,10 @@ namespace osu.Game.Online.Steam
                 state.DrainRate = reader.ReadSingle();
                 state.BPM = reader.ReadDouble();
                 state.Length = reader.ReadDouble();
+                state.RankedStatus = reader.ReadInt32();
+                state.CircleCount = reader.ReadInt32();
+                state.SliderCount = reader.ReadInt32();
+                state.SpinnerCount = reader.ReadInt32();
 
                 int modCount = reader.ReadInt32();
                 if (modCount < 0 || modCount > MAX_MOD_COUNT)

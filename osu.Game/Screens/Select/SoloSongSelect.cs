@@ -7,6 +7,7 @@ using System.Linq;
 using osu.Framework.Allocation;
 using osu.Framework.Audio;
 using osu.Framework.Audio.Sample;
+using osu.Framework.Bindables;
 using osu.Framework.Extensions.LocalisationExtensions;
 using osu.Framework.Graphics.Sprites;
 using osu.Framework.Localisation;
@@ -459,6 +460,12 @@ namespace osu.Game.Screens.Select
             // while this screen is current — react by swapping streaming/mirror mode.
             if (peersuSession != null)
                 peersuSession.HostChanged += onPeersuHostRoleChanged;
+
+            // Peersu! (GOALS.md Part 4): the session can also reach Connected *after* this screen was
+            // entered (the client was already sitting on song select when the relay handshake finished)
+            // — route a connected non-host into mirror mode the same way.
+            if (peersuSession != null)
+                peersuSession.State.ValueChanged += onPeersuSessionStateChanged;
         }
 
         public void Edit(BeatmapInfo beatmap)
@@ -490,7 +497,10 @@ namespace osu.Game.Screens.Select
             }
 
             if (peersuSession != null)
+            {
                 peersuSession.HostChanged -= onPeersuHostRoleChanged;
+                peersuSession.State.ValueChanged -= onPeersuSessionStateChanged;
+            }
 
             stopPeersuViewportStreaming();
 
@@ -532,9 +542,10 @@ namespace osu.Game.Screens.Select
 
             peersuSongSelectSync.PeerViewportReceived += onPeersuViewportReceived;
 
-            // Seed with the latest viewport (if one has already arrived) so the mirror renders immediately.
+            // Seed with the latest viewport (if one has already arrived) so the mirror renders
+            // immediately — including the host's filter state.
             if (peersuSongSelectSync.LatestViewport != null)
-                peersuClientSource.ApplySnapshot(peersuSongSelectSync.LatestViewport);
+                onPeersuViewportReceived(peersuSongSelectSync.LatestViewport);
         }
 
         private void stopPeersuClientMirror()
@@ -548,7 +559,14 @@ namespace osu.Game.Screens.Select
         }
 
         private void onPeersuViewportReceived(CoopSongSelectViewport viewport)
-            => peersuClientSource?.ApplySnapshot(viewport);
+        {
+            peersuClientSource?.ApplySnapshot(viewport);
+
+            // Peersu! (GOALS.md Part 4): mirror the host's filter state (search / sort / group) into
+            // the filter bar. While the client input lock is active, local edits to those controls
+            // revert to the host's values (see FilterControl.revertLocalFilterEdit).
+            FilterControl.ApplyPeersuHostFilter(viewport.SearchText, viewport.SortMode, viewport.GroupMode);
+        }
 
         /// <summary>
         /// Peersu!: a host transfer (MSG_HOST_TRANSFER) fired while this screen is current. Swap between
@@ -567,6 +585,19 @@ namespace osu.Game.Screens.Select
                 stopPeersuClientMirror();
                 startPeersuViewportStreaming();
             }
+        }
+
+        /// <summary>
+        /// Peersu! (GOALS.md Part 4): the session state changed while this screen is current — e.g. the
+        /// relay handshake finished after song select was entered. Re-evaluate the host/client role so a
+        /// connected non-host is routed into mirror mode (and a disconnect drops back to local mode).
+        /// </summary>
+        private void onPeersuSessionStateChanged(ValueChangedEvent<SteamSessionState> state)
+        {
+            if (!IsLoaded)
+                return;
+
+            onPeersuHostRoleChanged();
         }
 
         #endregion

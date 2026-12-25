@@ -59,6 +59,7 @@ using osu.Game.Online.Multiplayer;
 using osu.Game.Online.RankedPlay;
 using osu.Game.Online.Steam;
 using osu.Game.Online.Spectator;
+using osu.Game.Rulesets.Objects.Types;
 using osu.Game.Overlays;
 using osu.Game.Overlays.Settings;
 using osu.Game.Overlays.Settings.Sections;
@@ -742,6 +743,26 @@ namespace osu.Game
                 state.Length = beatmap.Length;
                 state.BPM = beatmap.BPM;
 
+                // Part 4: rank status + object counts are API-only metadata (never stored locally),
+                // so sync them from the host's copy; -1 means unknown on the wire.
+                state.RankedStatus = beatmap.StatusInt;
+
+                var workingBeatmap = Beatmap.Value;
+
+                if (workingBeatmap != null && workingBeatmap.BeatmapLoaded)
+                {
+                    var hitObjects = workingBeatmap.Beatmap?.HitObjects;
+
+                    if (hitObjects != null)
+                    {
+                        // Ruleset-agnostic classification (the core can't reference ruleset object types):
+                        // sliders have a path, spinners have a duration but no path, circles have neither.
+                        state.CircleCount = hitObjects.Count(h => h is not IHasPath and not IHasDuration);
+                        state.SliderCount = hitObjects.Count(h => h is IHasPath);
+                        state.SpinnerCount = hitObjects.Count(h => h is IHasDuration and not IHasPath);
+                    }
+                }
+
                 var difficulty = beatmap.Difficulty;
 
                 if (difficulty != null)
@@ -867,7 +888,21 @@ namespace osu.Game
             }
 
             // keep the relay asset key in sync (difficulty switches change the beatmap md5).
+            bool md5Changed = preview.Md5Hash != state.BeatmapMD5Hash;
             preview.UpdateMd5(state.BeatmapMD5Hash);
+
+            // Part 4: reusing a preview instance across difficulties leaves both the cached track and
+            // the Beatmap bindable untouched (same instance), so MusicController would keep playing the
+            // previous difficulty's clip. When the new difficulty's clip is already cached, swap the
+            // audio source now; otherwise the request below swaps it in when the clip arrives (no
+            // ClipReceived event fires for cached clips).
+            if (md5Changed && peersuAssetRelay?.HasCachedClip(state.BeatmapMD5Hash) == true)
+            {
+                // keep the preview offset in sync with the host's clip cut point.
+                preview.Metadata.PreviewTime = state.PreviewTime;
+                MusicController.ReloadCurrentTrack();
+                MusicController.Play(true);
+            }
 
             setPeersuGlobalBeatmap(preview);
 
@@ -936,6 +971,9 @@ namespace osu.Game
             {
                 MD5Hash = state.BeatmapMD5Hash,
                 OnlineID = state.BeatmapOnlineID,
+                // Part 4: sync the ranked status so the client mirror can show the badge (-1 "unknown"
+                // maps to None, matching the wire convention).
+                StatusInt = state.RankedStatus == -1 ? (int)BeatmapOnlineStatus.None : state.RankedStatus,
                 DifficultyName = state.DifficultyName,
                 StarRating = state.StarRating,
                 BPM = state.BPM,
@@ -976,6 +1014,8 @@ namespace osu.Game
             beatmapInfo.StarRating = state.StarRating;
             beatmapInfo.BPM = state.BPM;
             beatmapInfo.Length = state.Length;
+            // Part 4: keep the mirrored badge in sync across difficulty switches (-1 "unknown" → None).
+            beatmapInfo.StatusInt = state.RankedStatus == -1 ? (int)BeatmapOnlineStatus.None : state.RankedStatus;
 
             if (beatmapInfo.Metadata != null)
             {

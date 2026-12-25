@@ -507,6 +507,13 @@ namespace osu.Game.Online.Steam
             }
         }
 
+        /// <summary>
+        /// Part 4: whether a preview clip for <paramref name="md5Hash"/> is already fully assembled in the
+        /// local cache — lets the client switch preview audio immediately on a difficulty change instead
+        /// of waiting for a (no-op) clip request.
+        /// </summary>
+        public bool HasCachedClip(string md5Hash) => !string.IsNullOrEmpty(md5Hash) && clipCache.ContainsKey(ClipKey(md5Hash));
+
         #endregion
 
         #region disposal

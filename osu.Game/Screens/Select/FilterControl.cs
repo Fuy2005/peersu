@@ -69,6 +69,18 @@ namespace osu.Game.Screens.Select
         public override bool ReceivePositionalInputAt(Vector2 screenSpacePos)
             => peersuSession?.IsClientInputLocked != true && base.ReceivePositionalInputAt(screenSpacePos);
 
+        /// <summary>
+        /// Peersu!: the host's last-synced filter values (search query / sort mode / group mode).
+        /// While the client input lock is active, local edits to the mirrored controls revert to
+        /// these values (GOALS.md Part 4).
+        /// </summary>
+        private string peersuHostSearchQuery = string.Empty;
+        private SortMode peersuHostSortMode;
+        private GroupMode peersuHostGroupMode;
+
+        /// <summary>Peersu!: true while <see cref="ApplyPeersuHostFilter"/> is setting the mirrored controls.</summary>
+        private bool peersuApplyingHostFilter;
+
         [Resolved]
         private ISongSelect? songSelect { get; set; }
 
@@ -252,6 +264,12 @@ namespace osu.Game.Screens.Select
             config.BindWith(OsuSetting.SongSelectSortingMode, sortDropdown.Current);
             config.BindWith(OsuSetting.SongSelectCollectionFilter, configCollectionFilter);
 
+            // Peersu! (GOALS.md Part 4): seed the host-synced baseline from the current controls so the
+            // local-edit revert guard has values before the first viewport arrives.
+            peersuHostSearchQuery = searchTextBox.Current.Value;
+            peersuHostSortMode = sortDropdown.Current.Value;
+            peersuHostGroupMode = groupDropdown.Current.Value?.Value ?? GroupMode.None;
+
             ruleset.BindValueChanged(_ => updateCriteria());
             mods.BindValueChanged(m =>
             {
@@ -269,7 +287,15 @@ namespace osu.Game.Screens.Select
                     updateCriteria();
             });
 
-            searchTextBox.Current.BindValueChanged(_ => updateCriteria());
+            // Peersu! (GOALS.md Part 4): while mirroring a host, local edits to the search box / sort /
+            // group controls revert to the host's synced values (see revertLocalFilterEdit).
+            searchTextBox.Current.BindValueChanged(_ =>
+            {
+                if (revertLocalFilterEdit(searchTextBox.Current.Value, peersuHostSearchQuery, v => searchTextBox.Current.Value = v))
+                    return;
+
+                updateCriteria();
+            });
 
             ScheduledDelegate? sliderDebounce = null;
 
@@ -285,12 +311,32 @@ namespace osu.Game.Screens.Select
             difficultyRangeSlider.UpperBound.BindValueChanged(_ => debouncedUpdateCriteria());
 
             showConvertedBeatmapsButton.Active.BindValueChanged(_ => updateCriteria());
-            sortDropdown.Current.BindValueChanged(_ => updateCriteria());
-            groupDropdown.Current.BindValueChanged(_ => updateCriteria());
+
+            sortDropdown.Current.BindValueChanged(_ =>
+            {
+                if (revertLocalFilterEdit(sortDropdown.Current.Value, peersuHostSortMode, v => sortDropdown.Current.Value = v))
+                    return;
+
+                updateCriteria();
+            });
+
+            groupDropdown.Current.BindValueChanged(_ =>
+            {
+                if (revertLocalFilterEdit(groupDropdown.Current.Value?.Value ?? GroupMode.None, peersuHostGroupMode, v =>
+                {
+                    var item = groupDropdown.Items?.SingleOrDefault(i => i.Value == v);
+
+                    if (item != null)
+                        groupDropdown.Current.Value = item;
+                }))
+                    return;
+
+                updateCriteria();
+            });
             configCollectionFilter.BindValueChanged(_ => updateCriteria());
             collectionsSubscription = realm.RegisterForNotifications(r => r.All<BeatmapCollection>(), (_, changeSet) =>
             {
-                if (changeSet != null && groupDropdown.Current.Value.Value == GroupMode.Collections)
+                if (changeSet != null && groupDropdown.Current.Value?.Value == GroupMode.Collections)
                     updateCriteria();
             });
 
@@ -385,6 +431,70 @@ namespace osu.Game.Screens.Select
             searchTextBox.Current.Value = string.IsNullOrWhiteSpace(existingQuery)
                 ? query
                 : string.Join(' ', existingQuery.Trim(), query);
+        }
+
+        /// <summary>
+        /// Peersu! (GOALS.md Part 4): while the client input lock is active, revert a local edit to a
+        /// mirrored control back to the host's synced value. The revert assignment re-fires the change
+        /// handler, which then passes the guard and runs <see cref="updateCriteria"/>.
+        /// Returns true when the local change was rejected.
+        /// </summary>
+        private bool revertLocalFilterEdit<T>(T currentValue, T hostValue, Action<T> apply)
+        {
+            if (peersuApplyingHostFilter || peersuSession?.IsClientInputLocked != true)
+                return false;
+
+            if (EqualityComparer<T>.Default.Equals(currentValue, hostValue))
+                return false;
+
+            apply(hostValue);
+            return true;
+        }
+
+        /// <summary>
+        /// Peersu! (GOALS.md Part 4): apply the host's synced filter state (search query, sort mode,
+        /// group mode) to the mirrored controls. Called for every viewport received while mirroring;
+        /// local edits to these controls revert to the applied values while the client input lock is active.
+        /// </summary>
+        public void ApplyPeersuHostFilter(string searchQuery, string sortMode, string groupMode)
+        {
+            bool sortParsed = Enum.TryParse(sortMode, out SortMode sort);
+            bool groupParsed = Enum.TryParse(groupMode, out GroupMode group);
+
+            peersuHostSearchQuery = searchQuery;
+
+            if (sortParsed)
+                peersuHostSortMode = sort;
+
+            peersuApplyingHostFilter = true;
+
+            try
+            {
+                if (searchTextBox.Current.Value != searchQuery)
+                    searchTextBox.Current.Value = searchQuery;
+
+                if (sortParsed && sortDropdown.Current.Value != sort)
+                    sortDropdown.Current.Value = sort;
+
+                if (groupParsed)
+                {
+                    // Only apply group modes the dropdown can actually show (e.g. Variant is absent on
+                    // rulesets without gameplay variants) so the tracked baseline stays displayable.
+                    var item = groupDropdown.Items?.SingleOrDefault(i => i.Value == group);
+
+                    if (item != null)
+                    {
+                        peersuHostGroupMode = group;
+
+                        if (groupDropdown.Current.Value?.Value != group)
+                            groupDropdown.Current.Value = item;
+                    }
+                }
+            }
+            finally
+            {
+                peersuApplyingHostFilter = false;
+            }
         }
 
         protected override void PopIn()
