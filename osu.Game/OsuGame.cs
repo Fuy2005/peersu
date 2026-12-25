@@ -629,6 +629,10 @@ namespace osu.Game
             }
 
             Logger.Log("Peersu!: client is not on the main menu or song select; auto-start skipped.", level: LogLevel.Important);
+
+            // Peersu!: no screen here can start the round — abort it so the client doesn't stay stuck
+            // in "gameplay active" state (the host releases its own hold via the ready-timeout fallback).
+            PeersuGameplaySync.AbortRound();
         }
 
         public void CopyToClipboard(string value) => waitForReady(() => onScreenDisplay, _ =>

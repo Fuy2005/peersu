@@ -119,12 +119,17 @@ namespace osu.Game.Screens.Select
             if (playerLoader != null) return;
 
             // Peersu!: the host selected a map this client does not own — it is only mirrored online
-            // (preview audio + cover). Gameplay cannot run against the empty preview beatmap, so
-            // acquire the real .osz now (on-demand download policy) and let the client join next round.
-            if (Beatmap.Value is OnlineWorkingBeatmap)
+            // (preview audio + cover). Gameplay cannot run against the empty preview beatmap, so first
+            // re-check the local library (the map may have been installed/imported since the preview was
+            // created); if it is still absent, acquire the real .osz via the mirror chain now and let the
+            // client join once the import completes (see acquirePeersuOnlineBeatmap / resolvePeersuPendingStart).
+            if (Beatmap.Value is OnlineWorkingBeatmap or RemoteCoopWorkingBeatmap)
             {
-                acquirePeersuOnlineBeatmap();
-                return;
+                if (!tryResolvePeersuLocallyOwnedBeatmap())
+                {
+                    acquirePeersuOnlineBeatmap();
+                    return;
+                }
             }
 
             // Peersu!: flush any debounced selection push first so the client's synced beatmap matches
@@ -183,6 +188,35 @@ namespace osu.Game.Screens.Select
         }
 
         /// <summary>
+        /// Peersu!: before falling back to the mirror-chain download for the host-selected remote-preview
+        /// beatmap, re-check the local library by the host's exact beatmap md5 and online beatmap id —
+        /// the client may already own the map (installed or imported since the preview was created). On
+        /// success swaps the active beatmap to the local working beatmap so gameplay starts
+        /// normally without a re-download. Returns false when the map is still absent.
+        /// </summary>
+        private bool tryResolvePeersuLocallyOwnedBeatmap()
+        {
+            var previewInfo = Beatmap.Value.BeatmapInfo;
+
+            var localBeatmap = !string.IsNullOrEmpty(previewInfo.MD5Hash)
+                ? beatmaps.QueryBeatmap(b => b.MD5Hash == previewInfo.MD5Hash)
+                : null;
+
+            localBeatmap ??= previewInfo.OnlineID > 0
+                ? beatmaps.QueryBeatmap(b => b.OnlineID == previewInfo.OnlineID)
+                : null;
+
+            if (localBeatmap == null)
+                return false;
+
+            Logger.Log($"Peersu! host-selected map \"{localBeatmap.DifficultyName}\" (md5 {localBeatmap.MD5Hash}) is owned locally — starting without a download.");
+
+            // refetch so the local copy is loaded rather than a stale preview-era cache entry.
+            Beatmap.Value = beatmaps.GetWorkingBeatmap(localBeatmap, refetch: true);
+            return true;
+        }
+
+        /// <summary>
         /// Peersu!: acquire the real .osz for an online-preview beatmap the host selected but this
         /// client does not own. The download pipeline only needs the online set id (title/artist feed
         /// the download notification); the standard mirror-chain download + import runs from here. The
@@ -195,7 +229,21 @@ namespace osu.Game.Screens.Select
             var setInfo = beatmapInfo.BeatmapSet;
 
             if (setInfo == null || setInfo.OnlineID <= 0)
+            {
+                // Peersu!: the host picked a locally created map (no online set id) — there is no
+                // mirror-chain source to download from, so this round can't be played here. Abort it
+                // so the session doesn't stay stuck in "gameplay active" (the host releases its own
+                // hold via the ready-timeout fallback).
+                Logger.Log($"Peersu! host started map \"{beatmapInfo.Metadata?.Title}\" which has no online set id — nothing to download; aborting the round.", level: LogLevel.Important);
+
+                notifications?.Post(new SimpleNotification
+                {
+                    Text = $@"{beatmapInfo.Metadata?.Title} isn't available on this device and can't be downloaded — the host is playing a locally created map.",
+                });
+
+                peersuGameplaySync?.AbortRound();
                 return;
+            }
 
             // remember the host's exact target so the freshly imported set can be resolved back to the
             // right difficulty; prefer the md5 passed with the start packet, falling back to the live
@@ -274,7 +322,8 @@ namespace osu.Game.Screens.Select
             if (liveSet == null)
             {
                 // the import didn't land (or failed); nothing to resolve — the client keeps the preview.
-                Logger.Log($"Peersu! pending start set {setOnlineId} was not queryable after import — keeping the preview.");
+                Logger.Log($"Peersu! pending start set {setOnlineId} was not queryable after import — aborting the round.", level: LogLevel.Important);
+                peersuGameplaySync?.AbortRound();
                 return;
             }
 
@@ -287,7 +336,12 @@ namespace osu.Game.Screens.Select
                           ?? detachedSet?.Beatmaps.FirstOrDefault();
 
             if (beatmap == null)
+            {
+                // set imported but the target difficulty is missing — the round can't start here.
+                Logger.Log($"Peersu! pending start target was not found in the imported set — aborting the round.", level: LogLevel.Important);
+                peersuGameplaySync?.AbortRound();
                 return;
+            }
 
             // refetch so the just-imported copy is loaded rather than a stale preview-era cache entry.
             Beatmap.Value = beatmaps.GetWorkingBeatmap(beatmap, refetch: true);
@@ -296,7 +350,11 @@ namespace osu.Game.Screens.Select
 
             // only push gameplay if this screen is still current (the user may have navigated away).
             if (!this.IsCurrentScreen())
+            {
+                // left song select before the Player started — don't leave the round stuck as active.
+                peersuGameplaySync?.AbortRound();
                 return;
+            }
 
             // Peersu!: host-driven start (post-import) — bypass the client input lock for this OnStart() call only.
             peersuStartBypassInputLock = true;
@@ -313,7 +371,14 @@ namespace osu.Game.Screens.Select
         protected override void Dispose(bool isDisposing)
         {
             // stop watching for the pending import if the screen goes away mid-download.
+            bool wasAwaitingImport = peersuPendingStartResolutionArmed;
             disarmPeersuPendingStartResolution();
+
+            // Peersu!: the screen went away before the Player started — don't leave the co-op round
+            // stuck as active (the host releases its own hold via the ready-timeout fallback).
+            if (isDisposing && wasAwaitingImport)
+                peersuGameplaySync?.AbortRound();
+
             base.Dispose(isDisposing);
         }
 
@@ -414,6 +479,15 @@ namespace osu.Game.Screens.Select
         {
             if (base.OnExiting(e))
                 return true;
+
+            // Peersu!: leaving song select while a co-op start is still waiting on a background
+            // download (Player never started) — abort the round so the session doesn't stay stuck
+            // in "gameplay active" state.
+            if (peersuPendingStartResolutionArmed)
+            {
+                disarmPeersuPendingStartResolution();
+                peersuGameplaySync?.AbortRound();
+            }
 
             if (peersuSession != null)
                 peersuSession.HostChanged -= onPeersuHostRoleChanged;

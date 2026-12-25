@@ -679,6 +679,22 @@ namespace osu.Game.Online.Steam
             StateChanged?.Invoke();
         }
 
+        /// <summary>
+        /// Peersu!: aborts the round when gameplay never started on this side (the client received a
+        /// start but can't enter gameplay — unowned map with no downloadable source, resolution failure,
+        /// or the user left song select while the background download was still pending). Clears
+        /// <see cref="IsActive"/> without notifying the peer — the peer releases its hold via its own
+        /// ready-timeout fallback. Idempotent; safe to call from any state.
+        /// </summary>
+        public void AbortRound()
+        {
+            if (disposed || !IsActive)
+                return;
+
+            Logger.Log("Peersu!: round aborted before gameplay start — round state reset.");
+            deactivate();
+        }
+
         private void deactivate()
         {
             IsActive = false;
