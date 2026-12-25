@@ -27,6 +27,6 @@
   - Trace why unowned maps in Song Select still play no preview audio on the peer (zero clip transfer/playback logs appeared in the latest VM `runtime.log`).
   - Ensure selecting an unowned map (`RemoteCoopWorkingBeatmap`) triggers `PeersuAssetRelay.RequestPreviewClip(...)` over Steamworks P2P (no OAuth/login required), and when the clip arrives, hot-swap `RemoteCoopWorkingBeatmap`'s track and call `MusicController.Play(requestedByUser: false, restart: true)` (seeking to `PreviewTime`) so the preview song actually plays aloud.
 
-- [ ] **Part 7 — Build & Package Verification:**
+- [x] **Part 7 — Build & Package Verification:**
   - Verify `dotnet build osu.Desktop` passes with 0 warnings and 0 errors, run `package-release.ps1` to update `dist/peersu!/`, and update `PROGRESS.md`.
 
