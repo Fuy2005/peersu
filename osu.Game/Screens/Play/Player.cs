@@ -145,18 +145,17 @@ namespace osu.Game.Screens.Play
         [Resolved(canBeNull: true)]
         private CoopGameplaySync peersuGameplaySync { get; set; }
 
-        // Peersu! M8b gameplay-sync state. All of these are touched on the update thread
+        // Peersu! gameplay-sync state. All of these are touched on the update thread
         // (relay packets are marshalled onto it by SteamP2PSession).
-        private bool peersuHoldActive;
+        // Note: the co-op ready hold lives in PlayerLoader (Run 3) — both players stay there until both
+        // confirm ready, so by the time Player is pushed the clock can start immediately.
         private bool peersuClockStarted;
-        // Peersu! M8b recovery: true while the ready-request loop is periodically asking the peer for
-        // its ready confirmation (recovers from a lost ready packet instead of waiting for the timeout).
-        private bool peersuReadyResendActive;
         private bool peersuSuppressPlaybackBroadcast;
         private double lastPeersuScoreSendTime = -1000;
         private Action<ValueChangedEvent<long>> peersuOnTotalScoreChanged;
         private Action<ValueChangedEvent<double>> peersuOnHealthChanged;
-        // Peersu! "waiting for players" overlay (shown during the ready handshake and after local completion).
+        // Peersu! post-end overlay: shown after the local player has finished while still waiting for
+        // the peer's completion. (The pre-gameplay "waiting for peer" hold lives in PlayerLoader.)
         private PeersuWaitingOverlay peersuWaitingOverlay;
 
         // Peersu! post-end gate: set while the local player has finished but the peer has not, so the
@@ -1263,7 +1262,6 @@ namespace osu.Game.Screens.Play
             if (!canResume) return;
 
             IsResuming = true;
-            broadcastPeersuPlaybackControl(CoopProtocol.PLAYBACK_RESUME, lastPauseActionTime ?? 0);
             PauseOverlay.Hide();
 
             // breaks and time-based conditions may allow instant resume.
@@ -1274,6 +1272,10 @@ namespace osu.Game.Screens.Play
 
             void completeResume()
             {
+                // Peersu! Run 3: broadcast RESUME only once the resume overlay has actually completed
+                // (the cursor-ring click finished), so the peer resumes at the same moment we do — if
+                // the ring is cancelled, no RESUME is sent and the peer stays paused.
+                broadcastPeersuPlaybackControl(CoopProtocol.PLAYBACK_RESUME, lastPauseActionTime ?? 0);
                 GameplayClockContainer.Start();
                 IsResuming = false;
             }
@@ -1336,13 +1338,8 @@ namespace osu.Game.Screens.Play
                     break;
 
                 case CoopProtocol.PLAYBACK_RESUME:
-                    Logger.Log($"Peersu!: peer resumed at {timestampMs:F0} ms; mirroring resume.");
-                    if (GameplayClockContainer.IsPaused.Value)
-                    {
-                        peersuSuppressPlaybackBroadcast = true;
-                        Resume();
-                        peersuSuppressPlaybackBroadcast = false;
-                    }
+                    Logger.Log($"Peersu!: peer resumed at {timestampMs:F0} ms; completing local resume immediately.");
+                    resumeFromPeer();
                     break;
 
                 case CoopProtocol.PLAYBACK_RESTART:
@@ -1365,6 +1362,27 @@ namespace osu.Game.Screens.Play
         }
 
         /// <summary>
+        /// Peersu! Run 3: the peer resumed. Immediately complete (or cancel) the local resume overlay and
+        /// restart the clock — no waiting for the cursor ring — so both sides resume at the same moment.
+        /// Never re-broadcasts.
+        /// </summary>
+        private void resumeFromPeer()
+        {
+            if (IsResuming)
+            {
+                // We were mid cursor-ring resume — finish it now instead of waiting for the ring click.
+                DrawableRuleset.CancelResume();
+                IsResuming = false;
+            }
+
+            if (!GameplayClockContainer.IsPaused.Value)
+                return;
+
+            PauseOverlay.Hide();
+            GameplayClockContainer.Start();
+        }
+
+        /// <summary>
         /// Peersu! M8b: throttled score/HUD snapshot broadcast (max one send per 500 ms).
         /// </summary>
         private void onPeersuScoreChanged()
@@ -1381,65 +1399,30 @@ namespace osu.Game.Screens.Play
 
         private const double PEERSU_SCORE_SEND_INTERVAL = 500;
 
-        /// <summary>
-        /// Peersu! M8b: fallback release — if the peer never confirmed readiness, start the clock
-        /// anyway rather than holding it indefinitely. Generous on purpose: the ready-retry loop
-        /// recovers from lost packets long before this fires, so it only triggers when the peer is
-        /// genuinely gone (e.g. still downloading the map).
-        /// </summary>
-        private const double PEERSU_READY_TIMEOUT = 60000;
-
-        /// <summary>How often the waiting side re-requests the peer's ready confirmation (lost-packet recovery).</summary>
-        private const double PEERSU_READY_RESEND_INTERVAL = 2000;
-
         /// <summary>How often the authoritative player broadcasts a HUD snapshot (Peersu! Part 5).</summary>
         private const double PEERSU_HUD_SYNC_INTERVAL = 33;
 
-        private void onPeersuReadyTimeoutFallback()
-        {
-            if (!peersuHoldActive)
-                return;
-
-            Logger.Log("Peersu!: peer did not become ready in time; starting gameplay anyway.", level: LogLevel.Important);
-            startHeldGameplayClock();
-        }
-
         /// <summary>
-        /// Peersu! M8b: ready-handshake state changes — start the held clock once both players are
-        /// ready, or immediately if the peer disconnected mid-handshake (service deactivates).
+        /// Peersu! Run 3: ready-handshake state changes. The ready hold itself now lives in PlayerLoader
+        /// (both players stay there until both confirm ready), so the only state change Player still cares
+        /// about is the post-end gate: if the peer disconnected while we were waiting for their completion,
+        /// show the results immediately. (The normal "peer finished" case is handled by
+        /// onPeersuGameplayComplete.)
         /// </summary>
         private void onPeersuGameplayStateChanged()
         {
-            // Post-end gate: if the peer disconnected while we were waiting for their completion, show
-            // the results immediately. (The normal "peer finished" case is handled by onPeersuGameplayComplete.)
-            if (peersuAwaitingPeerCompletion)
+            if (peersuAwaitingPeerCompletion && !peersuGameplaySync.IsActive)
             {
-                if (!peersuGameplaySync.IsActive)
-                {
-                    Logger.Log("Peersu!: peer disconnected while waiting for results; showing results anyway.", level: LogLevel.Important);
-                    showPendingResults();
-                }
-
-                return;
-            }
-
-            if (!peersuHoldActive)
-                return;
-
-            if (peersuGameplaySync.BothPlayersReady)
-            {
-                startHeldGameplayClock();
-            }
-            else if (!peersuGameplaySync.IsActive)
-            {
-                Logger.Log("Peersu!: peer disconnected before gameplay could start together; starting locally.", level: LogLevel.Important);
-                startHeldGameplayClock();
+                Logger.Log("Peersu!: peer disconnected while waiting for results; showing results anyway.", level: LogLevel.Important);
+                showPendingResults();
             }
         }
 
         /// <summary>
-        /// Peersu! M8b: actually start the gameplay clock (idempotent — safe to call from the
-        /// handshake, the timeout fallback and the disconnect fallback).
+        /// Peersu! Run 3: start the gameplay clock (idempotent). The clock is 100% local — no stagger
+        /// seek and no network-driven nudges: PlayerLoader already holds both players until both confirm
+        /// ready, and the bias-aware one-way-latency delay happens inside the loader before Player is
+        /// pushed.
         /// </summary>
         private void startHeldGameplayClock()
         {
@@ -1447,19 +1430,8 @@ namespace osu.Game.Screens.Play
                 return;
 
             peersuClockStarted = true;
-            peersuHoldActive = false;
-            peersuReadyResendActive = false;
-
-            // Dismiss the "waiting for player" gate (ready handshake complete, or a fallback fired).
-            peersuWaitingOverlay?.FadeOutWaiting();
 
             GameplayClockContainer.Reset(startClock: true);
-
-            // Peersu! Part 5: role-based clock stagger — the side whose input stream is forwarded to the
-            // authority (Tapper in AimBias, Aimer in TapBias) starts half a round-trip ahead so its packets
-            // land aligned with the authority's live beatmap time. Zero for every other role / mode.
-            if (peersuGameplaySync != null && peersuGameplaySync.ClockStartStaggerMs > 0)
-                GameplayClockContainer.Seek(GameplayClockContainer.CurrentTime + peersuGameplaySync.ClockStartStaggerMs);
 
             // Peersu! Part 5: clear any stale correction / deferral state and start the authoritative HUD
             // snapshot loop (both no-op outside an active co-op round).
@@ -1470,41 +1442,6 @@ namespace osu.Game.Screens.Play
 
             if (Configuration.AutomaticallySkipIntro)
                 SkipIntroOverlay.SkipWhenReady();
-        }
-
-        /// <summary>
-        /// Peersu! M8b recovery: while the "waiting for player" gate is up, periodically ask the peer to
-        /// (re-)send its ready confirmation. If the original ready packet was lost in transit, the peer's
-        /// resend lets both players start together instead of waiting for the timeout fallback.
-        /// </summary>
-        private void startPeersuReadyResend()
-        {
-            if (peersuReadyResendActive)
-                return;
-
-            peersuReadyResendActive = true;
-            schedulePeersuReadyResend();
-        }
-
-        private void schedulePeersuReadyResend()
-        {
-            Scheduler.AddDelayed(peersuReadyResendTick, PEERSU_READY_RESEND_INTERVAL);
-        }
-
-        private void peersuReadyResendTick()
-        {
-            if (!peersuReadyResendActive)
-                return;
-
-            // Handshake resolved, screen torn down, or gameplay already started — stop asking.
-            if (peersuGameplaySync == null || !peersuHoldActive || peersuClockStarted || peersuGameplaySync.BothPlayersReady)
-            {
-                peersuReadyResendActive = false;
-                return;
-            }
-
-            peersuGameplaySync.SendReadyRequest();
-            schedulePeersuReadyResend();
         }
 
         #region Peersu! Part 5 — sync bias: judgment correction + authoritative HUD sync
@@ -1849,34 +1786,9 @@ namespace osu.Game.Screens.Play
             if (GameplayClockContainer.IsRunning)
                 Logger.Error(new InvalidOperationException($"{nameof(StartGameplay)} should not be called when the gameplay clock is already running"), "Clock failure");
 
-            // Peersu! M8b: hold the clock until the peer also confirms readiness (ready handshake),
-            // or until the timeout / peer-disconnect fallback releases us.
-            if (peersuGameplaySync != null && peersuGameplaySync.IsActive && !peersuClockStarted)
-            {
-                // IMPORTANT: enable the hold BEFORE sending our own ready. SendPlayerReady() fires
-                // StateChanged synchronously, and onPeersuGameplayStateChanged early-returns unless the
-                // hold is already active — this was the race that caused the ~30s desync when the peer's
-                // ready arrived while we were still loading.
-                peersuHoldActive = true;
-                peersuGameplaySync.SendPlayerReady();
-
-                if (peersuGameplaySync.BothPlayersReady)
-                {
-                    // The peer was already ready (their ready arrived during load, or we just confirmed
-                    // each other). Start immediately — no need to show the waiting gate.
-                    startHeldGameplayClock();
-                }
-                else
-                {
-                    // Show the stable-style "waiting for players" gate until the peer confirms ready.
-                    peersuWaitingOverlay?.ShowWaiting("Waiting for player...", "Preparing to start");
-                    startPeersuReadyResend();
-                    Scheduler.AddDelayed(onPeersuReadyTimeoutFallback, PEERSU_READY_TIMEOUT);
-                }
-
-                return;
-            }
-
+            // Peersu! Run 3: no clock hold here — PlayerLoader keeps both players there until both sides
+            // confirm ready (and applies the bias-aware exit delay there), so the clock can start
+            // immediately and run 100% locally.
             startHeldGameplayClock();
         }
 
@@ -1928,9 +1840,6 @@ namespace osu.Game.Screens.Play
                 // Cancel any deferred post-end results push (the screen is going away).
                 peersuAwaitingPeerCompletion = false;
                 peersuPendingResults = null;
-
-                // Stop the ready-request recovery loop (the screen is going away).
-                peersuReadyResendActive = false;
 
                 if (ScoreProcessor != null && peersuOnTotalScoreChanged != null)
                 {

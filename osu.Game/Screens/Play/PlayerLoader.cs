@@ -1,4 +1,4 @@
-﻿// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
 // See the LICENCE file in the repository root for full licence text.
 
 using System;
@@ -9,12 +9,14 @@ using osu.Framework.Allocation;
 using osu.Framework.Audio;
 using osu.Framework.Bindables;
 using osu.Framework.Development;
+using osu.Framework.Extensions.Color4Extensions;
 using osu.Framework.Graphics;
 using osu.Framework.Graphics.Containers;
 using osu.Framework.Graphics.Shapes;
 using osu.Framework.Graphics.Sprites;
 using osu.Framework.Graphics.Transforms;
 using osu.Framework.Input;
+using osu.Framework.Logging;
 using osu.Framework.Platform;
 using osu.Framework.Screens;
 using osu.Framework.Threading;
@@ -25,10 +27,12 @@ using osu.Game.Beatmaps;
 using osu.Game.Configuration;
 using osu.Game.Graphics;
 using osu.Game.Graphics.Containers;
+using osu.Game.Graphics.Sprites;
 using osu.Game.Input;
 using osu.Game.Localisation;
 using osu.Game.Online.API;
 using osu.Game.Online.Leaderboards;
+using osu.Game.Online.Steam;
 using osu.Game.Overlays;
 using osu.Game.Overlays.Notifications;
 using osu.Game.Overlays.Volume;
@@ -111,6 +115,25 @@ namespace osu.Game.Screens.Play
         private Box? quickRestartBlackLayer;
 
         private ScheduledDelegate? quickRestartBackButtonRestore;
+
+        // Peersu! co-op ready-hold: while a co-op round is active, keep both players on this loader until
+        // both confirm ready, then release the non-authority side one-way latency (RTT / 2) later so both
+        // gameplay clocks start aligned without any post-start clock seeks.
+        [Resolved(canBeNull: true)]
+        private CoopGameplaySync? peersuGameplaySync { get; set; }
+
+        private Container peersuWaitingLabel = null!;
+
+        private bool peersuHoldWaiting;
+        private bool peersuHoldReleased;
+        private bool peersuExitDelayPending;
+        private ScheduledDelegate? peersuHoldTimeoutTask;
+
+        /// <summary>Peersu!: fallback release if the peer never confirms ready (the ready-retry loop recovers from lost packets long before this fires).</summary>
+        private const double PEERSU_HOLD_TIMEOUT = 60000;
+
+        /// <summary>Peersu!: how often the waiting side re-requests the peer's ready confirmation (lost-packet recovery).</summary>
+        private const double PEERSU_HOLD_RESEND_INTERVAL = 2000;
 
         [Cached]
         private OverlayColourProvider colourProvider = new OverlayColourProvider(OverlayColourScheme.Purple);
@@ -301,6 +324,33 @@ namespace osu.Game.Screens.Play
                         }
                     }
                 },
+                // Peersu! co-op ready-hold indicator: shown bottom-centre while waiting for the peer's
+                // ready confirmation (faded in/out via holdForPeersuReady, never expired).
+                peersuWaitingLabel = new Container
+                {
+                    Anchor = Anchor.BottomCentre,
+                    Origin = Anchor.BottomCentre,
+                    Margin = new MarginPadding { Bottom = 60 },
+                    AutoSizeAxes = Axes.Both,
+                    CornerRadius = 20,
+                    Masking = true,
+                    Alpha = 0,
+                    Children = new Drawable[]
+                    {
+                        new Box
+                        {
+                            RelativeSizeAxes = Axes.Both,
+                            Colour = Color4.Black.Opacity(0.5f),
+                        },
+                        new OsuSpriteText
+                        {
+                            Text = "Waiting for peer...",
+                            Font = OsuFont.GetFont(size: 20, weight: FontWeight.SemiBold),
+                            Colour = Color4.White,
+                            Margin = new MarginPadding { Horizontal = 24, Vertical = 10 },
+                        },
+                    },
+                },
                 idleTracker = new IdleTracker(1500),
                 sampleRestart = new SkinnableSound(new SampleInfo(@"Gameplay/restart", @"pause-retry-click"))
             };
@@ -400,6 +450,8 @@ namespace osu.Game.Screens.Play
             CurrentPlayer = null;
             playerConsumed = false;
             cancelLoad();
+            // Peersu!: re-run the co-op ready handshake for the fresh player instance.
+            resetPeersuHold();
 
             sampleRestart.Play();
 
@@ -427,6 +479,8 @@ namespace osu.Game.Screens.Play
         public override bool OnExiting(ScreenExitEvent e)
         {
             cancelLoad();
+            // Peersu!: stop any pending hold timers / indicators as the screen goes away.
+            resetPeersuHold();
             ContentOut();
 
             quickRestartBlackLayer?.FadeOut(100, Easing.OutQuint).Expire();
@@ -689,6 +743,11 @@ namespace osu.Game.Screens.Play
                 return;
             }
 
+            // Peersu! co-op ready-hold: keep the push blocked until both players confirmed ready (and the
+            // bias-aware exit delay, if any, has elapsed).
+            if (holdForPeersuReady())
+                return;
+
             // if a push has already been scheduled, no further action is required.
             // this value is reset via cancelLoad() to allow a second usage of the same PlayerLoader screen.
             if (scheduledPushPlayer != null)
@@ -738,6 +797,126 @@ namespace osu.Game.Screens.Play
             scheduledPushPlayer?.Cancel();
             scheduledPushPlayer = null;
         }
+
+        #region Peersu! co-op ready-hold
+
+        /// <summary>
+        /// Peersu!: co-op ready-hold gate, called every frame from <see cref="pushWhenLoaded"/> once the
+        /// local player is fully loaded. Returns true while the push must stay blocked:
+        /// <list type="bullet">
+        /// <item><description>while waiting for the peer's ready confirmation ("Waiting for peer..." shown),</description></item>
+        /// <item><description>while the bias-aware exit delay is running (see below).</description></item>
+        /// </list>
+        /// Once both players are ready, the non-authority side (whose input stream is forwarded to the
+        /// authority) waits one-way latency before releasing, so both gameplay clocks start aligned
+        /// without any post-start clock seeks. Balanced / authority side releases immediately.
+        /// </summary>
+        private bool holdForPeersuReady()
+        {
+            if (peersuGameplaySync == null || !peersuGameplaySync.IsActive)
+            {
+                // no co-op round active (solo play, or the session went away): never hold.
+                releasePeersuHold();
+                return false;
+            }
+
+            if (peersuExitDelayPending)
+                return true;
+
+            if (peersuHoldReleased)
+                return false;
+
+            if (!peersuGameplaySync.BothPlayersReady)
+            {
+                if (!peersuHoldWaiting)
+                {
+                    peersuHoldWaiting = true;
+
+                    // confirm our own readiness (idempotent — covers the case where our ready packet was
+                    // lost, or the peer entered the handshake after our last send), then wait.
+                    peersuGameplaySync.SendPlayerReady();
+                    peersuWaitingLabel.FadeTo(1, 250, Easing.OutQuint);
+                    Scheduler.AddDelayed(peersuReadyResendTick, PEERSU_HOLD_RESEND_INTERVAL);
+                    peersuHoldTimeoutTask = Scheduler.AddDelayed(onPeersuHoldTimeout, PEERSU_HOLD_TIMEOUT);
+                }
+
+                return true;
+            }
+
+            // both players ready — release.
+            releasePeersuHold();
+
+            double exitDelay = peersuGameplaySync.ClockStartStaggerMs;
+            if (exitDelay > 0)
+            {
+                peersuExitDelayPending = true;
+                Scheduler.AddDelayed(() =>
+                {
+                    peersuExitDelayPending = false;
+                    pushWhenLoaded();
+                }, exitDelay);
+                return true;
+            }
+
+            return false;
+        }
+
+        private void releasePeersuHold()
+        {
+            if (peersuHoldWaiting)
+            {
+                peersuHoldWaiting = false;
+                peersuWaitingLabel.FadeTo(0, 250, Easing.OutQuint);
+            }
+
+            peersuHoldTimeoutTask?.Cancel();
+            peersuHoldTimeoutTask = null;
+            peersuHoldReleased = true;
+        }
+
+        /// <summary>
+        /// Peersu!: lost-packet recovery — while waiting, periodically ask the peer to re-send its ready
+        /// confirmation. Stops once the hold resolves (both ready, released or reset).
+        /// </summary>
+        private void peersuReadyResendTick()
+        {
+            if (!peersuHoldWaiting || peersuGameplaySync == null || !peersuGameplaySync.IsActive)
+                return;
+
+            if (peersuGameplaySync.BothPlayersReady)
+                return;
+
+            peersuGameplaySync.SendReadyRequest();
+            Scheduler.AddDelayed(peersuReadyResendTick, PEERSU_HOLD_RESEND_INTERVAL);
+        }
+
+        private void onPeersuHoldTimeout()
+        {
+            peersuHoldTimeoutTask = null;
+
+            if (!peersuHoldWaiting)
+                return;
+
+            Logger.Log($"Peersu!: peer did not confirm ready within {PEERSU_HOLD_TIMEOUT / 1000}s; starting gameplay anyway.", level: LogLevel.Important);
+            releasePeersuHold();
+            pushWhenLoaded();
+        }
+
+        /// <summary>
+        /// Peersu!: full reset of the hold state (restart / exit), so the next player instance re-runs
+        /// the handshake from scratch.
+        /// </summary>
+        private void resetPeersuHold()
+        {
+            peersuHoldWaiting = false;
+            peersuHoldReleased = false;
+            peersuExitDelayPending = false;
+            peersuHoldTimeoutTask?.Cancel();
+            peersuHoldTimeoutTask = null;
+            peersuWaitingLabel.FadeTo(0, 250, Easing.OutQuint);
+        }
+
+        #endregion
 
         private void endHighPerformance()
         {

@@ -267,9 +267,11 @@ namespace osu.Game.Online.Steam
     /// reporting, playback control and score reconciliation between the two peers.
     /// <para>
     /// Lifecycle: the host calls <see cref="BroadcastGameplayStart"/> when it locks in a map; both
-    /// players then send <see cref="SendPlayerReady"/> once their beatmap is loaded and only start
-    /// their gameplay clock when <see cref="BothPlayersReady"/> becomes true. Completion is reported
-    /// via <see cref="SendGameplayComplete"/>; the service deactivates once both peers have reported.
+    /// players then send <see cref="SendPlayerReady"/> once their beatmap is loaded. PlayerLoader
+    /// holds each side until <see cref="BothPlayersReady"/> becomes true (the non-authoritative side
+    /// additionally waits <see cref="ClockStartStaggerMs"/>), after which the gameplay clock starts
+    /// locally on both peers. Completion is reported via <see cref="SendGameplayComplete"/>; the
+    /// service deactivates once both peers have reported.
     /// </para>
     /// <para>
     /// All events are raised on the update thread ( SteamP2PSession marshals relay messages onto the
@@ -392,11 +394,13 @@ namespace osu.Game.Online.Steam
         };
 
         /// <summary>
-        /// Milliseconds the local (non-authoritative) player seeks its gameplay clock forward at
-        /// start so it effectively begins RTT / 2 earlier than the authoritative player: the
-        /// Tapper in AimBias, the Aimer in TapBias. This aligns the non-authority's tap / aim
-        /// packets with the authority's live beatmap time one-way over Steam. 0 in Balanced or
-        /// when no RTT has been measured yet.
+        /// Milliseconds the local (non-authoritative) player — the Tapper in AimBias, the Aimer in
+        /// TapBias — delays leaving PlayerLoader after both players are ready, so its gameplay clock
+        /// starts one-way latency (RTT / 2) later than the authoritative player's. That way its
+        /// tap / aim packets, streamed one-way over Steam, arrive at the authority exactly when the
+        /// authority's own beatmap clock matches their timestamps. 0 in Balanced or when no RTT has
+        /// been measured yet. (Peersu! Run 3: applied as a loader exit delay — no post-start clock
+        /// seeks anywhere.)
         /// </summary>
         public double ClockStartStaggerMs => SyncBias switch
         {
