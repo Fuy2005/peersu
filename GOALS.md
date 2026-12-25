@@ -24,7 +24,7 @@
   - Store `peersu!`'s BYO-OAuth token under a separate `OsuSetting.PeersuToken` key in `game.ini` instead of reading or overwriting official `osu!lazer`'s `OsuSetting.Token` key in shared `%AppData%\osu\game.ini`.
   - This keeps beatmaps, skins, and settings shared with `%AppData%\osu` while leaving official `osu!lazer`'s login token and score submission 100% untouched.
 
-- [ ] **Part 6 — Build & Package Verification:**
+- [x] **Part 6 — Build & Package Verification:**
   - Verify `dotnet build osu.Desktop` passes with 0 warnings and 0 errors, run `package-release.ps1` to update `dist/peersu!/`, and update `PROGRESS.md`.
 
 
