@@ -463,8 +463,10 @@ namespace osu.Game.Screens.Play
             // bind clock into components that require it
             ((IBindable<bool>)DrawableRuleset.IsPaused).BindTo(GameplayClockContainer.IsPaused);
 
-            // Peersu! Part 2: mirror the gameplay pause state onto the co-op sync so the menu-cursor overlay
-            // knows when to show the peer's ghost cursor (hidden during active, unpaused gameplay only).
+            // Peersu! Part 2: mirror the gameplay pause state onto the co-op sync for co-op pause
+            // awareness. The menu-cursor ghost overlay is hidden for the whole co-op round (paused
+            // included) — during a round the peer's real cursor is streamed in gamefield space via
+            // CoopInputBridge instead of the overlay's window-normalised format (see CoopMenuCursorOverlay).
             // Cast to IBindable<bool> to match the clock's property type — Bindable<T>'s own BindTo overload
             // hides the interface member (same pattern as the ruleset binding just above).
             if (peersuGameplaySync != null)
@@ -1919,7 +1921,7 @@ namespace osu.Game.Screens.Play
                 peersuDeferredMisses.Clear();
 
                 // Peersu! Part 2: detach the gameplay-pause mirror bound during clock setup and reset it, so a
-                // stale paused flag can never gate the menu-cursor overlay after this screen exits.
+                // stale paused flag can never leak onto the co-op sync after this screen exits.
                 peersuGameplaySync.IsPaused.UnbindBindings();
                 peersuGameplaySync.IsPaused.Value = false;
 

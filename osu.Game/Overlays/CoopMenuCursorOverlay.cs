@@ -16,11 +16,18 @@ using osuTK.Graphics;
 namespace osu.Game.Overlays
 {
     /// <summary>
-    /// Displays the peer's menu cursor as a ghost dot while a co-op session is live and gameplay is
-    /// not actively running (main menu / song select / paused). The local cursor is streamed to the
-    /// peer via <see cref="CoopInputSync.SendMenuCursor"/> at ~60 Hz while moving, with a 250 ms
+    /// Displays the peer's menu cursor as a ghost dot while a co-op session is live and gameplay is not
+    /// running (main menu / song select). The local cursor is streamed to the peer via
+    /// <see cref="CoopInputSync.SendMenuCursor"/> at ~60 Hz while moving, with a 250 ms
     /// keep-alive while stationary; incoming positions are damped toward for smooth tracking.
     /// Purely cosmetic — it never intercepts pointer input.
+    /// <para>
+    /// Hidden for the whole co-op gameplay round (paused included): during a round the peer's real cursor
+    /// is already visible on the frozen gameplay screen via <c>CoopInputBridge</c>, which streams it in
+    /// gamefield space (aspect-ratio independent). The normalised 0..1 wire format used here is only
+    /// valid outside gameplay, where no shared playfield exists — showing it during a round would place
+    /// the ghost at a window-relative position that drifts on peers with a different window aspect ratio.
+    /// </para>
     /// </summary>
     public partial class CoopMenuCursorOverlay : Container
     {
@@ -103,8 +110,10 @@ namespace osu.Game.Overlays
         {
             base.Update();
 
-            // Only visible while a co-op session is live and gameplay is not actively running.
-            bool shouldShow = gameplaySync.IsCoopSessionActive && (!gameplaySync.IsActive || gameplaySync.IsPaused.Value);
+            // Hidden for the whole co-op round (paused included): the bridge streams the peer's real
+            // cursor in gamefield space during a round, and the normalised 0..1 format below is only
+            // aspect-ratio-independent outside gameplay — see the class remarks.
+            bool shouldShow = gameplaySync.IsCoopSessionActive && !gameplaySync.IsActive;
 
             if (!shouldShow)
             {

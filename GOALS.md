@@ -4,7 +4,7 @@
   - In `04:17:02`, `onPeersuNewResult` and `applyDeferredPeersuMiss` both triggered `HealthProcessor.TriggerFailure()` -> `Player.PerformFail()` -> `FailAnimationContainer.Start()`, throwing `InvalidOperationException: Animation cannot be started more than once`.
   - Make `Player.PerformFail()` / `FailAnimationContainer.Start()` strictly idempotent so if failure has already been triggered/started, subsequent calls are ignored cleanly.
 
-- [ ] **Part 2 — Fix Aspect-Ratio Cursor Drift via `OsuPlayfield` (`512x384`) Coordinate Space (`CoopInputBridge.cs`, `OsuPlayfield.cs`):**
+- [x] **Part 2 — Fix Aspect-Ratio Cursor Drift via `OsuPlayfield` (`512x384`) Coordinate Space (`CoopInputBridge.cs`, `OsuPlayfield.cs`):**
   - When players run different window aspect ratios (e.g., `1920x1080` 16:9 vs `1280x768` 16:10), screen-normalized cursor coordinates drift off-target during gameplay.
   - During active gameplay (`OsuPlayfield` present), convert the Aim player's cursor via `playfield.ToLocalSpace(screenPos)` (`512x384` osu! playfield space) before sending over the relay, and convert back via `playfield.ToScreenSpace(playfieldPos)` on the receiver (keeping screen-normalized `[0..1]` coordinates only when outside gameplay).
 
