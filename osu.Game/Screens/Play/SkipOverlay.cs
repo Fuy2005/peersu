@@ -1,4 +1,4 @@
-﻿// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
 // See the LICENCE file in the repository root for full licence text.
 
 #nullable disable
@@ -138,14 +138,6 @@ namespace osu.Game.Screens.Play
 
             displayTime = gameplayClock.CurrentTime;
 
-            // skip is not required if there is no extra "empty" time to skip.
-            // we may need to remove this if rewinding before the initial player load position becomes a thing.
-            if (fadeOutBeginTime <= displayTime)
-            {
-                Expire();
-                return;
-            }
-
             button.Action = () =>
             {
                 SkipCount++;
@@ -153,7 +145,32 @@ namespace osu.Game.Screens.Play
             };
 
             FadingContent.TriggerShow();
+
+            // Peersu!: the gameplay clock may not be running yet when this overlay loads — the co-op ready
+            // handshake holds it paused pre-start. The position captured above is then meaningless for the
+            // skip window, so defer the "nothing to skip" expiry decision until the clock actually starts
+            // (see `Update`); otherwise a stale pre-start position can expire the overlay before gameplay
+            // begins and the Skip button never appears once both players have ready-ed up.
+            if (!gameplayClock.IsRunning)
+            {
+                deferredExpiryCheck = true;
+                return;
+            }
+
+            // skip is not required if there is no extra "empty" time to skip.
+            // we may need to remove this if rewinding before the initial player load position becomes a thing.
+            if (fadeOutBeginTime <= displayTime)
+            {
+                Expire();
+                return;
+            }
         }
+
+        /// <summary>
+        /// Whether the "nothing to skip" expiry decision has been deferred because the gameplay clock was
+        /// not running yet at load time (e.g. the co-op ready handshake holds it paused pre-start).
+        /// </summary>
+        private bool deferredExpiryCheck;
 
         /// <summary>
         /// Triggers an "automated" skip to happen as soon as available.
@@ -181,6 +198,24 @@ namespace osu.Game.Screens.Play
         protected override void Update()
         {
             base.Update();
+
+            // Peersu!: while the gameplay clock is held paused pre-start (co-op ready handshake), there is
+            // nothing to evaluate yet. Once it starts running, re-anchor the skip window to the clock's
+            // actual start position — the position captured at load time may predate the handshake's seek.
+            if (deferredExpiryCheck)
+            {
+                if (!gameplayClock.IsRunning)
+                    return;
+
+                deferredExpiryCheck = false;
+                displayTime = gameplayClock.CurrentTime;
+
+                if (fadeOutBeginTime <= displayTime)
+                {
+                    Expire();
+                    return;
+                }
+            }
 
             // This case causes an immediate expire in `LoadComplete`, but `Update` may run once after that.
             // Avoid div-by-zero below.
