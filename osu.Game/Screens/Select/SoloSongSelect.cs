@@ -478,7 +478,14 @@ namespace osu.Game.Screens.Select
             // Peersu!: when mirroring a connected host, drive the carousel from the host's streamed
             // viewport snapshots instead of the local beatmap database.
             if (PeersuIsCoopClient)
+            {
                 startPeersuClientMirror();
+
+                // Peersu!: immediately re-apply the latest cached host selection (background, metadata
+                // and preview audio) so the mirror never sits on a stale global beatmap — e.g. a main
+                // menu fallback track — while waiting for the host's next selection push.
+                game?.reapplyLatestPeersuSelection();
+            }
 
             // Peersu!: a mid-session host transfer (MSG_HOST_TRANSFER) can flip our host/client role
             // while this screen is current — react by swapping streaming/mirror mode.
@@ -504,6 +511,11 @@ namespace osu.Game.Screens.Select
         {
             base.OnResuming(e);
             revertMods();
+
+            // Peersu!: returning from gameplay (or any other screen) while mirroring — re-sync the
+            // global beatmap to the host's latest cached selection instead of keeping the map just played.
+            if (PeersuIsCoopClient)
+                game?.reapplyLatestPeersuSelection();
         }
 
         public override bool OnExiting(ScreenExitEvent e)

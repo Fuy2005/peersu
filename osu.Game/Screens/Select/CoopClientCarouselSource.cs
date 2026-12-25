@@ -5,7 +5,9 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
+using System.Text;
 using osu.Game.Beatmaps;
 using osu.Game.Graphics.Carousel;
 using osu.Game.Models;
@@ -21,9 +23,11 @@ namespace osu.Game.Screens.Select
     /// </summary>
     /// <remarks>
     /// Each snapshot is rebuilt wholesale into a fresh drive containing one carousel item per streamed
-    /// card, positioned at the host's absolute Y coordinate, plus the host's scroll pin and selection.
-    /// Synthetic <see cref="BeatmapInfo"/>s are cached per MD5 so the host's selection model matches the
-    /// client's carousel items by reference across snapshots.
+    /// card, positioned at the host's absolute Y coordinate, plus the host's scroll pin and selection —
+    /// except for scroll-only ticks, where the card content is unchanged: the existing drive's scroll
+    /// pin is updated in place and no rebuild is triggered (the carousel re-pins the scroll every frame
+    /// anyway). Synthetic <see cref="BeatmapInfo"/>s are cached per MD5 so the host's selection model
+    /// matches the client's carousel items by reference across snapshots.
     /// </remarks>
     public class CoopClientCarouselSource
     {
@@ -43,6 +47,14 @@ namespace osu.Game.Screens.Select
         public CoopCarouselDrive Drive { get; private set; }
 
         /// <summary>
+        /// Content fingerprint of the last applied snapshot (see <see cref="BuildSignature"/>). A snapshot
+        /// that only moved the host's scroll position carries the same fingerprint, so the existing drive
+        /// is updated in place instead of rebuilt — the carousel re-pins the scroll from
+        /// <see cref="CoopCarouselDrive.ScrollPin"/> every frame anyway.
+        /// </summary>
+        private string lastSignature;
+
+        /// <summary>
         /// <param name="ruleset">The client's current ruleset, attached to every synthetic beatmap so
         /// panels can resolve a ruleset icon / variant.</param>
         /// </summary>
@@ -56,6 +68,22 @@ namespace osu.Game.Screens.Select
         /// </summary>
         public void ApplySnapshot(CoopSongSelectViewport viewport)
         {
+            var signature = BuildSignature(viewport);
+
+            // Scroll-only tick: the card content is identical to the last snapshot (the host just moved
+            // its scroll position). Update the existing drive's scroll pin in place — the carousel's
+            // Update() re-pins from ScrollPin every frame — and skip the full rebuild, which would
+            // otherwise re-run the filter pipeline and restart the preview selection on every tick.
+            if (Drive != null && signature == lastSignature)
+            {
+                Drive.ScrollPin = viewport.ScrollOffset;
+                Drive.ContentHeight = viewport.ContentHeight;
+                Drive.TotalFilteredCount = viewport.TotalFilteredCount;
+                return;
+            }
+
+            lastSignature = signature;
+
             var drive = new CoopCarouselDrive
             {
                 ScrollPin = viewport.ScrollOffset,
@@ -92,6 +120,64 @@ namespace osu.Game.Screens.Select
             Drive = drive;
 
             SnapshotApplied?.Invoke();
+        }
+
+        /// <summary>
+        /// Builds a content fingerprint for a snapshot: everything that affects the drive's content
+        /// (selection, filter state and every per-card display field) except the host's scroll offset
+        /// and sequence id, which change on every scroll tick. Two snapshots with equal fingerprints
+        /// render identically, so the existing drive can be updated in place instead of rebuilt.
+        /// </summary>
+        private static string BuildSignature(CoopSongSelectViewport viewport)
+        {
+            var sb = new StringBuilder();
+            var invariant = CultureInfo.InvariantCulture;
+
+            sb.Append(viewport.SelectedIndex).Append('|')
+              .Append(viewport.ContentHeight.ToString(invariant)).Append('|')
+              .Append(viewport.TotalFilteredCount).Append('|')
+              .Append(viewport.SearchText).Append('|')
+              .Append(viewport.SortMode).Append('|')
+              .Append(viewport.GroupMode).Append('|');
+
+            foreach (var mod in viewport.Mods)
+                sb.Append(mod).Append(',');
+
+            sb.Append('|');
+
+            foreach (var card in viewport.Cards)
+            {
+                sb.Append(card.CardIndex).Append(':')
+                  .Append(card.BeatmapSetOnlineId).Append(':')
+                  .Append(card.BeatmapOnlineId).Append(':')
+                  .Append(card.Md5Hash).Append(':')
+                  .Append(card.Title).Append(':')
+                  .Append(card.TitleUnicode).Append(':')
+                  .Append(card.Artist).Append(':')
+                  .Append(card.ArtistUnicode).Append(':')
+                  .Append(card.Mapper).Append(':')
+                  .Append(card.DifficultyName).Append(':')
+                  .Append(card.ContentTop.ToString(invariant)).Append(':')
+                  .Append(card.StarRating.ToString(invariant)).Append(':')
+                  .Append(card.CircleSize.ToString(invariant)).Append(':')
+                  .Append(card.ApproachRate.ToString(invariant)).Append(':')
+                  .Append(card.OverallDifficulty.ToString(invariant)).Append(':')
+                  .Append(card.DrainRate.ToString(invariant)).Append(':')
+                  .Append(card.Bpm.ToString(invariant)).Append(':')
+                  .Append(card.LengthSeconds.ToString(invariant)).Append(':')
+                  .Append(card.CountCircles).Append(':')
+                  .Append(card.CountSliders).Append(':')
+                  .Append(card.CountSpinners).Append(':')
+                  .Append(card.RankedStatus).Append(':')
+                  .Append(card.LocalGrade).Append(':')
+                  .Append(card.HasLocalBackground).Append(':')
+                  .Append(card.HasLocalAudio).Append(':')
+                  .Append(card.MaxCombo).Append(':')
+                  .Append(card.PreviewTime).Append(':')
+                  .Append(card.RulesetId).Append(';');
+            }
+
+            return sb.ToString();
         }
 
         /// <summary>

@@ -792,6 +792,29 @@ namespace osu.Game
             applyPeersuRemoteSelection(state);
         }
 
+        /// <summary>
+        /// Client side: re-apply the most recently received host selection (beatmap, mods, preview audio).
+        /// SoloSongSelect calls this when entering or resuming while mirroring, so the mirror never sits
+        /// on a stale global beatmap (e.g. a main-menu fallback track, or the map just played) while
+        /// waiting for the host's next selection push. No-op for the host, when disconnected, or when no
+        /// selection has been received yet.
+        /// </summary>
+        public void reapplyLatestPeersuSelection()
+        {
+            if (peersuSongSelectSync == null || peersuSession == null || peersuApplyingRemoteState)
+                return;
+
+            if (peersuSession.State.Value != SteamSessionState.Connected || peersuSession.IsHost)
+                return;
+
+            var state = peersuSongSelectSync.State.Value;
+
+            if (state == null || (state.BeatmapSetOnlineID <= 0 && string.IsNullOrEmpty(state.BeatmapMD5Hash)))
+                return;
+
+            applyPeersuRemoteSelection(state);
+        }
+
         private void applyPeersuRemoteSelection(CoopSongSelectState state)
         {
             peersuApplyingRemoteState = true;

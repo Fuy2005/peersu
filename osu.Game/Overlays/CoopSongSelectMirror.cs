@@ -15,7 +15,6 @@ using osu.Framework.Graphics.Shapes;
 using osu.Framework.Graphics.Sprites;
 using osuTK;
 using osuTK.Graphics;
-using osu.Game.Audio;
 using osu.Game.Beatmaps;
 using osu.Game.Beatmaps.Drawables;
 using osu.Game.Database;
@@ -27,11 +26,13 @@ using osu.Game.Online.Steam;
 namespace osu.Game.Overlays
 {
     /// <summary>
-    /// Client-side 1:1 mirror of the host's Song Select selection: cover, metadata, installed badge,
-    /// preview audio (for maps not installed locally) and an on-demand download button.
+    /// Client-side 1:1 mirror of the host's Song Select selection: cover, metadata, installed badge
+    /// and an on-demand download button. Preview audio is intentionally not played here — the global
+    /// beatmap sync already streams the host's selection (including a P2P relayed preview clip for
+    /// maps the client does not own), which works without any API/OAuth login.
     /// Automatically visible while a co-op session is active and the local player is not the host.
     /// </summary>
-    public partial class CoopSongSelectMirror : Container, IPreviewTrackOwner
+    public partial class CoopSongSelectMirror : Container
     {
         private const float panel_width = 340;
         private const float cover_size = 84;
@@ -48,9 +49,6 @@ namespace osu.Game.Overlays
         [Resolved]
         private BeatmapLookupCache beatmapCache { get; set; }
 
-        [Resolved]
-        private PreviewTrackManager previewTrackManager { get; set; }
-
         private Container background;
         private Container content;
         private Container coverContainer;
@@ -61,7 +59,6 @@ namespace osu.Game.Overlays
         private RoundedButton downloadButton;
 
         private APIBeatmapSet apiSet;
-        private PreviewTrack previewTrack;
         private CancellationTokenSource apiFetchCancellation;
         private CoopSongSelectState currentState = new CoopSongSelectState();
 
@@ -168,7 +165,6 @@ namespace osu.Game.Overlays
             base.Dispose(isDisposing);
 
             apiFetchCancellation?.Cancel();
-            StopPreview();
         }
 
         private void UpdateVisibility()
@@ -187,7 +183,6 @@ namespace osu.Game.Overlays
             else
             {
                 HideMirror();
-                StopPreview();
             }
         }
 
@@ -207,7 +202,6 @@ namespace osu.Game.Overlays
         {
             apiFetchCancellation?.Cancel();
 
-            StopPreview();
             apiSet = null;
             coverContainer.Child = new Box
             {
@@ -244,7 +238,8 @@ namespace osu.Game.Overlays
 
             downloadButton.Alpha = installed || apiSet == null ? 0 : 1;
 
-            // fetch online metadata (cover + preview URL) for the host's selection.
+            // fetch online metadata (cover image) for the host's selection — preview audio is not
+            // fetched here; the global P2P beatmap sync streams it without any API login.
             int fetchBeatmapId = currentState.BeatmapOnlineID > 0 ? currentState.BeatmapOnlineID : -1;
 
             if (fetchBeatmapId <= 0)
@@ -293,11 +288,6 @@ namespace osu.Game.Overlays
             };
 
             downloadButton.Alpha = installed ? 0 : 1;
-
-            // preview audio only for maps the client does not have installed — installed maps
-            // already play through the global beatmap sync.
-            if (!installed)
-                StartPreview(receivedSet);
         }
 
         private bool IsLocallyInstalled(int beatmapSetOnlineId)
@@ -306,40 +296,6 @@ namespace osu.Game.Overlays
                 return false;
 
             return beatmapManager.QueryBeatmapSet(s => s.OnlineID == beatmapSetOnlineId && !s.DeletePending) != null;
-        }
-
-        private void StartPreview(APIBeatmapSet apiSet)
-        {
-            if (previewTrackManager == null || apiSet.OnlineID <= 0)
-                return;
-
-            LoadComponentAsync(previewTrack = previewTrackManager.Get(apiSet), onPreviewLoaded);
-        }
-
-        private void onPreviewLoaded(PreviewTrack loadedPreview)
-        {
-            // schedule to after the next audio frame (framework preview tracks must not start mid-frame).
-            Schedule(() =>
-            {
-                if (loadedPreview != previewTrack)
-                {
-                    loadedPreview.Dispose();
-                    return;
-                }
-
-                AddInternal(loadedPreview);
-                loadedPreview.Start();
-            });
-        }
-
-        private void StopPreview()
-        {
-            if (previewTrack == null)
-                return;
-
-            previewTrack.Stop();
-            previewTrack.Expire();
-            previewTrack = null;
         }
 
         private void StartDownload()

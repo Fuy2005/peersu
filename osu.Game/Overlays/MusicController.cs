@@ -20,6 +20,7 @@ using osu.Game.Audio.Effects;
 using osu.Game.Beatmaps;
 using osu.Game.Configuration;
 using osu.Game.Database;
+using osu.Game.Online.Steam;
 using osu.Game.Rulesets.Mods;
 using osu.Game.Seasonal;
 
@@ -60,6 +61,13 @@ namespace osu.Game.Overlays
 
         [Resolved]
         private IBindable<WorkingBeatmap> beatmap { get; set; } = null!;
+
+        /// <summary>
+        /// Peersu! co-op session — when active and mirroring a host, the global beatmap is a remote
+        /// preview of the host's selection and must never be replaced by a random local track.
+        /// </summary>
+        [Resolved(canBeNull: true)]
+        private SteamP2PSession? peersuSession { get; set; }
 
         [Resolved]
         private IBindable<IReadOnlyList<Mod>> mods { get; set; } = null!;
@@ -150,6 +158,16 @@ namespace osu.Game.Overlays
 
             if (CurrentTrack.IsDummyDevice || beatmap.Value.BeatmapSetInfo.DeletePending)
             {
+                // Peersu!: while mirroring a co-op host, the global beatmap is the host's selection
+                // (a remote preview until the relayed clip arrives). Falling back to a random local
+                // track here would overwrite the mirrored selection (e.g. on returning to the main
+                // menu), so keep the remote preview — playback starts once the clip is cached.
+                if (peersuSession?.IsCoopSessionActive == true && beatmap.Value is RemoteCoopWorkingBeatmap)
+                {
+                    Logger.Log($"{nameof(MusicController)} keeping the remote co-op preview beatmap instead of falling back to a local track.");
+                    return;
+                }
+
                 if (beatmap.Disabled || !AllowTrackControl.Value)
                     return;
 
