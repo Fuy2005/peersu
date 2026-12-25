@@ -780,13 +780,25 @@ namespace osu.Game
                 // mods: match by acronym against locally available mods; unknown acronyms are skipped.
                 var localMods = AvailableMods.Value.Values.SelectMany(m => m).ToArray();
 
-                // Mods are locked (bindable disabled) during gameplay — assigning to a disabled bindable
-                // throws and kills the relay receive pump. Skip the mods mirror in that case.
+                // Mods are locked (bindable disabled / leased) during gameplay — assigning to a disabled
+                // bindable throws and kills the relay receive pump, so the mirror is skipped entirely in
+                // that case. The assignment is additionally wrapped in try-catch as a last resort, so a
+                // failure here can never corrupt SelectedMods (e.g. into evaluating owned maps as
+                // ★ 0.00) or abort the rest of the relayed message batch.
                 if (!SelectedMods.Disabled)
-                    SelectedMods.Value = state.Mods
-                        .Select(acronym => localMods.FirstOrDefault(m => m.Acronym == acronym))
-                        .Where(m => m != null)
-                        .ToArray();
+                {
+                    try
+                    {
+                        SelectedMods.Value = state.Mods
+                            .Select(acronym => localMods.FirstOrDefault(m => m.Acronym == acronym))
+                            .Where(m => m != null)
+                            .ToArray();
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Log($"Peersu! failed to apply the host's mods — keeping the local selection. {ex.Message}");
+                    }
+                }
 
                 // Resolve the host's selection against what this client has:
                 // 1. an owned set (by online ID) → its matching (or first) beatmap;
@@ -814,7 +826,7 @@ namespace osu.Game
 
                 if (ownedBeatmap != null)
                 {
-                    Beatmap.Value = BeatmapManager.GetWorkingBeatmap(ownedBeatmap);
+                    setPeersuGlobalBeatmap(BeatmapManager.GetWorkingBeatmap(ownedBeatmap));
                     return;
                 }
 
@@ -857,10 +869,30 @@ namespace osu.Game
             // keep the relay asset key in sync (difficulty switches change the beatmap md5).
             preview.UpdateMd5(state.BeatmapMD5Hash);
 
-            Beatmap.Value = preview;
+            setPeersuGlobalBeatmap(preview);
 
             // ask the host for the preview clip (debounced; no-op when already cached/in-flight).
             schedulePeersuPreviewClipRequest(state.BeatmapMD5Hash, state.PreviewTime);
+        }
+
+        /// <summary>
+        /// Peersu!: safely swap the global beatmap bindable. The bindable can be disabled (e.g. the intro
+        /// screen freezes it during its exit transition); assigning to a disabled bindable throws and kills
+        /// the relay receive pump, so the swap is skipped instead — the next selection change re-applies.
+        /// </summary>
+        private void setPeersuGlobalBeatmap(WorkingBeatmap beatmap)
+        {
+            if (beatmap == null || Beatmap.Disabled)
+                return;
+
+            try
+            {
+                Beatmap.Value = beatmap;
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"Peersu! failed to swap the global beatmap — the next host selection change will re-apply it. {ex.Message}");
+            }
         }
 
         private void schedulePeersuPreviewClipRequest(string md5Hash, int previewTimeMs)
@@ -1359,7 +1391,16 @@ namespace osu.Game
             if (!ModUtils.CheckValidForGameplay(convertedMods, out var invalid))
                 invalid.ForEach(newMod => convertedMods.Remove(newMod));
 
-            SelectedMods.Value = convertedMods;
+            // last-resort guard: never let a locked/leased mods bindable take the pump down (GOALS.md
+            // 2026-12-25 Part 2). On failure the previous mods stay in place.
+            try
+            {
+                SelectedMods.Value = convertedMods;
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"Peersu! failed to convert the mods for the new ruleset — keeping the previous selection. {ex.Message}");
+            }
 
             void revertRulesetChange() => Ruleset.Value = r.OldValue?.Available == true ? r.OldValue : RulesetStore.AvailableRulesets.First();
         }
