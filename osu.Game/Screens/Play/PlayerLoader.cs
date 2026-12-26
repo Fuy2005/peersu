@@ -130,6 +130,15 @@ namespace osu.Game.Screens.Play
         private ScheduledDelegate? peersuHoldTimeoutTask;
 
         /// <summary>
+        /// Peersu! (GOALS.md Run 6 Part 1): strict co-op gate — set once the local <see cref="Player"/>'s
+        /// async load has genuinely completed (the <c>LoadComponentAsync</c> callback fired), never merely
+        /// because the window regained focus. The <c>GameplayReady</c> confirmation is only sent, and
+        /// the transition into gameplay only allowed, once this is true locally and the peer has
+        /// reported the same.
+        /// </summary>
+        private bool peersuLocalLoadComplete;
+
+        /// <summary>
         /// Peersu! (Run 4 Part 1): true once gameplay has been pushed from this loader instance. The
         /// normal end-of-round pop must stay silent — only a genuine pre-start cancel (Esc / back button
         /// or load failure) broadcasts <see cref="CoopGameplaySync.BroadcastLoadCancel"/> to the peer.
@@ -164,7 +173,10 @@ namespace osu.Game.Screens.Play
         }
 
         protected virtual bool ReadyForGameplay =>
-            (!WindowShouldBeActiveForGameplayStart || host.IsActive.Value) &&
+            // Peersu! (GOALS.md Run 6 Part 1): in co-op, window focus loss (Alt-Tab) must not pause the
+            // loader — the peer is waiting on the ready handshake, so the gate stays open regardless of
+            // whether the window is active. Solo play keeps the vanilla focus requirement.
+            (!WindowShouldBeActiveForGameplayStart || host.IsActive.Value || peersuGameplaySync?.IsCoopSessionActive == true) &&
             // not ready if the user is hovering one of the panes (logo is excluded), unless they are idle.
             (IsHovered || osuLogo?.IsHovered == true || idleTracker.IsIdle.Value)
             // not ready if the user is dragging a slider or otherwise.
@@ -630,6 +642,10 @@ namespace osu.Game.Screens.Play
             if (!this.IsCurrentScreen())
                 return;
 
+            // Peersu! (Run 6 Part 1): a fresh player instance starts from "not loaded" — the strict
+            // co-op gate only opens again once this instance's async load completes.
+            peersuLocalLoadComplete = false;
+
             CurrentPlayer = createPlayer();
             CurrentPlayer.Configuration.AutomaticallySkipIntro |= QuickRestart;
             CurrentPlayer.RestartCount = restartCount++;
@@ -637,6 +653,7 @@ namespace osu.Game.Screens.Play
 
             LoadTask = LoadComponentAsync(CurrentPlayer, _ =>
             {
+                peersuLocalLoadComplete = true;
                 MetadataInfo.Loading = false;
                 OnPlayerLoaded();
             });
@@ -860,13 +877,18 @@ namespace osu.Game.Screens.Play
 
             if (!peersuGameplaySync.BothPlayersReady)
             {
+                // Peersu! (Run 6 Part 1): strict gate — GameplayReady is only sent once the local
+                // player's async load has genuinely completed; a focus regain alone never readies us.
+                if (!peersuLocalLoadComplete)
+                    return true;
+
+                // idempotent (the sync service no-ops once LocalPlayerReady is set) — also covers
+                // the case where we entered the wait while still loading and finished afterwards.
+                peersuGameplaySync.SendPlayerReady();
+
                 if (!peersuHoldWaiting)
                 {
                     peersuHoldWaiting = true;
-
-                    // confirm our own readiness (idempotent — covers the case where our ready packet was
-                    // lost, or the peer entered the handshake after our last send), then wait.
-                    peersuGameplaySync.SendPlayerReady();
                     peersuWaitingLabel.FadeTo(1, 250, Easing.OutQuint);
                     Scheduler.AddDelayed(peersuReadyResendTick, PEERSU_HOLD_RESEND_INTERVAL);
                     peersuHoldTimeoutTask = Scheduler.AddDelayed(onPeersuHoldTimeout, PEERSU_HOLD_TIMEOUT);
