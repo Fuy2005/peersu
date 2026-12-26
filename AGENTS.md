@@ -23,6 +23,8 @@
 - **Main Thread & Realm Safety:** Marshal all Steamworks callbacks and `SteamNetworkingSockets` packet handlers onto `osu!framework`'s update thread via `Schedule(...)`. Never touch `RealmAccess` or trigger `ReloadMappings()` inside background `Dispose()` (`AsyncDisposalQueue`).
 - **Zero Port Forwarding:** Route all P2P traffic through Valve's Steam Datagram Relay (`SteamMatchmaking` + `SteamNetworkingSockets.CreateRelaySocket` / `ConnectRelay`), respecting Steam's 512 KB per-message cap.
 - **Build & Packaging Verification:** Run `dotnet build osu.Desktop` (0 warnings, 0 errors) after each Part, and run `package-release.ps1` at the end of a `GOALS.md` run to verify `dist/peersu!/`.
+- **Sequential Single-Agent Execution:** Never spawn parallel subagents—execute file edits, `dotnet build`, and `git commit` directly and sequentially in the main thread so your local GPU is never split across multiple model streams.
+
 
 ## Autonomous Roadmap Loop (`GOALS.md`)
 - Work sequentially through `GOALS.md` starting at the first unchecked Part (`[ ]`).

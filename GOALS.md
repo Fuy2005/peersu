@@ -17,5 +17,5 @@
   - **Relax (`RX`):** Drive `OsuModRelax` auto-tapping from the **Aim** player's client (streaming those taps to the Tap player) and suppress local `OsuModRelax` auto-tapping on the Tap player's client.
   - **Autopilot (`AP`):** Drive `OsuModAutopilot` cursor movement from the **Tap** player's client (streaming that single cursor to the Aim player with latency bias correction) and suppress local `OsuModAutopilot` cursor movement on the Aim player's client so only **one** cursor ever appears.
 
-- [ ] **Part 5 — Build & Package Verification:**
+- [x] **Part 5 — Build & Package Verification:**
   - Verify `dotnet build osu.Desktop` passes with 0 warnings and 0 errors, run `package-release.ps1` to update `dist/peersu!/`, and update `PROGRESS.md`.
