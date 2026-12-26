@@ -1199,6 +1199,10 @@ namespace osu.Game
             beatmapInfo.OnlineID = state.BeatmapOnlineID;
             beatmapInfo.DifficultyName = state.DifficultyName;
             // Run 6 Part 3: track the host's mod-adjusted rating (falls back to the base value).
+            // Run 7 Part 4: remember the previous value — the in-place mutation below does not
+            // notify the difficulty cache, so tracked star-rating bindables (header wedge, panel,
+            // mod-overlay attributes) would otherwise keep showing the stale rating.
+            var previousStarRating = beatmapInfo.StarRating;
             beatmapInfo.StarRating = state.AdjustedStarRating >= 0 ? state.AdjustedStarRating : state.StarRating;
             beatmapInfo.BPM = state.BPM;
             beatmapInfo.Length = state.Length;
@@ -1221,6 +1225,13 @@ namespace osu.Game
                 beatmapInfo.Difficulty.OverallDifficulty = state.OverallDifficulty;
                 beatmapInfo.Difficulty.DrainRate = state.DrainRate;
             }
+
+            // Run 7 Part 4: if the synced rating changed, invalidate the difficulty cache so every
+            // tracked star-difficulty bindable re-reads the mirrored value — GetDifficultyAsync
+            // falls back to BeatmapInfo.StarRating for remote maps with no local file. Invalidate()
+            // schedules its bindable refresh on the update thread, so this is safe from any thread.
+            if (Math.Abs(previousStarRating - beatmapInfo.StarRating) > 0.0001)
+                difficultyCache?.Invalidate(beatmapInfo, beatmapInfo);
         }
 
         /// <summary>

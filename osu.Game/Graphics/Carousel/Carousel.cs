@@ -527,10 +527,18 @@ namespace osu.Game.Graphics.Carousel
 
         public bool OnPressed(KeyBindingPressEvent<GlobalAction> e)
         {
-            // Peersu!: client input lock (GOALS.md Part 4) — all carousel navigation / selection / group
-            // toggling bindings are swallowed while mirroring a host.
+            // Peersu!: client input lock (GOALS.md Part 4) — the carousel's own navigation /
+            // selection / group actions are swallowed while mirroring a host. Any other global
+            // action (Back, ToggleModSelection, …) must fall through so the footer buttons and
+            // InputReceptor still receive it — otherwise the client can never exit to the main
+            // menu or open the mod overlay from song select.
             if (peersuSession?.IsClientInputLocked == true)
-                return true;
+            {
+                if (PeersuHandlesGlobalAction(e.Action))
+                    return true;
+
+                return false;
+            }
 
             switch (e.Action)
             {
@@ -598,6 +606,29 @@ namespace osu.Game.Graphics.Carousel
             }
 
             return false;
+        }
+
+        /// <summary>
+        /// Peersu!: the global actions this carousel actually consumes (see <see cref="OnPressed"/>).
+        /// While the client input lock is active these are swallowed; anything else falls through to
+        /// the rest of the key-binding queue (footer buttons, InputReceptor).
+        /// </summary>
+        private static bool PeersuHandlesGlobalAction(GlobalAction action)
+        {
+            switch (action)
+            {
+                case GlobalAction.Select:
+                case GlobalAction.SelectPrevious:
+                case GlobalAction.SelectNext:
+                case GlobalAction.ActivatePreviousSet:
+                case GlobalAction.ActivateNextSet:
+                case GlobalAction.ExpandPreviousGroup:
+                case GlobalAction.ExpandNextGroup:
+                case GlobalAction.ToggleCurrentGroup:
+                    return true;
+                default:
+                    return false;
+            }
         }
 
         private void traverseFromKey(TraversalOperation traversal)
