@@ -26,5 +26,5 @@
   - ~~**Vanilla Gameplay Cursor Click-Shrink (`M1` / Tap):**~~ **Skipped per user directive (2026-12-26):** vanilla *osu!lazer* has no gameplay cursor click-shrink (verified in `reference-src`), and the user chose to skip it entirely — no `CursorContainer`/`CoopInputBridge` changes for this.
   - **Peer `F1` & `Esc` in Mirrored Song Select:** Allow the non-host peer to press `F1` (or click the Mods button) to open `UserModSelectOverlay` in read-only view mode (toggles disabled for peer, live-mirrored from host), and allow `Esc` / Back button to exit `SoloSongSelect` to `MainMenu` cleanly.
 
-- [ ] **Part 6 — Build & Package Verification:**
+- [x] **Part 6 — Build & Package Verification:**
   - Verify `dotnet build osu.Desktop` passes with 0 warnings and 0 errors, run `package-release.ps1` to update `dist/peersu!/`, update `PROGRESS.md`, and commit.
