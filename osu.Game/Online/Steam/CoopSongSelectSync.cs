@@ -44,6 +44,29 @@ namespace osu.Game.Online.Steam
         /// <summary>Delay between send retries, in milliseconds.</summary>
         private const double SEND_RETRY_DELAY_MS = 500;
 
+        /// <summary>
+        /// In-flight chunked viewport snapshots awaiting reassembly, keyed by the snapshot's monotonic
+        /// sequence id. Bounded so a lost final chunk can never leak buffers.
+        /// </summary>
+        private readonly Dictionary<long, ViewportChunkBuffer> viewportChunkBuffers = new Dictionary<long, ViewportChunkBuffer>();
+
+        /// <summary>Maximum number of partially-received chunked snapshots kept at once.</summary>
+        private const int MAX_VIEWPORT_CHUNK_BUFFERS = 4;
+
+        /// <summary>Partial state of one chunked viewport snapshot (GOALS.md Run 6 Part 2).</summary>
+        private class ViewportChunkBuffer
+        {
+            public readonly ushort ChunkCount;
+            public readonly byte[][] Chunks;
+            public int Received;
+
+            public ViewportChunkBuffer(ushort chunkCount)
+            {
+                ChunkCount = chunkCount;
+                Chunks = new byte[chunkCount][];
+            }
+        }
+
         public CoopSongSelectSync(SteamP2PSession session)
         {
             ArgumentNullException.ThrowIfNull(session);
@@ -81,7 +104,24 @@ namespace osu.Game.Online.Steam
             if (disposed || viewport == null)
                 return false;
 
-            return session.SendMessage(CoopProtocol.ViewportPayload(viewport));
+            var payload = CoopProtocol.ViewportPayload(viewport);
+
+            // GOALS.md Run 6 Part 2: large snapshots overflow the relay's send-buffer budget and get
+            // rejected with Steamworks' Result.LimitExceeded, so payloads above the chunk cap are
+            // split into ≤12 KB envelopes (MSG_VIEWPORT_CHUNK) that the peer reassembles. Small
+            // snapshots still travel as a single 0x0D packet.
+            if (payload.Length <= CoopProtocol.VIEWPORT_CHUNK_MAX_BYTES)
+                return session.SendMessage(payload);
+
+            int chunkCount = CoopProtocol.ViewportChunkCount(payload);
+
+            for (ushort i = 0; i < chunkCount; i++)
+            {
+                if (!session.SendMessage(CoopProtocol.ViewportChunkEnvelope(payload, i, (ushort)chunkCount)))
+                    return false;
+            }
+
+            return true;
         }
 
         /// <summary>
@@ -172,7 +212,11 @@ namespace osu.Game.Online.Steam
             if (disposed)
                 return;
 
-            if (CoopProtocol.TryParseSongSelectState(data, out CoopSongSelectState state))
+            if (CoopProtocol.TryParseViewportChunkHeader(data, out long chunkSeq, out ushort chunkIndex) is ushort chunkCount)
+            {
+                ProcessViewportChunk(data, chunkSeq, chunkIndex, chunkCount);
+            }
+            else if (CoopProtocol.TryParseSongSelectState(data, out CoopSongSelectState state))
             {
                 State.Value = state;
                 PeerStateChanged?.Invoke(state);
@@ -192,6 +236,54 @@ namespace osu.Game.Online.Steam
                 LatestViewport = viewport;
                 PeerViewportReceived?.Invoke(viewport);
             }
+        }
+
+        /// <summary>
+        /// Reassembles a chunked viewport snapshot (GOALS.md Run 6 Part 2). Chunks are buffered per
+        /// snapshot sequence id; once every chunk of a snapshot has arrived the reassembled payload is
+        /// processed exactly like a single-packet viewport snapshot. Stale snapshots are dropped and
+        /// the buffer set is bounded so lost chunks can never leak memory.
+        /// </summary>
+        private void ProcessViewportChunk(byte[] data, long sequenceId, ushort chunkIndex, ushort chunkCount)
+        {
+            if (LatestViewport != null && sequenceId <= LatestViewport.SequenceId)
+                return;
+
+            if (!viewportChunkBuffers.TryGetValue(sequenceId, out ViewportChunkBuffer buffer))
+            {
+                if (viewportChunkBuffers.Count >= MAX_VIEWPORT_CHUNK_BUFFERS)
+                    viewportChunkBuffers.Remove(viewportChunkBuffers.Keys.Min());
+
+                buffer = new ViewportChunkBuffer(chunkCount);
+                viewportChunkBuffers[sequenceId] = buffer;
+            }
+
+            if (buffer.Chunks[chunkIndex] != null)
+                return; // duplicate chunk
+
+            buffer.Chunks[chunkIndex] = CoopProtocol.ViewportChunkPayload(data);
+            buffer.Received++;
+
+            if (buffer.Received < buffer.ChunkCount)
+                return;
+
+            // all chunks arrived — reassemble and process as a normal viewport snapshot.
+            viewportChunkBuffers.Remove(sequenceId);
+
+            var payload = new byte[buffer.Chunks.Sum(c => c.Length)];
+            int offset = 0;
+
+            foreach (byte[] chunk in buffer.Chunks)
+            {
+                Array.Copy(chunk, 0, payload, offset, chunk.Length);
+                offset += chunk.Length;
+            }
+
+            if (!CoopProtocol.TryParseViewport(payload, out CoopSongSelectViewport viewport))
+                return;
+
+            LatestViewport = viewport;
+            PeerViewportReceived?.Invoke(viewport);
         }
 
         public void Dispose()

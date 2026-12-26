@@ -293,5 +293,85 @@ namespace osu.Game.Online.Steam
                 return false;
             }
         }
+
+        /// <summary>
+        /// Chunked viewport snapshot envelope (GOALS.md Run 6 Part 2). A serialized viewport payload can
+        /// overflow the relay connection's send-buffer budget and fail with Steamworks'
+        /// <c>Result.LimitExceeded</c>; such payloads are split into ≤<see cref="VIEWPORT_CHUNK_MAX_BYTES"/>
+        /// byte chunks and the receiver reassembles them by the snapshot's monotonic sequence id.
+        /// </summary>
+        public const byte MSG_VIEWPORT_CHUNK = 0x1A;
+
+        /// <summary>Maximum payload bytes per <see cref="MSG_VIEWPORT_CHUNK"/> chunk.</summary>
+        public const int VIEWPORT_CHUNK_MAX_BYTES = 12 * 1024;
+
+        /// <summary>Header size of a chunk envelope: message id (1) + sequence id (8) + chunk index (2) + chunk count (2).</summary>
+        private const int VIEWPORT_CHUNK_HEADER_BYTES = 13;
+
+        /// <summary>Number of chunk envelopes needed to carry the given serialized viewport payload.</summary>
+        public static int ViewportChunkCount(byte[] viewportPayload)
+        {
+            ArgumentNullException.ThrowIfNull(viewportPayload);
+            return Math.Max(1, (viewportPayload.Length + VIEWPORT_CHUNK_MAX_BYTES - 1) / VIEWPORT_CHUNK_MAX_BYTES);
+        }
+
+        /// <summary>
+        /// Builds one chunk envelope for a serialized viewport payload. The chunk slices the payload at
+        /// <see cref="VIEWPORT_CHUNK_MAX_BYTES"/> boundaries; the snapshot's sequence id (payload bytes
+        /// 1–8, as written by <see cref="ViewportPayload"/>) keys reassembly on the receiving side.
+        /// </summary>
+        public static byte[] ViewportChunkEnvelope(byte[] viewportPayload, ushort chunkIndex, ushort chunkCount)
+        {
+            ArgumentNullException.ThrowIfNull(viewportPayload);
+
+            int chunkStart = chunkIndex * VIEWPORT_CHUNK_MAX_BYTES;
+            int chunkLength = Math.Min(VIEWPORT_CHUNK_MAX_BYTES, viewportPayload.Length - chunkStart);
+
+            var envelope = new byte[VIEWPORT_CHUNK_HEADER_BYTES + chunkLength];
+
+            envelope[0] = MSG_VIEWPORT_CHUNK;
+            Array.Copy(viewportPayload, 1, envelope, 1, 8); // sequence id, little endian
+
+            envelope[9] = (byte)(chunkIndex & 0xFF);
+            envelope[10] = (byte)(chunkIndex >> 8);
+            envelope[11] = (byte)(chunkCount & 0xFF);
+            envelope[12] = (byte)(chunkCount >> 8);
+
+            Array.Copy(viewportPayload, chunkStart, envelope, VIEWPORT_CHUNK_HEADER_BYTES, chunkLength);
+            return envelope;
+        }
+
+        /// <summary>
+        /// Parses a chunk envelope header; returns the expected chunk count, or null when
+        /// <paramref name="data"/> is not a well-formed chunk envelope.
+        /// </summary>
+        public static ushort? TryParseViewportChunkHeader(byte[] data, out long sequenceId, out ushort chunkIndex)
+        {
+            sequenceId = 0;
+            chunkIndex = 0;
+
+            if (data == null || data.Length < VIEWPORT_CHUNK_HEADER_BYTES || data[0] != MSG_VIEWPORT_CHUNK)
+                return null;
+
+            sequenceId = BitConverter.ToInt64(data, 1);
+            chunkIndex = (ushort)(data[9] | (data[10] << 8));
+
+            ushort chunkCount = (ushort)(data[11] | (data[12] << 8));
+            if (chunkCount == 0 || chunkIndex >= chunkCount)
+                return null;
+
+            return chunkCount;
+        }
+
+        /// <summary>The payload slice carried by a chunk envelope (everything after the 13-byte header).</summary>
+        public static byte[] ViewportChunkPayload(byte[] data)
+        {
+            if (data == null || data.Length <= VIEWPORT_CHUNK_HEADER_BYTES)
+                return Array.Empty<byte>();
+
+            var payload = new byte[data.Length - VIEWPORT_CHUNK_HEADER_BYTES];
+            Array.Copy(data, VIEWPORT_CHUNK_HEADER_BYTES, payload, 0, payload.Length);
+            return payload;
+        }
     }
 }

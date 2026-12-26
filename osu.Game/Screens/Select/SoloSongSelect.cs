@@ -676,9 +676,20 @@ namespace osu.Game.Screens.Select
             {
                 stopPeersuViewportStreaming();
                 startPeersuClientMirror();
+
+                // GOALS.md Run 6 Part 2 (clean bidirectional transfer): the demoted former host
+                // immediately re-applies the latest cached host selection (beatmap, mods, background,
+                // preview audio) so the mirror never sits on a stale global beatmap while waiting for
+                // the new host's first selection push. The new host broadcasts its current state with
+                // retries (OsuGameBase.onPeersuHostTransfer) and re-sends the manifest
+                // (CoopSongSelectSync.onHostTransfer), which lands here within a few hundred ms.
+                game?.reapplyLatestPeersuSelection();
             }
             else
             {
+                // promoted to host: tear the client carousel drive down, restore full local control
+                // and let the streaming tick + OsuGameBase.onPeersuHostTransfer broadcast the current
+                // selection to the new peer.
                 stopPeersuClientMirror();
                 startPeersuViewportStreaming();
             }

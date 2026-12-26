@@ -112,6 +112,22 @@ namespace osu.Game.Overlays.Toolbar
 
             session.State.BindValueChanged(_ => updateVisibility(), false);
             session.IsHostBindable.BindValueChanged(_ => updateVisibility(), false);
+
+            // GOALS.md Run 6 Part 2: also re-evaluate on every host-role change event (transfers can
+            // flip back and forth repeatedly), so the button reappears the moment authority lands back
+            // on this side. The per-frame Update() poll remains the backstop for the non-bindable
+            // CoopGameplaySync.IsActive condition.
+            session.HostChanged += onHostChanged;
+        }
+
+        private void onHostChanged() => updateVisibility();
+
+        protected override void Dispose(bool isDisposing)
+        {
+            if (session != null)
+                session.HostChanged -= onHostChanged;
+
+            base.Dispose(isDisposing);
         }
 
         protected override void Update()
