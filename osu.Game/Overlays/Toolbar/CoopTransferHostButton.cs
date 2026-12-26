@@ -166,37 +166,53 @@ namespace osu.Game.Overlays.Toolbar
                               && session.IsHost
                               && gameplaySync?.IsActive != true;
 
-            if (shouldShow == shown)
-                return;
-
-            shown = shouldShow;
-
             // Part 4 (Run 2): never use Show()/Hide() here — Hide() expires the drawable's lifetime and
             // the framework removes it from the toolbar for good, after which Show() can't bring it back
             // (this is why the button vanished after the first round). Instead the button stays in the
             // tree permanently and collapses its toolbar slot via width when hidden.
+            //
+            // Run 7 Part 3: re-assert against the LIVE draw state instead of early-returning on an
+            // unchanged `shown` flag. If an external factor collapses the button (a toolbar re-layout
+            // that re-measures the slot without this button's RequiredParentSizeToFit invalidation, a
+            // zeroed alpha, …), `shown` stays true and the old early-return would leave the button
+            // invisible forever — including for a player who just received host authority via transfer.
+            // Re-assert only when the live state has actually collapsed (Width 0 / Alpha 0), so the
+            // per-frame poll never restarts the fade-in transition or fights the fade-out.
             if (shouldShow)
             {
+                if (shown && Width == button_width && Alpha > 0)
+                    return;
+
+                bool wasHidden = !shown;
+                shown = true;
                 Width = button_width;
                 InvalidateParentAutoSize();
                 this.FadeIn(150, Easing.OutQuint);
 
-                // Run 3 observability: the live-test report could not tell whether the button ever
-                // rendered, so log the exact moment the host-side visibility condition is met.
-                Logger.Log("Peersu! transfer host button now visible (connected + host + not in gameplay).");
-            }
-            else
-            {
-                this.FadeOut(150, Easing.OutQuint);
-                Scheduler.AddDelayed(() =>
+                if (wasHidden)
                 {
-                    if (!shown)
-                    {
-                        Width = 0;
-                        InvalidateParentAutoSize();
-                    }
-                }, 150);
+                    // Run 3 observability: the live-test report could not tell whether the button ever
+                    // rendered, so log the exact moment the host-side visibility condition is met.
+                    Logger.Log("Peersu! transfer host button now visible (connected + host + not in gameplay).");
+                }
+
+                return;
             }
+
+            if (!shown)
+                return;
+
+            shown = false;
+
+            this.FadeOut(150, Easing.OutQuint);
+            Scheduler.AddDelayed(() =>
+            {
+                if (!shown)
+                {
+                    Width = 0;
+                    InvalidateParentAutoSize();
+                }
+            }, 150);
         }
 
         /// <summary>

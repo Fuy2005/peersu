@@ -980,9 +980,25 @@ namespace osu.Game.Screens.Play
 
             // Only show the completion screen if the player hasn't failed
             if (GameplayState.HasFailed)
+            {
+                // Peersu! (Run 7 Part 3): report the fail the moment it happens instead of waiting for
+                // the exit path — the peer's post-end gate resolves immediately rather than arming its
+                // safety timeout while we sit on the fail overlay. SendGameplayComplete is idempotent,
+                // so the OnExiting send is a harmless no-op afterwards.
+                if (peersuGameplaySync != null && peersuGameplaySync.IsActive)
+                    peersuGameplaySync.SendGameplayComplete(CoopProtocol.GAMEPLAY_OUTCOME_FAILED);
+
                 return;
+            }
 
             GameplayState.HasPassed = true;
+
+            // Peersu! (Run 7 Part 3): report completion as soon as the score completes, before the
+            // results-display delay and storyboard outro — the peer can then clear its own "Waiting for
+            // player..." hold early, and our post-end gate only arms if the peer is genuinely still
+            // playing. Idempotent, so the later results-path send is a no-op.
+            if (peersuGameplaySync != null && peersuGameplaySync.IsActive)
+                peersuGameplaySync.SendGameplayComplete(CoopProtocol.GAMEPLAY_OUTCOME_COMPLETED);
 
             // Setting this early in the process means that even if something were to go wrong in the order of events following, there
             // is no chance that a user could return to the (already completed) Player instance from a child screen.
@@ -1159,6 +1175,12 @@ namespace osu.Game.Screens.Play
             Debug.Assert(!GameplayState.HasQuit);
 
             GameplayState.HasFailed = true;
+
+            // Peersu! (Run 7 Part 3): tell the peer we failed immediately so their post-end gate can
+            // resolve without arming the safety timeout. Idempotent; the OnExiting FAILED/EXITED send
+            // becomes a no-op.
+            if (peersuGameplaySync != null && peersuGameplaySync.IsActive)
+                peersuGameplaySync.SendGameplayComplete(CoopProtocol.GAMEPLAY_OUTCOME_FAILED);
 
             updateGameplayState();
 
@@ -1689,11 +1711,13 @@ namespace osu.Game.Screens.Play
         #endregion
 
         /// <summary>
-        /// Peersu!: maximum time to wait for the peer's completion before forcing the results screen
-        /// (a safety net for lost messages / frozen peers; disconnects are detected immediately via
-        /// onPeerDisconnected -> StateChanged).
+        /// Peersu! (Run 7 Part 3): maximum time to wait for the peer's completion before forcing the
+        /// results screen. Kept short (4 s) because completion is now sent the moment gameplay ends
+        /// (pass or fail) rather than at results display — a lost message or frozen peer should not
+        /// strand the waiting player on "Finishing up the round" for minutes. Disconnects are still
+        /// detected immediately via onPeerDisconnected -> StateChanged.
         /// </summary>
-        private const double PEERSU_POST_END_TIMEOUT = 120000;
+        private const double PEERSU_POST_END_TIMEOUT = 4000;
 
         /// <summary>
         /// Peersu!: the peer reported finishing the round. If we were waiting on them, display the

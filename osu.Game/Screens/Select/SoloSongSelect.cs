@@ -641,6 +641,18 @@ namespace osu.Game.Screens.Select
         }
 
         /// <summary>
+        /// Peersu! (GOALS.md Run 7 Part 3): tear down any existing mirror and start a fresh one. Used on
+        /// host transfer so the demoted peer never keeps a stale drive alive — a surviving source would
+        /// keep pinning the carousel to the old host's scroll offset and re-rendering its stale cards
+        /// (the "bunched/overlapping carousel, scroll locked until a map is clicked" bug).
+        /// </summary>
+        private void resetPeersuClientMirror()
+        {
+            stopPeersuClientMirror();
+            startPeersuClientMirror();
+        }
+
+        /// <summary>
         /// Peersu! (Run 4 Part 1): re-arm the mirrored carousel's scroll tracking after returning from
         /// PlayerLoader / a round abort. Guarantees the client never stays stuck in a paused/suppressed
         /// scroll state — the drive's tracking flag is re-enabled and the latest host viewport is
@@ -675,7 +687,11 @@ namespace osu.Game.Screens.Select
             if (PeersuIsCoopClient)
             {
                 stopPeersuViewportStreaming();
-                startPeersuClientMirror();
+
+                // Peersu! (Run 7 Part 3): reset the carousel drive cleanly — a stale source from an
+                // earlier mirror session would otherwise keep the carousel pinned to the old host's
+                // scroll offset with its cards still on screen.
+                resetPeersuClientMirror();
 
                 // GOALS.md Run 6 Part 2 (clean bidirectional transfer): the demoted former host
                 // immediately re-applies the latest cached host selection (beatmap, mods, background,
@@ -687,10 +703,13 @@ namespace osu.Game.Screens.Select
             }
             else
             {
-                // promoted to host: tear the client carousel drive down, restore full local control
-                // and let the streaming tick + OsuGameBase.onPeersuHostTransfer broadcast the current
-                // selection to the new peer.
+                // promoted to host: tear the client carousel drive down, restore full local control, and
+                // force a clean layout pass so the carousel rebuilds from the local library instead of
+                // lingering on the previous host's mirrored cards (Run 7 Part 3). After that the
+                // streaming tick + OsuGameBase.onPeersuHostTransfer broadcast the current selection
+                // to the new peer.
                 stopPeersuClientMirror();
+                PeersuCarousel?.RebuildPeersuCarouselLayout();
                 startPeersuViewportStreaming();
             }
         }
