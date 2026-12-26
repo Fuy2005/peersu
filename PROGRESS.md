@@ -1,9 +1,11 @@
 # PROGRESS.md — Peersu!
 
 ## Current Status
-- `GOALS.md` Run 6: **in progress** — Parts 1–3 done, Parts 4–6 pending.
+- `GOALS.md` Run 6: **in progress** — Parts 1–4 done, Part 5 next.
 
 ## Recent Log Entries
+
+- **[DONE] GOALS.md Run 6 Part 4 — preview audio for `> 1 MB` / `.ogg` maps.** Removed the `WholeFileFallbackMaxBytes` cap (1.5 MB, logged as "1 MB" via integer division) in `PeersuAssetRelay.extractPreviewClip`: MP3 previews still get the frame-boundary ~18 s slice first, and anything unsliceable (or non-MP3, e.g. `.ogg`) now streams the whole audio file at any size over the existing paced 64 KB chunk transfer with `resumeOffsetMs` set to the preview time. No client change needed — BASS auto-detects mp3/ogg container formats from the byte store, and `OsuGameBase` already resumes playback at `GetCachedClipResumeOffset`. `dotnet build osu.Desktop`: 0 warnings, 0 errors.
 
 - **[DONE] GOALS.md Run 6 Part 3 — full-screen background over-zoom (no-op: no extra `Scale` exists on the background sprite — framing already matches vanilla `FillMode.Fill`), owned-map carousel cover `GHOST` fix, and live mod-adjusted star ratings.** `PanelBeatmapBackground` now falls back to the online CDN cover (`assets.ppy.sh/.../covers/{raw.jpg,cover@2x.jpg,cover.jpg}` via `LargeTextureStore`, keyed off `working.BeatmapInfo.BeatmapSet.OnlineID`) when `GetPanelBackground()` returns null, so owned sets without a background file no longer render blank gradient cards. Live mod-adjusted ratings: `OsuGameBase` gained a bounded (`md5|mod-signature` → stars, 256-entry, oldest-first eviction) host-side computation cache fed by `BeatmapDifficultyCache.GetDifficultyAsync` with an in-flight guard and fault-safe continuation; the value rides the wire in both `CoopSongSelectState` (`AdjustedStarRating`) and every streamed viewport card (`ModAdjustedStarRating`), and the mirror prefers it for the header pill (`createPeersuOnlineBeatmapInfo`/`updatePeersuOnlineBeatmapInfo`) and cached carousel beatmaps (`CoopClientCarouselSource` refresh path + signature) with fallback to the base rating; `SoloSongSelect` marks the viewport dirty on mod changes and on `PeersuAdjustedStarRatingUpdated` so both hosts re-push. Unowned (Path-null) maps keep the existing fallback path — the host computes the adjusted value and streams it. `dotnet build osu.Desktop`: 0 warnings, 0 errors.
 

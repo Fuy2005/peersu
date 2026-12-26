@@ -16,7 +16,7 @@
   - **Fix Missing Carousel Card Cover on Owned Maps (`GHOST`):** Ensure carousel cards for maps the peer already owns locally (or downloaded in prior rounds) resolve their local/online `BeatmapSetInfo` cover art cleanly in `PanelSetBackground` instead of showing a blank card background.
   - **Live Mod-Adjusted Star Ratings (`DT`, `HR`, `EZ`, etc.):** Whenever `SelectedMods` changes on either Host or Peer in Song Select, recompute and display the mod-adjusted star rating on the header difficulty pill and active carousel card (`BeatmapDifficultyCache`) instead of leaving the unmodded `1.0x` star rating displayed.
 
-- [ ] **Part 4 — Fix Unowned Map Preview Audio (`> 1 MB` / `.ogg` Files) (`PeersuAssetRelay.cs`, `OsuGameBase.cs`):**
+- [x] **Part 4 — Fix Unowned Map Preview Audio (`> 1 MB` / `.ogg` Files) (`PeersuAssetRelay.cs`, `OsuGameBase.cs`):**
   - In `network.log` (`04:08:50`–`04:16:03`), `PeersuAssetRelay` skipped almost every song with `preview clip extraction failed for audio.mp3 and the audio file exceeds 1 MB` / `non-MP3 audio audio.ogg exceeds 1 MB and cannot be sliced`, only playing `13 KB` files (`04:15:47`).
   - Remove the `1 MB` failure skip in `PeersuAssetRelay` and stream the beatmap's audio file (`.mp3` or `.ogg`) over `PeersuAssetRelay`'s chunked P2P transfer (or decode/re-encode a ~15s preview clip via BASS) so **all** unowned beatmaps play preview audio on the peer cleanly without OAuth/login.
 

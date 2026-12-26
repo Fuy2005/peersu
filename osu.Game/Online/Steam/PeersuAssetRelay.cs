@@ -63,7 +63,6 @@ namespace osu.Game.Online.Steam
         private const int AudioChunksPerBatch = 4;
         private const double AudioBatchIntervalMs = 30;
         private const int PreviewClipLengthMs = 18000;
-        private const int WholeFileFallbackMaxBytes = 3 * 512 * 1024; // 1.5 MB (GOALS Part 6)
 
         /// <summary>Requests are retried at most every few seconds (a lost request must not block forever).</summary>
         private const long RequestRetryIntervalMs = 5000;
@@ -265,8 +264,9 @@ namespace osu.Game.Online.Steam
         /// <summary>
         /// Cuts the preview clip: a frame-boundary MP3 slice of [previewTime, previewTime + 18s] whose sample 0
         /// maps to the original preview time (client resumes from its own 0), or — when slicing is not possible
-        /// (non-MP3 / unparseable / preview time beyond the file) — the whole audio file (client resumes at
-        /// <paramref name="resumeOffsetMs"/> within it).
+        /// (non-MP3 / unparseable / preview time beyond the audio) — the whole audio file at any size (client
+        /// resumes at <paramref name="resumeOffsetMs"/> within it; GOALS Run 6 Part 4 removed the old 1 MB
+        /// skip so every unowned beatmap gets preview audio).
         /// </summary>
         private static byte[] extractPreviewClip(byte[] data, string audioFilename, int previewTimeMs, out int resumeOffsetMs)
         {
@@ -281,19 +281,14 @@ namespace osu.Game.Online.Steam
                 if (sliced != null)
                     return sliced;
 
-                if (data.Length > WholeFileFallbackMaxBytes)
-                {
-                    Logger.Log($"Peersu!: preview clip extraction failed for {audioFilename} and the audio file exceeds {WholeFileFallbackMaxBytes / 1024 / 1024} MB; skipping preview audio.", LoggingTarget.Network);
-                    return null;
-                }
+                Logger.Log($"Peersu!: could not frame-slice {audioFilename} at {startMs} ms; streaming the whole file for preview audio.", LoggingTarget.Network);
             }
-            else if (data.Length > WholeFileFallbackMaxBytes)
+            else
             {
-                Logger.Log($"Peersu!: non-MP3 audio {audioFilename} exceeds {WholeFileFallbackMaxBytes / 1024 / 1024} MB and cannot be sliced; skipping preview audio.", LoggingTarget.Network);
-                return null;
+                Logger.Log($"Peersu!: non-MP3 audio {audioFilename}; streaming the whole file for preview audio.", LoggingTarget.Network);
             }
 
-            // whole-file fallback: the client starts playback at the requested preview offset within the full track.
+            // whole-file fallback (any size): the client starts playback at the requested preview offset.
             resumeOffsetMs = startMs;
             return data;
         }
