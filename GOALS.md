@@ -23,5 +23,5 @@
   - When enabled and connected to a co-op session, render a compact bottom-right HUD pill (`CoopPingCounter`) styled identically to `FPSCounter` (dark rounded pill with tabular text showing **`Ping: XX ms`** and **`RTT: XX ms`**).
   - Automatically offset `CoopPingCounter` upward above `FPSCounter` whenever `FPSCounter` is also visible (`ShowFpsDisplay`), and dock it flush in the bottom-right corner when `FPSCounter` is hidden.
 
-- [ ] **Part 6 — Build & Package Verification:**
+- [x] **Part 6 — Build & Package Verification:**
   - Verify `dotnet build osu.Desktop` passes with 0 warnings and 0 errors, run `package-release.ps1` to update `dist/peersu!/`, update `PROGRESS.md`, and commit.

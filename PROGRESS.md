@@ -1,9 +1,11 @@
 # PROGRESS.md — Peersu!
 
 ## Current Status
-- `GOALS.md` Run 7 **in progress** — Parts 1–5 done; Part 6 (build & package verification) next.
+- `GOALS.md` Run 7 **complete** — all 6 parts done, release packaged.
 
 ## Recent Log Entries
+
+- **[DONE] GOALS.md Run 7 Part 6 — Build & Package Verification.** `dotnet build osu.Desktop`: 0 warnings, 0 errors; `package-release.ps1` succeeded end-to-end (osu.Desktop Release build + single-file win-x64 launcher publish, both 0 warnings / 0 errors, Realm Fody weaving cache present), reassembling `dist\peersu!\` — `peersu!.exe` (327,209 bytes), 342 files under `bin\`, fresh `logs\`. The packaged `bin\osu.Game.dll` postdates every Run 7 source edit and contains both new `CoopPingCounter` and `PeersuShowPingCounter` symbols, confirming the release carries the Part 1–5 changes. Run 7 is complete.
 
 - **[DONE] GOALS.md Run 7 Part 5 — bottom-right ping/RTT HUD pill + `"Show ping counter"` setting.** New `OsuGame.Overlays.CoopPingCounter` (added to `topMostOverlayContent` beside `FPSCounter`) renders an FPSCounter-styled dark rounded pill (Gray0 background, corner radius 5, 0.4→1 idle/hover alpha, tabular SemiBold 13 text) showing `Ping: XX ms` (latest valid ping/pong probe, new `SteamP2PSession.LatestPingSampleMs` recorded in `updateRttFromPong` and reset in `resetRttState`) and `RTT: XX ms` (existing smoothed `SmoothedRttMs`), refreshed on a 250 ms throttle; visible only while `OsuSetting.PeersuShowPingCounter` is on **and** the session is `SteamSessionState.Connected`. New setting (default `true`, checkbox in the Peersu! settings section next to "Show peer menu cursor"). The pill docks flush bottom-right (5 px margin) or floats 36 px up above the FPS counter (animated 150 ms) whenever `ShowFpsDisplay` is on. `dotnet build osu.Game`: 0 warnings, 0 errors.
 
