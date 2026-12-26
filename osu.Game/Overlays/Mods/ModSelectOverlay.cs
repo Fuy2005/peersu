@@ -466,6 +466,16 @@ namespace osu.Game.Overlays.Mods
             if (externalSelectionUpdateInProgress)
                 return;
 
+            // Peersu!: while input is locked for this client (peer in a live co-op session), the overlay is a
+            // read-only mirror of the host's selection. Any local toggle — mod button click, column hotkey,
+            // preset, select-all row — is reverted synchronously by re-applying the external selection, so the
+            // rejected change never renders. The guard flag inside updateFromExternalSelection prevents recursion.
+            if (peersuSession?.IsClientInputLocked == true)
+            {
+                updateFromExternalSelection();
+                return;
+            }
+
             var candidateSelection = AllAvailableMods.Where(modState => modState.Active.Value)
                                                      .Select(modState => modState.Mod)
                                                      .ToArray();

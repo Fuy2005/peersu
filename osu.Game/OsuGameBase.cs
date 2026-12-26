@@ -362,6 +362,11 @@ namespace osu.Game
 
             Resources.AddStore(new DllResourceStore(OsuResources.ResourceAssembly));
 
+            // Peersu!: fork-owned embedded textures (e.g. Textures/Cursor/peer-cursor.png) resolve through
+            // this store — DllResourceStore prefixes manifest names with the assembly name ("osu.Game"), so
+            // the embedded resource is registered with a matching LogicalName in osu.Game.csproj.
+            Resources.AddStore(new DllResourceStore(typeof(OsuGameBase).Assembly));
+
             dependencies.Cache(realm = new RealmAccess(Storage, CLIENT_DATABASE_FILENAME, Host.UpdateThread));
 
             dependencies.CacheAs<RulesetStore>(RulesetStore = new RealmRulesetStore(realm, Storage));

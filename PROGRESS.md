@@ -1,9 +1,11 @@
 # PROGRESS.md — Peersu!
 
 ## Current Status
-- `GOALS.md` Run 6: **in progress** — Parts 1–4 done, Part 5 next.
+- `GOALS.md` Run 6: **in progress** — Parts 1–5 done, Part 6 in progress.
 
 ## Recent Log Entries
+
+- **[DONE] GOALS.md Run 6 Part 5 — `peer-cursor.png` peer menu cursor with emerald-teal click tint, subtle tap sound, `"Show peer menu cursor"` toggle, and peer read-only mod overlay.** `CoopMenuCursorOverlay` now draws the embedded `osu.Game.Textures.Cursor.peer-cursor.png` sprite (top-left hotspot, damped tracking) instead of ghost dots: remote M1 press edges `FadeColour` into emerald-teal `Color4(0.55f, 0.90f, 0.75f, 1f)` (60 ms) and back to white on release (150 ms) — colour-only, no scale per user directive — while playing `UI/cursor-tap` at volume 0.20 / frequency 1.18. The `0x0E` menu-cursor packet carries the press flag now (10 bytes; legacy 9-byte packets parse as not-pressed), sent immediately on press edges and ~60 Hz otherwise. New `OsuSetting.PeersuShowPeerMenuCursor` (default `true`, checkbox in the Peersu! settings section) hides the sprite and suppresses the sound when off (streaming continues). Peer mod overlay is now read-only: `updateFromInternalSelection` reverts any local toggle back to the host-mirrored `SelectedMods` while `IsClientInputLocked`, covering hotkeys, presets, and select-all; F1 already opens the overlay (`FooterButtonMods`) and Esc already exits song select via the base `AllowUserExit`/`OnBackButton` path. Texture resolves through a new fork-owned `DllResourceStore(typeof(OsuGameBase).Assembly)` with an SDK `Update`-override `LogicalName` (default auto-embedding produced `osu.Game.Resources.*`, which the lookup missed). `dotnet build osu.Desktop`: 0 warnings, 0 errors.
 
 - **[DONE] GOALS.md Run 6 Part 4 — preview audio for `> 1 MB` / `.ogg` maps.** Removed the `WholeFileFallbackMaxBytes` cap (1.5 MB, logged as "1 MB" via integer division) in `PeersuAssetRelay.extractPreviewClip`: MP3 previews still get the frame-boundary ~18 s slice first, and anything unsliceable (or non-MP3, e.g. `.ogg`) now streams the whole audio file at any size over the existing paced 64 KB chunk transfer with `resumeOffsetMs` set to the preview time. No client change needed — BASS auto-detects mp3/ogg container formats from the byte store, and `OsuGameBase` already resumes playback at `GetCachedClipResumeOffset`. `dotnet build osu.Desktop`: 0 warnings, 0 errors.
 

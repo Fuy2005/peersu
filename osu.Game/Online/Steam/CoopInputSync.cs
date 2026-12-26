@@ -187,33 +187,38 @@ namespace osu.Game.Online.Steam
         /// session is active and unpaused gameplay is not running, plus a ~250 ms keep-alive while idle, so both
         /// peers can mirror each other's menu cursor. Unlike gameplay input this is role-agnostic — both the Aim
         /// and Tap peers send and receive it.
-        /// Wire format: <c>[id][float normX][float normY]</c> (exactly 9 bytes).
+        /// Wire format: <c>[id][float normX][float normY][bool isPressed]</c> (10 bytes). Legacy 9-byte
+        /// packets without the press flag are still accepted and parsed as not-pressed.
         /// </summary>
         public const byte MSG_MENU_CURSOR = 0x0E;
 
-        public static byte[] MenuCursorPayload(float normalizedX, float normalizedY)
+        public static byte[] MenuCursorPayload(float normalizedX, float normalizedY, bool isPressed)
         {
-            using var writer = new BinaryWriter(new MemoryStream(9));
+            using var writer = new BinaryWriter(new MemoryStream(10));
             writer.Write(MSG_MENU_CURSOR);
             writer.Write(normalizedX);
             writer.Write(normalizedY);
+            writer.Write(isPressed);
             writer.Flush();
 
             return ((MemoryStream)writer.BaseStream).ToArray();
         }
 
-        public static bool TryParseMenuCursor(byte[] data, out float normalizedX, out float normalizedY)
+        public static bool TryParseMenuCursor(byte[] data, out float normalizedX, out float normalizedY, out bool isPressed)
         {
             normalizedX = 0;
             normalizedY = 0;
+            isPressed = false;
 
-            if (data == null || data.Length != 9 || data[0] != MSG_MENU_CURSOR)
+            // 10 bytes = current format (with press flag); 9 bytes = legacy format (treated as not pressed).
+            if (data == null || (data.Length != 10 && data.Length != 9) || data[0] != MSG_MENU_CURSOR)
                 return false;
 
             using var reader = new BinaryReader(new MemoryStream(data));
             reader.ReadByte(); // id (already validated)
             float x = reader.ReadSingle();
             float y = reader.ReadSingle();
+            isPressed = data.Length == 10 && reader.ReadBoolean();
 
             if (float.IsNaN(x) || float.IsNaN(y) || float.IsInfinity(x) || float.IsInfinity(y))
                 return false;
@@ -242,8 +247,9 @@ namespace osu.Game.Online.Steam
         /// <summary>Raised on the update thread with a full input-state snapshot from the peer (gamefield cursor + held actions).</summary>
         public event Action<Vector2?, IReadOnlyList<int>> PeerInputState;
 
-        /// <summary>Raised on the update thread with the peer's menu cursor position, normalized to 0..1 of the window (see <see cref="CoopProtocol.MSG_MENU_CURSOR"/>).</summary>
-        public event Action<float, float> PeerMenuCursorMoved;
+        /// <summary>Raised on the update thread with the peer's menu cursor position, normalized to 0..1 of the window,
+        /// and whether the peer's left mouse button is currently pressed (see <see cref="CoopProtocol.MSG_MENU_CURSOR"/>).</summary>
+        public event Action<float, float, bool> PeerMenuCursorMoved;
 
         private readonly SteamP2PSession session;
         private bool disposed;
@@ -330,16 +336,17 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
-        /// Streams the local menu cursor position (normalized to 0..1 of the window) to the peer. Role-agnostic:
-        /// unlike gameplay cursor/tap streaming, both the Aim and Tap peers send and receive menu cursors so each
-        /// can draw the other's ghost cursor while in menus. Returns false when disposed or no peer is connected.
+        /// Streams the local menu cursor position (normalized to 0..1 of the window) and the current left-button
+        /// press state to the peer. Role-agnostic: unlike gameplay cursor/tap streaming, both the Aim and Tap peers
+        /// send and receive menu cursors so each can draw the other's ghost cursor (including click feedback) while
+        /// in menus. Returns false when disposed or no peer is connected.
         /// </summary>
-        public bool SendMenuCursor(float normalizedX, float normalizedY)
+        public bool SendMenuCursor(float normalizedX, float normalizedY, bool isPressed)
         {
             if (disposed || !IsActive)
                 return false;
 
-            return session.SendMessage(CoopProtocol.MenuCursorPayload(normalizedX, normalizedY), SendType.NoDelay);
+            return session.SendMessage(CoopProtocol.MenuCursorPayload(normalizedX, normalizedY, isPressed), SendType.NoDelay);
         }
 
         /// <summary>
@@ -357,8 +364,8 @@ namespace osu.Game.Online.Steam
                 PeerTap?.Invoke(actionCode, pressed);
             else if (CoopProtocol.TryParseInputState(data, out Vector2? stateCursor, out List<int> heldActions))
                 PeerInputState?.Invoke(stateCursor, heldActions);
-            else if (CoopProtocol.TryParseMenuCursor(data, out float menuCursorX, out float menuCursorY))
-                PeerMenuCursorMoved?.Invoke(menuCursorX, menuCursorY);
+            else if (CoopProtocol.TryParseMenuCursor(data, out float menuCursorX, out float menuCursorY, out bool menuCursorPressed))
+                PeerMenuCursorMoved?.Invoke(menuCursorX, menuCursorY, menuCursorPressed);
         }
 
         public void Dispose()

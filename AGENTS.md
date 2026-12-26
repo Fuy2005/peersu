@@ -34,6 +34,7 @@
 - Continue looping until all Parts in `GOALS.md` are `[x]` and `package-release.ps1` succeeds. Never stop to ask the user a question.
 
 ## Reasoning & Execution Budget
-- **Soft Cap (3,000 Thinking Words):** Keep internal reasoning concise and action-oriented. Once your thinking reaches ~3,000 words on any single turn, write `"I'm thinking too long"` and immediately pivot toward concluding your thought and selecting your next concrete tool call (`grep`, file read/edit, web search, or `dotnet build`).
-- **Hard Cap (4,800 Thinking Words):** Never exceed 4,800 words of reasoning in a single turn. If you reach 4,800 words without a finalized plan, stop deliberating immediately and execute your highest-confidence tool call to gather ground truth.
+- **Soft Cap (800 Thinking Words):** Keep internal reasoning concise and action-oriented. Once your thinking reaches ~800 words on any single turn, write `"I'm thinking too long"` and immediately pivot toward concluding your thought and selecting your next concrete tool call (`grep`, file read/edit, web search, or `dotnet build`).
+- **Hard Cap (2,000 Thinking Words):** Never exceed 2,000 words of reasoning in a single turn. If you reach 2,000 words without a finalized plan, stop deliberating immediately and execute your highest-confidence tool call to gather ground truth.
 - **Verify via Compiler, Not Mental Simulation:** Never burn reasoning words trying to mentally simulate framework APIs or analyzer rules—check `reference-src/`, search the web, or run `dotnet build` for immediate ground-truth feedback.
+

@@ -80,6 +80,7 @@ namespace osu.Game.Configuration
             // %AppData%\osu\game.ini official `Token` (osu!lazer's login) is never read or
             // overwritten by this fork.
             SetDefault(OsuSetting.PeersuToken, string.Empty);
+            SetDefault(OsuSetting.PeersuShowPeerMenuCursor, true);
 
             SetDefault(OsuSetting.AutomaticallyDownloadMissingBeatmaps, true);
 
@@ -373,6 +374,13 @@ namespace osu.Game.Configuration
         /// the official client's login.
         /// </summary>
         PeersuToken,
+
+        /// <summary>
+        /// Whether to show the peer's menu cursor ghost (and play its click sound) while a co-op
+        /// session is live outside gameplay. Position streaming is unaffected — this only gates
+        /// local display.
+        /// </summary>
+        PeersuShowPeerMenuCursor,
         MenuCursorSize,
         GameplayCursorSize,
         AutoCursorSize,

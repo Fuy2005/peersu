@@ -80,6 +80,13 @@ namespace osu.Game.Overlays.Settings.Sections
             secretItem.Current = config.GetBindable<string>(OsuSetting.PeersuOAuthClientSecret);
             AddInternal(secretItem);
 
+            var showPeerCursorItem = new SettingsCheckbox
+            {
+                LabelText = "Show peer menu cursor",
+            };
+            showPeerCursorItem.Current = config.GetBindable<bool>(OsuSetting.PeersuShowPeerMenuCursor);
+            AddInternal(showPeerCursorItem);
+
             // osu! account sign-in state (scores / personal bests are tied to the signed-in account).
             AddInternal(osuAccountStatusText = new OsuSpriteText
             {

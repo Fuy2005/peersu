@@ -53,6 +53,14 @@
     <Compile Remove="..\reference-src\**"/>
     <None Remove="..\reference-src\**"/>
   </ItemGroup>
+  <ItemGroup Label="Peersu Embedded Resources">
+    <!-- Peer menu cursor texture for CoopMenuCursorOverlay. The SDK auto-embeds project resources with a
+         "osu.Game.Resources.*" manifest name, but DllResourceStore(typeof(OsuGameBase).Assembly) looks up
+         "osu.Game" + "Textures/Cursor/peer-cursor.png" — override the manifest name to match. -->
+    <EmbeddedResource Update="Resources\Textures\Cursor\peer-cursor.png">
+      <LogicalName>osu.Game.Textures.Cursor.peer-cursor.png</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
   <Target Name="EnsureRealmWeaving" AfterTargets="Build" Condition="'$(DisableFody)' != 'true' And '$(DesignTimeBuild)' != 'true' And Exists('$(ProjectDir)FodyWeavers.xml')">
     <!-- Realm's Fody weaver normally runs inside CoreCompile via $(TargetsTriggeredByCompilation).
          If a build is interrupted between Csc and the weaver, CoreCompile's up-to-date check then
