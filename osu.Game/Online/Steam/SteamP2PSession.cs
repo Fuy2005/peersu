@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
@@ -317,6 +318,32 @@ namespace osu.Game.Online.Steam
         private bool loopbackConnected;
         private bool disposed;
 
+        /// <summary>
+        /// Guards the Steam event subscriptions in <see cref="Initialise"/> so a mid-session retry
+        /// (GOALS.md Part 3 Steam watcher) can never double-register the callbacks.
+        /// </summary>
+        private bool steamEventsSubscribed;
+
+        /// <summary>
+        /// Peersu! (GOALS.md Part 3): true when a Steam client process (<c>steam.exe</c> or
+        /// <c>steamwebhelper.exe</c>) is visible on this machine. Used by the OsuGameBase startup
+        /// watchdog to decide when to retry <c>SteamClient.Init</c> after the game launched before
+        /// Steam. Never throws — the probe runs on the update thread while the game waits for Steam.
+        /// </summary>
+        public static bool IsSteamClientProcessRunning()
+        {
+            try
+            {
+                return Process.GetProcessesByName("steam").Length > 0
+                    || Process.GetProcessesByName("steamwebhelper").Length > 0;
+            }
+            catch (Exception)
+            {
+                // process enumeration can fail on locked-down machines — treat as "not up yet".
+                return false;
+            }
+        }
+
         public SteamP2PSession(Scheduler updateScheduler)
         {
             this.updateScheduler = updateScheduler;
@@ -326,6 +353,8 @@ namespace osu.Game.Online.Steam
         /// <summary>
         /// Subscribe to Steam matchmaking/connection events. Only effective when the Steam client is valid;
         /// otherwise the state is set to <see cref="SteamSessionState.Unavailable"/> and nothing is subscribed.
+        /// Safe to call repeatedly (the GOALS.md Part 3 Steam watcher re-runs it once Steam comes up
+        /// mid-session) — event handlers are registered at most once.
         /// </summary>
         public bool Initialise()
         {
@@ -344,6 +373,11 @@ namespace osu.Game.Online.Steam
             }
 
             State.Value = SteamSessionState.Idle;
+
+            if (steamEventsSubscribed)
+                return true;
+
+            steamEventsSubscribed = true;
 
             SteamMatchmaking.OnLobbyCreated += onLobbyCreated;
             SteamMatchmaking.OnLobbyEntered += onLobbyEntered;

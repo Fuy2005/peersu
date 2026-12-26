@@ -581,6 +581,57 @@ namespace osu.Game
         }
 
         /// <summary>
+        /// Peersu! (GOALS.md Part 3): startup watchdog for machines that launch the game before the Steam
+        /// client is up. Polls every ~2.5 s for the Steam processes; once one appears the init is retried
+        /// on the update thread and the session re-initialised so lobby/relay events subscribe — no
+        /// restart required. Cancels itself on success or game exit.
+        /// </summary>
+        private const double steamWatcherIntervalMs = 2500;
+
+        private ScheduledDelegate steamWatcher;
+
+        private void startSteamWatcher()
+        {
+            if (steamWatcher != null)
+                return;
+
+            Logger.Log("Steam was not available at startup — watching for the Steam client to come up (multiplayer will enable automatically).");
+            steamWatcher = Scheduler.AddDelayed(pollSteamWatcher, steamWatcherIntervalMs, true);
+        }
+
+        private void pollSteamWatcher()
+        {
+            // stop watching once the client came up or the game is shutting down.
+            if (steamInitialised || !IsAlive)
+            {
+                steamWatcher?.Cancel();
+                return;
+            }
+
+            if (!SteamP2PSession.IsSteamClientProcessRunning())
+                return;
+
+            // a Steam process is visible — retry the real init on this (update) thread. The client may
+            // still be booting/logging in, so a failure here just keeps the watch alive.
+            try
+            {
+                SteamClient.Init(STEAM_APP_ID, false);
+                steamInitialised = SteamClient.IsValid;
+
+                if (steamInitialised)
+                {
+                    Logger.Log($"Steam came up after startup — Peersu! multiplayer enabled (user: {SteamClient.Name}, id: {SteamClient.SteamId}).");
+                    steamWatcher?.Cancel();
+                    peersuSession?.Initialise();
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"Steam retry initialisation failed — keeping the startup watch alive. {ex}");
+            }
+        }
+
+        /// <summary>
         /// Initialise the Steamworks client for Peersu! peer-to-peer multiplayer.
         /// Failure (Steam not running, offline machine, non-Windows platform) is non-fatal: the game continues
         /// in offline mode with all peer-to-peer features disabled.
@@ -609,6 +660,11 @@ namespace osu.Game
             }
 
             peersuSession?.Initialise();
+
+            // Peersu! (GOALS.md Part 3): the client wasn't up at startup — watch for its processes and
+            // retry the init mid-session. Loopback/autotest mode never watches (no Steam involved).
+            if (!steamInitialised && !SteamP2PSession.LoopbackEnabled)
+                startSteamWatcher();
         }
 
         /// <summary>
@@ -1759,6 +1815,8 @@ namespace osu.Game
             onlineAssetStore?.Dispose();
 
             realm?.Dispose();
+
+            steamWatcher?.Cancel();
 
             peersuAssetRelay?.Dispose();
             peersuGameplaySync?.Dispose();

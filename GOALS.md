@@ -18,7 +18,7 @@
     - On **`Deny`**: Sender's toast spinner morphs into a red **`✕`** icon for `1 second` before closing cleanly.
     - On **`Accept`**: Sender's toast spinner morphs into a green **`✓`** checkmark for `1 second` before closing; both clients temporarily save their personal `SelectedMods`, apply the requester's `SelectedMods` for the round, auto-download the `.osz` via the mirror chain if unowned by either player, and launch into the synchronized `PlayerLoader` -> `SoloPlayer` flow—restoring each player's personal `SelectedMods` automatically upon exiting gameplay/results back to Song Select.
 
-- [ ] **Part 3 — Background Steam Watcher (`steamwebhelper.exe` / Mid-Session Steam Init) (`SteamP2PSession.cs`, `OsuGameBase.cs`):**
+- [x] **Part 3 — Background Steam Watcher (`steamwebhelper.exe` / Mid-Session Steam Init) (`SteamP2PSession.cs`, `OsuGameBase.cs`):**
   - If `peersu!` starts before Steam (or `steamwebhelper.exe`) is running/logged in and initial `SteamClient.Init(480)` fails, run a lightweight background watcher (polling every ~2–3 seconds while Steamworks is uninitialized, stopping once initialized or on game exit) that detects when `steamwebhelper` / `steam` becomes active and initializes `SteamClient.Init(480)` + P2P relay/lobby callbacks cleanly on the main/update thread without requiring a game restart.
 
 - [ ] **Part 4 — Client-Side `Approach Rate` (`AR`) in `Difficulty Adjust` (`DA`) Mod (`OsuModDifficultyAdjust.cs`, `UserModSelectOverlay.cs`, `SteamP2PSession.cs`, `SoloSongSelect.cs`):**

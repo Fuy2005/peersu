@@ -29,7 +29,9 @@ namespace osu.Game.Tests.Online.Steam
     /// <item>round lifecycle transitions including restart-after-deactivation reactivation
     ///       (GOALS.md Run 7 Part 3 bug 2 regression),</item>
     /// <item>orphaned-round prevention: pre-gameplay abort notification and completion-watchdog
-    ///       self-heal so a round can never stay stuck active (stuck-round regression).</item>
+    ///       self-heal so a round can never stay stuck active (stuck-round regression),</item>
+    /// <item>steam startup-watchdog safety: the process probe never throws and session
+    ///       re-initialisation is idempotent (GOALS.md Part 3).</item>
     /// </list>
     /// </summary>
     [TestFixture]
@@ -324,6 +326,26 @@ namespace osu.Game.Tests.Online.Steam
 
             clientSession.CancelMapRequest();
             Assert.That(clientSession.CanBroadcastGameplayStart, Is.False, "cancel drops the requester's round authority");
+        }
+
+        /// <summary>
+        /// GOALS.md Part 3: when the game launches before the Steam client is up, the startup watchdog
+        /// polls for the Steam processes and retries <c>SteamClient.Init</c> mid-session, then re-runs
+        /// <see cref="SteamP2PSession.Initialise"/> so the lobby/relay events subscribe. The probe must
+        /// never throw (it runs on the update thread every ~2.5 s) and <see cref="SteamP2PSession.Initialise"/>
+        /// must be safe to call repeatedly — in loopback it just re-asserts the idle state without
+        /// touching Steam, and event subscriptions are registered at most once in production.
+        /// </summary>
+        [Test]
+        public void Test_SteamWatcherProbeAndRepeatedInitialiseAreSafe()
+        {
+            Assert.DoesNotThrow(() => SteamP2PSession.IsSteamClientProcessRunning());
+
+            // re-initialising a live loopback session must succeed and stay event-free (the production
+            // retry path relies on Initialise being idempotent).
+            Assert.That(hostSession.Initialise(), Is.True);
+            Assert.That(hostSession.State.Value, Is.EqualTo(SteamSessionState.Idle));
+            Assert.That(hostSession.Initialise(), Is.True);
         }
 
         /// <summary>
