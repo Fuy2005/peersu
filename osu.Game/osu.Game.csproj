@@ -60,6 +60,9 @@
     <EmbeddedResource Update="Resources\Textures\Cursor\peer-cursor.png">
       <LogicalName>osu.Game.Textures.Cursor.peer-cursor.png</LogicalName>
     </EmbeddedResource>
+    <EmbeddedResource Update="Resources\Textures\Cursor\peer-cursor-inner.png">
+      <LogicalName>osu.Game.Textures.Cursor.peer-cursor-inner.png</LogicalName>
+    </EmbeddedResource>
   </ItemGroup>
   <Target Name="EnsureRealmWeaving" AfterTargets="Build" Condition="'$(DisableFody)' != 'true' And '$(DesignTimeBuild)' != 'true' And Exists('$(ProjectDir)FodyWeavers.xml')">
     <!-- Realm's Fody weaver normally runs inside CoreCompile via $(TargetsTriggeredByCompilation).

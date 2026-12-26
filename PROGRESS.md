@@ -1,9 +1,11 @@
 # PROGRESS.md — Peersu!
 
 ## Current Status
-- `GOALS.md` Run 7 **in progress** — Part 1 done; Parts 2–6 remaining.
+- `GOALS.md` Run 7 **in progress** — Parts 1–2 done; Parts 3–6 remaining.
 
 ## Recent Log Entries
+
+- **[DONE] GOALS.md Run 7 Part 2 — peer menu cursor vanilla sizing + masked blue inner click tint, host self-cancel toast removed.** `CoopMenuCursorOverlay` now wraps the sprite in a container at `Scale = 0.15` (vanilla `MenuCursorContainer` base_scale) and draws a second masked silhouette (`peer-cursor-inner.png`, green arrow body/dot kept opaque, yellow outline pixels removed) tinted `Color4(0.35f, 0.75f, 1f, 1f)` whose alpha fades 0→1 on peer press and 1→0 on release — only the green inner shifts blue, the yellow outline stays pure yellow. The host-side "map load cancelled" toast in `PlayerLoader.OnExiting` is gone; the abort packet still fires silently and only the peer sees "The other player cancelled the map load." `dotnet build osu.Desktop`: 0 warnings, 0 errors.
 
 - **[DONE] GOALS.md Run 7 Part 1 — universal transport-level chunking + send pacing + full-screen background over-zoom fix.** Any outbound message >12 KB is split into ≤12 KB `0x1B` frames (`CoopTransportFragment`: transferId/chunkIndex/totalChunks/originalType header, ≤1024 frames, oversized payloads refused not truncated); `LimitExceeded` frames go to a paced retry queue (exponential backoff capped 250 ms, ≤40 attempts) drained from `PumpMessages` instead of being dropped; inbound frames reassemble on the update thread (≤8 transfers, 30 s timeout, oldest-evicted, duplicate/out-of-order tolerant) then flow through the shared `DispatchBuiltInMessage` path (relay + loopback). Full-screen background: removed the `BackgroundScreen` parallax zoom multiplier so it renders at `Scale = Vector2.One` — with the existing `Background` base properties (`RelativeSizeAxes.Both`, `FillMode.Fill`, `Anchor/Origin.Centre`) and `RemoteCoopWorkingBeatmap`'s 1:1 relayed-thumbnail preference, peer framing now matches host 1:1 with no over-zoom and no black bars. `dotnet build osu.Desktop`: 0 warnings, 0 errors.
 

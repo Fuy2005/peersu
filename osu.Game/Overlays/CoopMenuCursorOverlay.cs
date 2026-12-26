@@ -23,13 +23,16 @@ using osuTK.Input;
 namespace osu.Game.Overlays
 {
     /// <summary>
-    /// Displays the peer's menu cursor as a ghost <c>peer-cursor.png</c> sprite while a co-op session is live
-    /// and gameplay is not running (main menu / song select). The local cursor position and left-button press
-    /// state are streamed to the peer via <see cref="CoopInputSync.SendMenuCursor"/> at ~60 Hz while moving,
-    /// with a 250 ms keep-alive while stationary and immediate sends on press edges; incoming positions are
-    /// damped toward for smooth tracking. On the peer's press edge the ghost fades to an emerald-teal tint and
-    /// back to white on release, with a quiet, slightly pitched-up cursor-tap sample (colour-only click
-    /// feedback — no scale animation). Purely cosmetic — it never intercepts pointer input.
+    /// Displays the peer's menu cursor as a <c>peer-cursor.png</c> sprite at the vanilla
+    /// <c>MenuCursorContainer</c> on-screen size (<see cref="peer_cursor_scale"/>) while a co-op session
+    /// is live and gameplay is not running (main menu / song select). The local cursor position and
+    /// left-button press state are streamed to the peer via <see cref="CoopInputSync.SendMenuCursor"/> at
+    /// ~60 Hz while moving, with a 250 ms keep-alive while stationary and immediate sends on press edges;
+    /// incoming positions are damped toward for smooth tracking. On the peer's press edge a masked
+    /// inner-only silhouette (<c>peer-cursor-inner.png</c>, yellow outline removed) fades the green arrow
+    /// body and dot to blue <c>Color4(0.35f, 0.75f, 1f, 1f)</c> while the yellow outline stays pure
+    /// yellow, fading back on release, with a quiet, slightly pitched-up cursor-tap sample (colour-only
+    /// click feedback — no scale animation). Purely cosmetic — it never intercepts pointer input.
     /// <para>
     /// Hidden for the whole co-op gameplay round (paused included): during a round the peer's real cursor
     /// is already visible on the frozen gameplay screen via <c>CoopInputBridge</c>, which streams it in
@@ -61,7 +64,10 @@ namespace osu.Game.Overlays
         private const float click_colour_fade_in = 60;
         private const float click_colour_fade_out = 150;
 
-        private static readonly Color4 press_colour = new Color4(0.55f, 0.90f, 0.75f, 1f);
+        /// <summary>Matches the vanilla <c>MenuCursorContainer</c> cursor on-screen size (base_scale 0.15).</summary>
+        private const float peer_cursor_scale = 0.15f;
+
+        private static readonly Color4 press_colour = new Color4(0.35f, 0.75f, 1f, 1f);
 
         /// <summary>Quiet, slightly pitched-up variant of the vanilla UI/cursor-tap sample.</summary>
         private const float tap_volume = 0.20f;
@@ -70,7 +76,9 @@ namespace osu.Game.Overlays
         private readonly CoopInputSync inputSync;
         private readonly CoopGameplaySync gameplaySync;
 
+        private Container cursorContainer;
         private Sprite cursorSprite;
+        private Sprite tintSprite;
         private Sample tapSample;
         private Bindable<bool> showPeerCursor;
 
@@ -112,13 +120,34 @@ namespace osu.Game.Overlays
             showPeerCursor = config.GetBindable<bool>(OsuSetting.PeersuShowPeerMenuCursor);
             tapSample = audio.Samples.Get(@"UI/cursor-tap");
 
-            AddInternal(cursorSprite = new Sprite
+            cursorContainer = new Container
             {
-                Texture = textures.Get(@"Cursor/peer-cursor"),
+                Scale = new Vector2(peer_cursor_scale),
                 Anchor = Anchor.TopLeft,
                 Origin = Anchor.TopLeft,
                 Alpha = 0,
-            });
+                Children = new Drawable[]
+                {
+                    cursorSprite = new Sprite
+                    {
+                        Texture = textures.Get(@"Cursor/peer-cursor"),
+                        Anchor = Anchor.TopLeft,
+                        Origin = Anchor.TopLeft,
+                    },
+                    // Masked inner-only silhouette (yellow outline removed): on press this fades in over
+                    // the green arrow body/dot, tinting them blue while the yellow outline stays untouched.
+                    tintSprite = new Sprite
+                    {
+                        Texture = textures.Get(@"Cursor/peer-cursor-inner"),
+                        Anchor = Anchor.TopLeft,
+                        Origin = Anchor.TopLeft,
+                        Colour = press_colour,
+                        Alpha = 0,
+                    },
+                },
+            };
+
+            AddInternal(cursorContainer);
         }
 
         protected override void LoadComplete()
@@ -162,11 +191,11 @@ namespace osu.Game.Overlays
                 ghostY = (float)Interpolation.DampContinuously(ghostY, incomingY, damp_value, Time.Elapsed);
             }
 
-            cursorSprite.X = ghostX * DrawWidth;
-            cursorSprite.Y = ghostY * DrawHeight;
+            cursorContainer.X = ghostX * DrawWidth;
+            cursorContainer.Y = ghostY * DrawHeight;
 
-            if (cursorSprite.Alpha != 1)
-                cursorSprite.Alpha = 1;
+            if (cursorContainer.Alpha != 1)
+                cursorContainer.Alpha = 1;
         }
 
         /// <summary>
@@ -175,8 +204,8 @@ namespace osu.Game.Overlays
         /// </summary>
         private void hideGhost(bool resetTracking)
         {
-            if (cursorSprite.Alpha != 0)
-                cursorSprite.Alpha = 0;
+            if (cursorContainer.Alpha != 0)
+                cursorContainer.Alpha = 0;
 
             if (!resetTracking)
                 return;
@@ -185,7 +214,8 @@ namespace osu.Game.Overlays
             ghostX = -1;
             ghostY = -1;
             incomingPressed = false;
-            cursorSprite.Colour = Color4.White;
+            tintSprite.ClearTransforms();
+            tintSprite.Alpha = 0;
         }
 
         /// <summary>
@@ -252,12 +282,12 @@ namespace osu.Game.Overlays
 
             if (pressed)
             {
-                cursorSprite.FadeColour(press_colour, click_colour_fade_in, Easing.OutQuint);
+                tintSprite.FadeTo(1f, click_colour_fade_in, Easing.OutQuint);
                 playTapSample();
             }
             else
             {
-                cursorSprite.FadeColour(Color4.White, click_colour_fade_out, Easing.OutQuint);
+                tintSprite.FadeTo(0f, click_colour_fade_out, Easing.OutQuint);
             }
         }
 

@@ -511,9 +511,10 @@ namespace osu.Game.Screens.Play
             // until the ready-timeout fallback. The normal end-of-round pop stays silent because
             // peersuGameplayStarted is set when gameplay is pushed (see pushWhenLoaded), and a
             // peer-initiated cancel already deactivated the round locally (no echo).
+            // Peersu! (Run 7 Part 2): the abort is sent silently — the cancelling player gets no log
+            // toast on their own screen; only the peer sees "The other player cancelled the map load."
             if (!peersuGameplayStarted && peersuGameplaySync?.IsActive == true)
             {
-                Logger.Log("Peersu!: map load cancelled before gameplay start — notifying peer to exit its loader.", level: LogLevel.Important);
                 peersuGameplaySync.BroadcastLoadCancel();
                 peersuGameplaySync.AbortRound();
             }
