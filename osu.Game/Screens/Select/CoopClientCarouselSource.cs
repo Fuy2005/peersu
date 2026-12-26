@@ -40,6 +40,7 @@ namespace osu.Game.Screens.Select
 
         private readonly Dictionary<string, BeatmapInfo> beatmapCache = new Dictionary<string, BeatmapInfo>();
         private readonly RulesetInfo ruleset;
+        private readonly BeatmapDifficultyCache difficultyCache;
 
         /// <summary>
         /// The most recently built drive, or <c>null</c> before the first snapshot arrives.
@@ -57,10 +58,14 @@ namespace osu.Game.Screens.Select
         /// <summary>
         /// <param name="ruleset">The client's current ruleset, attached to every synthetic beatmap so
         /// panels can resolve a ruleset icon / variant.</param>
+        /// <param name="difficultyCache">The client's difficulty cache — invalidated whenever a cached
+        /// synthetic beatmap's star rating is refreshed in place, so panels holding tracked bindables
+        /// pick up the new value immediately instead of waiting for the next rebuild.</param>
         /// </summary>
-        public CoopClientCarouselSource(RulesetInfo ruleset)
+        public CoopClientCarouselSource(RulesetInfo ruleset, BeatmapDifficultyCache difficultyCache)
         {
             this.ruleset = ruleset;
+            this.difficultyCache = difficultyCache;
         }
 
         /// <summary>
@@ -200,7 +205,17 @@ namespace osu.Game.Screens.Select
                 double effectiveRating = card.ModAdjustedStarRating >= 0 ? card.ModAdjustedStarRating : card.StarRating;
 
                 if (cached.StarRating != effectiveRating)
+                {
                     cached.StarRating = effectiveRating;
+
+                    // Run 8: panels on screen hold tracked difficulty-cache bindables seeded from the
+                    // old value. Without an invalidate they keep showing the stale rating until the
+                    // panel is recycled or the ruleset/mods change — which is why mirrored cards could
+                    // sit on the base rating even after the host computed the adjusted one. Invalidate
+                    // refreshes every tracked bindable for this beatmap (fileless beatmaps resolve
+                    // synchronously to the current StarRating, so this is cheap).
+                    difficultyCache.Invalidate(cached, cached);
+                }
 
                 return cached;
             }

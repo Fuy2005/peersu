@@ -24,6 +24,8 @@ namespace osu.Game.Tests.Online.Steam
     /// <item>stale-transfer purge on map change (GOALS.md Run 7 Part 3 bug 1 regression),</item>
     /// <item>round lifecycle transitions including restart-after-deactivation reactivation
     ///       (GOALS.md Run 7 Part 3 bug 2 regression),</item>
+    /// <item>orphaned-round prevention: pre-gameplay abort notification and completion-watchdog
+    ///       self-heal so a round can never stay stuck active (transfer-host button regression),</item>
     /// <item>consecutive host transfers (A → B → A → B): authority/role flips, Transfer-Host button
     ///       gating, and the demoted peer accepting the new host's fresh carousel sequence counter
     ///       (GOALS.md Run 7 Part 3 regression).</item>
@@ -373,6 +375,57 @@ namespace osu.Game.Tests.Online.Steam
                 hostGameplaySync.Dispose();
                 clientGameplaySync.Dispose();
             }
+        }
+
+        /// <summary>
+        /// A round aborted before gameplay start (unowned map, resolution failure, user navigating away)
+        /// must not leave the peer holding an orphaned active round — the abort is broadcast as a load
+        /// cancel so the peer's loader releases immediately instead of waiting out the ready-timeout
+        /// fallback and then stranding an active round (which hides the transfer-host button).
+        /// </summary>
+        [Test]
+        public void Test_PreGameplayAbortNotifiesPeerAndReleasesBothRounds()
+        {
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            Assert.That(hostSync.BroadcastGameplayStart(777, "abort-notify"), Is.True);
+            PumpUntil(() => clientSync.IsActive);
+
+            clientSync.AbortRound();
+
+            Assert.That(clientSync.IsActive, Is.False);
+            PumpUntil(() => !hostSync.IsActive);
+            Assert.That(hostSync.IsActive, Is.False, "abort must release the peer's round too");
+        }
+
+        /// <summary>
+        /// When the local player reports completion but the peer's completion never arrives (peer exited
+        /// via a path that doesn't report, or its round was already inactive), the completion watchdog
+        /// releases the round locally after the grace window so it can never stay stuck active. The
+        /// release is local-only — the peer's own round is unaffected.
+        /// </summary>
+        [Test]
+        public void Test_CompletionWatchdogReleasesRoundWhenPeerNeverCompletes()
+        {
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            // shrink the grace window so the test verifies the release without waiting the full window
+            hostSync.CompletionWatchdogGraceMs = 200;
+            clientSync.CompletionWatchdogGraceMs = 200;
+
+            Assert.That(hostSync.BroadcastGameplayStart(888, "watchdog"), Is.True);
+            PumpUntil(() => clientSync.IsActive);
+
+            hostSync.SendGameplayComplete(CoopProtocol.GAMEPLAY_OUTCOME_COMPLETED);
+
+            Assert.That(hostSync.IsActive, Is.True, "round must stay active while the grace window is open");
+
+            PumpUntil(() => !hostSync.IsActive);
+
+            Assert.That(hostSync.IsActive, Is.False, "watchdog must release a round whose peer never completes");
+            Assert.That(clientSync.IsActive, Is.True, "the watchdog release is local-only — the peer's round is unaffected");
         }
 
         /// <summary>

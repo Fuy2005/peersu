@@ -564,7 +564,22 @@ namespace osu.Game.Overlays
         private void onTrackCompleted()
         {
             if (!CurrentTrack.Looping && !beatmap.Disabled && AllowTrackControl.Value)
+            {
+                // Peersu!: while mirroring a co-op host, the auto-skip must never replace the host's
+                // selection with a random local track — restart the remote preview's track from its
+                // restart point instead (the relayed clip is meant to loop; the virtual fallback just
+                // continues silently until the clip hot-swaps in). Without this guard a completed
+                // unlooped preview track silently overwrote the mirror, which is why the mirrored
+                // preview audio could stop mid-session.
+                if (peersuSession?.IsCoopSessionActive == true && beatmap.Value is RemoteCoopWorkingBeatmap)
+                {
+                    Logger.Log($"{nameof(MusicController)} remote preview track completed while mirroring — restarting it instead of skipping to a local track.");
+                    CurrentTrack.RestartAsync();
+                    return;
+                }
+
                 NextTrack(allowProtectedTracks: true);
+            }
         }
 
         private bool applyModTrackAdjustments;

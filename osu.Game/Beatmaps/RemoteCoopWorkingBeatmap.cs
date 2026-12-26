@@ -219,9 +219,14 @@ namespace osu.Game.Beatmaps
                 }
             }
 
-            // No relayed clip yet — return null so WorkingBeatmap.LoadTrack() falls back to the
-            // virtual preview track; the mirror never blocks on the network.
-            return null;
+            // Peersu!: the virtual fallback must loop as well — if it completed unlooped, the
+            // MusicController auto-skip would replace the mirrored host selection with a random
+            // local track (and the mirror would only recover on the next selection push). The silent
+            // fallback simply keeps "playing" until the relayed clip hot-swaps in; the mirror never
+            // blocks on the network.
+            var fallback = GetVirtualTrack(1000);
+            fallback.Looping = true;
+            return fallback;
         }
 
         /// <summary>

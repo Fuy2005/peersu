@@ -70,6 +70,19 @@ namespace osu.Game.Online.Steam
         /// <summary>Requests are retried at most every few seconds (a lost request must not block forever).</summary>
         private const long RequestRetryIntervalMs = 5000;
 
+        /// <summary>
+        /// Delay between preview-clip request retries. Must be ≥ <see cref="RequestRetryIntervalMs"/> so
+        /// the retry passes the in-flight throttle of <see cref="RequestPreviewClip"/>.
+        /// </summary>
+        private const int ClipRequestRetryDelayMs = 5000;
+
+        /// <summary>
+        /// Maximum retries for a failed preview-clip request (send failure or host-reported extraction
+        /// failure). Transient relay hiccups recover; a permanently missing audio file gives up after
+        /// this many attempts instead of spinning forever.
+        /// </summary>
+        private const int ClipRequestMaxRetries = 3;
+
         private readonly SteamP2PSession session;
         private readonly BeatmapManager beatmaps;
         private readonly TextureStore textures;
@@ -81,6 +94,9 @@ namespace osu.Game.Online.Steam
         private readonly Dictionary<string, long> inFlightThumbnails = new Dictionary<string, long>();
         private readonly Dictionary<string, long> inFlightClips = new Dictionary<string, long>();
         private readonly Dictionary<string, PendingClip> pendingClips = new Dictionary<string, PendingClip>();
+
+        /// <summary>Per-md5 retry counter for failed preview-clip requests (bounded by <see cref="ClipRequestMaxRetries"/>).</summary>
+        private readonly Dictionary<string, int> clipRequestRetryCounts = new Dictionary<string, int>();
 
         /// <summary>
         /// Incremented on every incoming audio request; in-flight transfers check it and abort when
@@ -387,7 +403,17 @@ namespace osu.Game.Online.Steam
             inFlightClips.Remove(md5Hash);
 
             if (!success || chunkData == null || chunkData.Length == 0 || totalChunks == 0)
+            {
+                // Host-reported failure (set not in library, file missing, extraction failed, or the
+                // host's send could not go out). Retry while the map is still the client's current
+                // preview — a transient relay hiccup must not silence the preview for the whole
+                // session. Bounded by ClipRequestMaxRetries; the host echoes the original preview
+                // time in the failure payload, so the retry re-requests the same cut point.
+                if (!session.IsHost)
+                    scheduleClipRequestRetry(md5Hash, resumeOffsetMs);
+
                 return;
+            }
 
             PendingClip pending;
 
@@ -415,6 +441,7 @@ namespace osu.Game.Online.Steam
                 return;
 
             pendingClips.Remove(key);
+            clipRequestRetryCounts.Remove(md5Hash);
 
             var cached = new CachedClip(assembleClip(pending), pending.ResumeOffsetMs);
             clipCache.Set(key, cached);
@@ -508,6 +535,13 @@ namespace osu.Game.Online.Steam
                         inFlightClips.Remove(staleMd5);
                 }
 
+                // the previous map's retry budget is stale too — revisiting it later gets a fresh budget
+                foreach (string staleMd5 in clipRequestRetryCounts.Keys.ToList())
+                {
+                    if (staleMd5 != md5Hash)
+                        clipRequestRetryCounts.Remove(staleMd5);
+                }
+
                 session.DiscardPendingFragmentSends(CoopProtocol.MSG_BEATMAP_AUDIO_DATA);
                 session.DiscardPartialFragmentReassemblies(CoopProtocol.MSG_BEATMAP_AUDIO_DATA);
             }
@@ -518,12 +552,52 @@ namespace osu.Game.Online.Steam
                 {
                     Logger.Log($"Peersu!: preview clip request for {md5Hash} could not be sent (relay not ready); will retry.", LoggingTarget.Network);
                     inFlightClips.Remove(md5Hash);
+                    scheduleClipRequestRetry(md5Hash, previewTimeMs);
                 }
                 else
                 {
                     Logger.Log($"Peersu!: requested preview clip for {md5Hash} from the host (preview time {previewTimeMs} ms).", LoggingTarget.Network);
                 }
             }, 0);
+        }
+
+        /// <summary>
+        /// Schedules a bounded retry for a failed preview-clip request (send failure or host-reported
+        /// extraction failure). The retry only re-requests while <paramref name="md5Hash"/> is still the
+        /// client's current preview and nothing is cached/pending for it; the per-md5 counter is bounded
+        /// by <see cref="ClipRequestMaxRetries"/> so a permanently missing audio file gives up instead
+        /// of spinning. The delay matches <see cref="RequestRetryIntervalMs"/> so the retry passes the
+        /// in-flight throttle of <see cref="RequestPreviewClip"/>.
+        /// </summary>
+        private void scheduleClipRequestRetry(string md5Hash, int previewTimeMs)
+        {
+            if (string.IsNullOrEmpty(md5Hash))
+                return;
+
+            int attempts = (clipRequestRetryCounts.TryGetValue(md5Hash, out int count) ? count : 0) + 1;
+            clipRequestRetryCounts[md5Hash] = attempts;
+
+            if (attempts > ClipRequestMaxRetries)
+            {
+                Logger.Log($"Peersu!: giving up on the preview clip for {md5Hash} after {ClipRequestMaxRetries} retries.", LoggingTarget.Network);
+                return;
+            }
+
+            session.ScheduleDelayed(() =>
+            {
+                if (session.IsHost || !session.IsCoopSessionActive)
+                    return;
+
+                // the selection moved on — a fresh request will be scheduled for the new map
+                if (!string.Equals(md5Hash, currentPreviewMd5, StringComparison.Ordinal))
+                    return;
+
+                string key = ClipKey(md5Hash);
+                if (clipCache.ContainsKey(key) || pendingClips.ContainsKey(key))
+                    return;
+
+                RequestPreviewClip(md5Hash, previewTimeMs);
+            }, ClipRequestRetryDelayMs);
         }
 
         private bool tryBeginTrackedRequest(Dictionary<string, long> inFlight, string md5Hash)

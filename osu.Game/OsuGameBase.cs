@@ -747,7 +747,7 @@ namespace osu.Game
                     }
                 }
 
-                state.StarRating = beatmap.StarRating >= 0 ? beatmap.StarRating : 0;
+                state.StarRating = resolvePeersuBaseStarRating(beatmap);
 
                 // Run 6 Part 3: the mod-adjusted rating for the current SelectedMods (host-computed via
                 // BeatmapDifficultyCache); -1 until computed or when no mods are active — the client
@@ -901,6 +901,90 @@ namespace osu.Game
         }
 
         #endregion
+
+        /// <summary>
+        /// Cached freshly-computed base (unmodded) star ratings for maps whose Realm value is not yet
+        /// populated (fresh imports carry -1), keyed by MD5. See <see cref="resolvePeersuBaseStarRating"/>.
+        /// </summary>
+        private readonly Dictionary<string, double> peersuBaseStarRatings = new Dictionary<string, double>();
+        private readonly HashSet<string> peersuBaseStarRatingsInFlight = new HashSet<string>();
+        private const int peersuBaseStarRatingCacheLimit = 256;
+
+        /// <summary>
+        /// Base (unmodded) star rating for <paramref name="beatmap"/> to stream to the peer. The Realm
+        /// value wins when populated; for fresh imports (Realm carries -1) the rating is computed via
+        /// the difficulty cache and cached per MD5 — until it lands the wire value is 0, which the peer
+        /// renders as "0*" on its header / mod menu instead of leaving it blank. Once the computation
+        /// completes the mirrored selection state is re-pushed (when the map is still the current
+        /// selection) so the peer picks up the real value without waiting for the next selection change.
+        /// </summary>
+        private double resolvePeersuBaseStarRating(BeatmapInfo beatmap)
+        {
+            if (beatmap.StarRating >= 0)
+                return beatmap.StarRating;
+
+            string md5 = beatmap.MD5Hash ?? string.Empty;
+
+            if (string.IsNullOrEmpty(md5))
+                return 0;
+
+            if (peersuBaseStarRatings.TryGetValue(md5, out double cached))
+                return cached;
+
+            requestPeersuBaseStarRating(beatmap, md5);
+
+            return 0;
+        }
+
+        private void requestPeersuBaseStarRating(BeatmapInfo beatmap, string md5)
+        {
+            if (!peersuBaseStarRatingsInFlight.Add(md5))
+                return;
+
+            Task<StarDifficulty?> computationTask;
+
+            try
+            {
+                computationTask = difficultyCache.GetDifficultyAsync(beatmap);
+            }
+            catch
+            {
+                // Synchronous failure (e.g. unknown ruleset) — drop the in-flight marker so a later
+                // attempt can retry instead of wedging this map's rating forever.
+                peersuBaseStarRatingsInFlight.Remove(md5);
+                return;
+            }
+
+            computationTask.ContinueWith(task =>
+            {
+                Schedule(() =>
+                {
+                    peersuBaseStarRatingsInFlight.Remove(md5);
+
+                    StarDifficulty? starDifficulty = task.IsCompletedSuccessfully ? task.GetResultSafely() : null;
+
+                    if (starDifficulty == null || starDifficulty.Value.Stars < 0)
+                        return;
+
+                    peersuBaseStarRatings[md5] = starDifficulty.Value.Stars;
+
+                    // Bounded cache — dictionary enumeration follows insertion order, so the first
+                    // key is the oldest entry.
+                    while (peersuBaseStarRatings.Count > peersuBaseStarRatingCacheLimit)
+                        peersuBaseStarRatings.Remove(peersuBaseStarRatings.Keys.First());
+
+                    // Re-push the mirrored selection only when this map is still the current one, so
+                    // the peer's header / mod menu picks up the computed rating without waiting for
+                    // the next selection change.
+                    var currentBeatmap = Beatmap.Value?.BeatmapInfo;
+
+                    if (currentBeatmap != null && (currentBeatmap.MD5Hash ?? string.Empty) == md5
+                        && peersuSession != null && peersuSession.State.Value == SteamSessionState.Connected
+                        && peersuSession.IsHost && !peersuApplyingRemoteState)
+                        onPeersuLocalSelectionChanged();
+                });
+            });
+        }
 
         /// <summary>
         /// Client side: a new selection arrived from the host. Apply it globally (beatmap + mods)

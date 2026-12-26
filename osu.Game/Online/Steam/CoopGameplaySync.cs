@@ -446,6 +446,22 @@ namespace osu.Game.Online.Steam
         private readonly SteamP2PSession session;
         private bool disposed;
 
+        /// <summary>
+        /// Grace period (ms) after the local player has reported round completion while the peer has not:
+        /// if the peer's completion still hasn't arrived, release the round locally so it can never stay
+        /// stuck active (the peer exited via a path that doesn't report completion, aborted before gameplay,
+        /// or its round was already inactive when it finished). The peer runs the same watchdog, so the
+        /// silent side self-heals too. The release is local-only — the peer keeps playing unaffected.
+        /// Settable so headless loopback tests can verify the release without waiting the full window.
+        /// </summary>
+        public double CompletionWatchdogGraceMs { get; set; } = 15000;
+
+        /// <summary>
+        /// Bumped whenever the round state is reset or released, so watchdog tasks scheduled for a previous
+        /// round can never fire against a new one.
+        /// </summary>
+        private int completionWatchdogGeneration;
+
         public CoopGameplaySync(SteamP2PSession session)
         {
             this.session = session ?? throw new ArgumentNullException(nameof(session));
@@ -515,7 +531,10 @@ namespace osu.Game.Online.Steam
             if (PeerPlayerCompleted)
                 deactivate();
             else
+            {
                 StateChanged?.Invoke();
+                scheduleCompletionGraceWatchdog();
+            }
 
             session.SendMessage(CoopProtocol.GameplayCompletePayload(outcome));
         }
@@ -747,6 +766,7 @@ namespace osu.Game.Online.Steam
 
         private void resetRoundState()
         {
+            completionWatchdogGeneration++;
             IsActive = true;
             LocalPlayerReady = false;
             PeerPlayerReady = false;
@@ -760,21 +780,49 @@ namespace osu.Game.Online.Steam
         /// <summary>
         /// Peersu!: aborts the round when gameplay never started on this side (the client received a
         /// start but can't enter gameplay — unowned map with no downloadable source, resolution failure,
-        /// or the user left song select while the background download was still pending). Clears
-        /// <see cref="IsActive"/> without notifying the peer — the peer releases its hold via its own
-        /// ready-timeout fallback. Idempotent; safe to call from any state.
+        /// or the user left song select while the background download was still pending). Notifies the
+        /// peer via the load-cancel broadcast so the peer's loader releases immediately instead of
+        /// waiting out the ready-timeout fallback and then holding an orphaned active round (which used
+        /// to leave the transfer-host button hidden forever on the peer). Idempotent; safe to call from
+        /// any state.
         /// </summary>
         public void AbortRound()
         {
             if (disposed || !IsActive)
                 return;
 
-            Logger.Log("Peersu!: round aborted before gameplay start — round state reset.");
+            Logger.Log("Peersu!: round aborted before gameplay start — notifying peer and resetting round state.");
+            BroadcastLoadCancel();
             deactivate();
+        }
+
+        /// <summary>
+        /// Schedules the completion grace watchdog for the current round: if the local player has reported
+        /// completion but the peer's completion never arrives within <see cref="CompletionWatchdogGraceMs"/>,
+        /// the round is released locally so it can never stay stuck active (which would hide the
+        /// transfer-host button and reject playback controls). The peer runs the same watchdog, so whichever
+        /// side goes silent self-heals; the release never notifies the peer (it may still be mid-map).
+        /// </summary>
+        private void scheduleCompletionGraceWatchdog()
+        {
+            int generation = ++completionWatchdogGeneration;
+
+            session.ScheduleDelayed(() =>
+            {
+                if (disposed || generation != completionWatchdogGeneration)
+                    return;
+
+                if (!IsActive || !LocalPlayerCompleted || PeerPlayerCompleted)
+                    return;
+
+                Logger.Log("Peersu!: peer completion never arrived after the local round finished — releasing the round locally (watchdog).");
+                deactivate();
+            }, CompletionWatchdogGraceMs);
         }
 
         private void deactivate()
         {
+            completionWatchdogGeneration++;
             IsActive = false;
             LocalPlayerReady = false;
             PeerPlayerReady = false;

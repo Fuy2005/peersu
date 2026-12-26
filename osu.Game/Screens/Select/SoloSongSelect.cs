@@ -619,7 +619,7 @@ namespace osu.Game.Screens.Select
             if (peersuClientSource != null)
                 return;
 
-            peersuClientSource = new CoopClientCarouselSource(Ruleset.Value);
+            peersuClientSource = new CoopClientCarouselSource(Ruleset.Value, peersuDifficultyCache);
             PeersuCarousel.EnablePeersuCoopClientMode(peersuClientSource);
 
             peersuSongSelectSync.PeerViewportReceived += onPeersuViewportReceived;
