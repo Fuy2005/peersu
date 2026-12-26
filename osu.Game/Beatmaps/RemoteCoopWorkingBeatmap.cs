@@ -21,8 +21,9 @@ namespace osu.Game.Beatmaps
     /// Peersu! 1:1 preview working beatmap for a host-selected map the client does not own locally.
     /// Background and preview audio come from two sources depending on the map's online status:
     /// <list type="bullet">
-    /// <item><description><c>OnlineID &gt; 0</c> — the osu! CDN cover (<c>assets.ppy.sh</c>, best variant
-    /// available) first, then — when no CDN cover resolves but the host owns the map — a relayed thumbnail
+    /// <item><description><c>OnlineID &gt; 0</c> — the relayed host background file first (1:1 framing with
+    /// the host's full-screen background), then — while in flight, or when the host cannot relay one —
+    /// the osu! CDN cover (<c>assets.ppy.sh</c>, best variant) and the relayed thumbnail
     /// (MSG_BEATMAP_THUMB_DATA).</description></item>
     /// <item><description><c>OnlineID &lt;= 0</c> (local-only on the host) — relayed thumbnail and relayed
     /// preview clip (MSG_BEATMAP_AUDIO_DATA) served by the host's <see cref="PeersuAssetRelay"/>.</description></item>
@@ -159,19 +160,11 @@ namespace osu.Game.Beatmaps
 
         public override Texture GetBackground()
         {
-            // 1. online CDN cover (online sets only) — no relay round-trip needed when the CDN has it.
-            if (beatmapSetOnlineID > 0)
-            {
-                foreach (string variant in cdnCoverVariants)
-                {
-                    var texture = tryLoadCdnCover(variant);
-
-                    if (texture != null)
-                        return texture;
-                }
-            }
-
-            // 2. relayed thumbnail (local-only maps, and CDN-missing fallback).
+            // 1. relayed thumbnail — the host's actual set background file (downscaled to 640 px JPEG),
+            // i.e. the very image the host frames full-screen. Preferring it keeps the framing 1:1 with
+            // the host: the square CDN cover would be crop-filled into heavy side over-zoom on a
+            // widescreen (the "over-zoomed remote background" report). The request is always fired,
+            // also for online sets, so the thumbnail arrives even when the CDN resolves.
             if (!string.IsNullOrEmpty(md5Hash) && relay != null)
             {
                 var thumbnail = relay.GetCachedThumbnail(md5Hash);
@@ -181,6 +174,19 @@ namespace osu.Game.Beatmaps
 
                 // ask the host for one (no-op when already cached, in-flight, or not a client).
                 relay.RequestThumbnail(md5Hash);
+            }
+
+            // 2. online CDN cover (online sets only) — shown while the thumbnail is in flight, and as
+            // the fallback when the host cannot relay one (set missing host-side).
+            if (beatmapSetOnlineID > 0)
+            {
+                foreach (string variant in cdnCoverVariants)
+                {
+                    var texture = tryLoadCdnCover(variant);
+
+                    if (texture != null)
+                        return texture;
+                }
             }
 
             return null;

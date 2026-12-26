@@ -12,6 +12,7 @@ using osu.Framework.Graphics.Containers;
 using osu.Framework.Graphics.Primitives;
 using osu.Framework.Graphics.Shapes;
 using osu.Framework.Graphics.Sprites;
+using osu.Framework.Graphics.Textures;
 using osu.Game.Beatmaps;
 using osu.Game.Overlays;
 using osuTK;
@@ -216,9 +217,40 @@ namespace osu.Game.Screens.Select
             }
 
             [BackgroundDependencyLoader]
-            private void load()
+            private void load(LargeTextureStore textures)
             {
-                Texture = working.GetPanelBackground();
+                Texture = working.GetPanelBackground() ?? getCdnCover(textures);
+            }
+
+            /// <summary>
+            /// Peersu!: owned sets without a background file resolved a null panel background and showed
+            /// as blank gradient cards (the "GHOST" owned-map report). Fall back to the online CDN cover
+            /// (same best-variant order as <see cref="RemoteCoopWorkingBeatmap"/>) so the card shows art.
+            /// Local-only sets (OnlineID &lt;= 0) have no cover source and keep the gradient.
+            /// </summary>
+            private Texture? getCdnCover(LargeTextureStore textures)
+            {
+                int onlineID = working.BeatmapInfo?.BeatmapSet?.OnlineID ?? -1;
+
+                if (onlineID <= 0)
+                    return null;
+
+                foreach (string variant in new[] { "raw.jpg", "cover@2x.jpg", "cover.jpg" })
+                {
+                    try
+                    {
+                        var texture = textures.Get($"https://assets.ppy.sh/beatmaps/{onlineID}/covers/{variant}");
+
+                        if (texture != null)
+                            return texture;
+                    }
+                    catch
+                    {
+                        // CDN miss / offline — try the next variant.
+                    }
+                }
+
+                return null;
             }
         }
     }

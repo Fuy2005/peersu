@@ -740,6 +740,11 @@ namespace osu.Game.Screens.Select
 
             peersuViewportStreaming = true;
             FilterControl.CriteriaChanged += onPeersuFilterCriteriaChanged;
+            // Run 6 Part 3: mod toggles change the streamed card ratings — re-push the viewport so the
+            // mirror recomputes (and shows) the adjusted values.
+            Mods.BindValueChanged(onPeersuModsChanged);
+            if (game != null)
+                game.PeersuAdjustedStarRatingUpdated += onPeersuAdjustedStarRatingUpdated;
             peersuViewportDirty = true;
         }
 
@@ -750,7 +755,17 @@ namespace osu.Game.Screens.Select
 
             peersuViewportStreaming = false;
             FilterControl.CriteriaChanged -= onPeersuFilterCriteriaChanged;
+            // NOTE: Mods.BindValueChanged has no unregistration in this framework version — safe here
+            // because OsuScreen.Mods is a per-screen bindable disposed together with this screen.
+            if (game != null)
+                game.PeersuAdjustedStarRatingUpdated -= onPeersuAdjustedStarRatingUpdated;
         }
+
+        private void onPeersuModsChanged(ValueChangedEvent<IReadOnlyList<Mod>> value)
+            => peersuViewportDirty = true;
+
+        private void onPeersuAdjustedStarRatingUpdated()
+            => peersuViewportDirty = true;
 
         protected override void Update()
         {
@@ -1005,6 +1020,10 @@ namespace osu.Game.Screens.Select
                 Mapper = metadata?.Author?.Username ?? string.Empty,
                 DifficultyName = beatmap.DifficultyName ?? string.Empty,
                 StarRating = resolvePeersuCardStarRating(beatmap),
+                // Run 6 Part 3: host-computed rating under the current SelectedMods (-1 until computed
+                // or when no mods are active) — the mirror shows this on cards instead of the static
+                // base value, so mod toggles update every visible card on both sides.
+                ModAdjustedStarRating = game?.getPeersuAdjustedStarRating(beatmap) ?? -1,
                 CircleSize = difficulty?.CircleSize ?? 0,
                 ApproachRate = difficulty?.ApproachRate ?? 0,
                 OverallDifficulty = difficulty?.OverallDifficulty ?? 0,

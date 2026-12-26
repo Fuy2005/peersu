@@ -159,6 +159,7 @@ namespace osu.Game.Screens.Select
                   .Append(card.DifficultyName).Append(':')
                   .Append(card.ContentTop.ToString(invariant)).Append(':')
                   .Append(card.StarRating.ToString(invariant)).Append(':')
+                  .Append(card.ModAdjustedStarRating.ToString(invariant)).Append(':')
                   .Append(card.CircleSize.ToString(invariant)).Append(':')
                   .Append(card.ApproachRate.ToString(invariant)).Append(':')
                   .Append(card.OverallDifficulty.ToString(invariant)).Append(':')
@@ -194,9 +195,12 @@ namespace osu.Game.Screens.Select
             {
                 // The host may compute star ratings for cards whose Realm value is not yet populated
                 // (fresh imports carry -1) and re-push the viewport once done — refresh the cached
-                // instance so panels pick up the new value on the next rebuild.
-                if (cached.StarRating != card.StarRating)
-                    cached.StarRating = card.StarRating;
+                // instance so panels pick up the new value on the next rebuild. Run 6 Part 3: prefer
+                // the mod-adjusted rating when present so mod toggles update every visible card.
+                double effectiveRating = card.ModAdjustedStarRating >= 0 ? card.ModAdjustedStarRating : card.StarRating;
+
+                if (cached.StarRating != effectiveRating)
+                    cached.StarRating = effectiveRating;
 
                 return cached;
             }
@@ -215,7 +219,9 @@ namespace osu.Game.Screens.Select
             {
                 OnlineID = card.BeatmapOnlineId,
                 DifficultyName = card.DifficultyName ?? string.Empty,
-                StarRating = card.StarRating,
+                // Run 6 Part 3: prefer the host-computed mod-adjusted rating (falls back to the base
+                // value) so mirrored cards track the host's mod selection live.
+                StarRating = card.ModAdjustedStarRating >= 0 ? card.ModAdjustedStarRating : card.StarRating,
                 BPM = card.Bpm,
                 // BeatmapInfo.Length is stored in milliseconds; the wire format carries seconds.
                 Length = card.LengthSeconds * 1000.0,
