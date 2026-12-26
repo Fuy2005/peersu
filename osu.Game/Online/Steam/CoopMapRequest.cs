@@ -22,13 +22,15 @@ namespace osu.Game.Online.Steam
         public float StarRating { get; set; }
 
         /// <summary>
-        /// The requester's currently-selected mod types (mod enum values), applied on the peer for that
-        /// round once the request is accepted.
+        /// The requester's currently-selected mods, carried as their acronyms (e.g. "HD", "DT"). Acronyms
+        /// are osu!'s stable online mod identifier (see <see cref="osu.Game.Online.API.APIMod"/>) and let the
+        /// recipient both display and reconstruct the exact mods on accept.
         /// </summary>
-        public List<int> ModTypes { get; set; } = new List<int>();
+        public List<string> ModTypes { get; set; } = new List<string>();
 
         public string Title { get; set; } = string.Empty;
         public string Artist { get; set; } = string.Empty;
+        public string DifficultyName { get; set; } = string.Empty;
     }
 
     /// <summary>
@@ -41,7 +43,7 @@ namespace osu.Game.Online.Steam
         /// <summary>
         /// Map request: sender -> recipient. Sent reliably when a player selects a beatmap in Free mode.
         /// Wire format: <c>[id][int beatmapId][int setOrderId][long durationMs][float starRating]
-        /// [byte modCount][int modType]*[string title][string artist]</c>.
+        /// [byte modCount][string modAcronym]*[string title][string artist][string difficultyName]</c>.
         /// </summary>
         public const byte MSG_MAP_REQUEST = 0x1D;
 
@@ -71,13 +73,14 @@ namespace osu.Game.Online.Steam
             w.Write(info.DurationMs);
             w.Write(info.StarRating);
 
-            var mods = info.ModTypes ?? new List<int>();
+            var mods = info.ModTypes ?? new List<string>();
             w.Write((byte)Math.Min(mods.Count, byte.MaxValue));
             foreach (var mod in mods)
                 w.Write(mod);
 
             w.Write(info.Title ?? string.Empty);
             w.Write(info.Artist ?? string.Empty);
+            w.Write(info.DifficultyName ?? string.Empty);
 
             w.Flush();
             return ms.ToArray();
@@ -105,10 +108,11 @@ namespace osu.Game.Online.Steam
 
                 int modCount = r.ReadByte();
                 for (int i = 0; i < modCount; i++)
-                    parsed.ModTypes.Add(r.ReadInt32());
+                    parsed.ModTypes.Add(r.ReadString());
 
                 parsed.Title = r.ReadString();
                 parsed.Artist = r.ReadString();
+                parsed.DifficultyName = r.ReadString();
 
                 info = parsed;
                 return true;

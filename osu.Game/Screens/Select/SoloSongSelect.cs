@@ -121,6 +121,19 @@ namespace osu.Game.Screens.Select
 
             if (playerLoader != null) return;
 
+            // Peersu! (GOALS.md Part 2): in a Free-mode co-op session a local play attempt first asks the
+            // peer to join the selected map and defers the actual start until they accept (OsuGame calls
+            // StartPeersuRequestedRound on MapRequestAccepted). Peer-driven starts (bypass flag) and any
+            // Mirrored session fall through to the normal start below.
+            if (peersuSession?.IsCoopSessionActive == true
+                && peersuSession.LocalSongSelectMode.Value == CoopSongSelectMode.Free
+                && peersuSession.PeerSongSelectMode.Value == CoopSongSelectMode.Free
+                && !peersuStartBypassInputLock)
+            {
+                sendPeersuMapRequest();
+                return;
+            }
+
             // Peersu!: the host selected a map this client does not own — it is only mirrored online
             // (preview audio + cover). Gameplay cannot run against the empty preview beatmap, so first
             // re-check the local library (the map may have been installed/imported since the preview was
@@ -451,6 +464,84 @@ namespace osu.Game.Screens.Select
 
         private bool peersuAutoStarted;
 
+        /// <summary>
+        /// Peersu! (GOALS.md Part 2): the peer accepted our Free-mode map request — this side now owns the
+        /// round. Re-runs the deferred local start: it flushes the selection, announces the round (the
+        /// session's map-request start authority grants the broadcast even to a non-host requester) and
+        /// enters gameplay exactly as a normal local start would.
+        /// </summary>
+        public void StartPeersuRequestedRound()
+        {
+            peersuStartBypassInputLock = true;
+
+            try
+            {
+                OnStart();
+            }
+            finally
+            {
+                peersuStartBypassInputLock = false;
+            }
+        }
+
+        /// <summary>
+        /// Peersu! (GOALS.md Part 2): adopts the requester's mod selection after accepting their Free-mode
+        /// map request. The recipient's personal selection is backed up first and restored on gameplay
+        /// exit (see <see cref="revertMods"/>); unknown acronyms are skipped and incompatible combinations
+        /// are trimmed so gameplay never starts with a set the ruleset would reject.
+        /// </summary>
+        public void ApplyPeersuRequestedMods(IReadOnlyList<string> modAcronyms)
+        {
+            peersuPersonalModsBackup ??= Mods.Value.ToArray();
+
+            var ruleset = Ruleset.Value.CreateInstance();
+            var mods = new List<Mod>();
+
+            foreach (var acronym in modAcronyms)
+            {
+                var mod = ruleset.CreateModFromAcronym(acronym);
+
+                if (mod == null)
+                    continue;
+
+                var candidate = mods.Append(mod).ToArray();
+
+                if (!ModUtils.CheckCompatibleSet(candidate, out var incompatible))
+                    candidate = candidate.Except(incompatible).ToArray();
+
+                mods = candidate.ToList();
+            }
+
+            Mods.Value = mods;
+        }
+
+        // Peersu! (GOALS.md Part 2): builds the Free-mode map request from the current selection + mods and
+        // sends it to the peer. Best-effort — when the single-active-request lock refuses it (one already
+        // pending) the caller still defers the start rather than launching a solo round.
+        private void sendPeersuMapRequest()
+        {
+            var beatmap = Beatmap.Value?.BeatmapInfo;
+
+            if (beatmap == null)
+                return;
+
+            peersuSession.SendMapRequest(new CoopMapRequestInfo
+            {
+                BeatmapId = beatmap.OnlineID,
+                SetOrderId = beatmap.BeatmapSet?.OnlineID ?? 0,
+                DurationMs = (long)beatmap.Length,
+                StarRating = (float)beatmap.StarRating,
+                ModTypes = Mods.Value.Select(m => m.Acronym).ToList(),
+                Title = beatmap.Metadata?.Title ?? string.Empty,
+                Artist = beatmap.Metadata?.Artist ?? string.Empty,
+                DifficultyName = beatmap.DifficultyName ?? string.Empty,
+            });
+        }
+
+        // Peersu! (GOALS.md Part 2): the recipient's personal mod selection, backed up when the requester's
+        // mods are adopted on Accept and restored by revertMods() when gameplay ends.
+        private Mod[]? peersuPersonalModsBackup;
+
         // Peersu!: client input lock (GOALS.md Part 4) bypass. Set only around OnStart() calls that are
         // driven by the host (host start packet, auto-start on entering, post-import resolution) so those
         // pass through the OnStart() guard above; local start attempts leave it false and are swallowed.
@@ -590,7 +681,11 @@ namespace osu.Game.Screens.Select
         {
             if (playerLoader == null) return;
 
-            Mods.Value = modsAtGameplayStart;
+            // Peersu! (GOALS.md Part 2): when this side accepted a Free-mode map request the requester's
+            // mods were adopted over the personal selection — restore the personal set instead.
+            Mods.Value = peersuPersonalModsBackup ?? modsAtGameplayStart;
+            peersuPersonalModsBackup = null;
+
             playerLoader = null;
         }
 

@@ -144,6 +144,14 @@ namespace osu.Game.Online.Steam
 
         private bool mapRequestActive;
 
+        /// <summary>
+        /// GOALS.md Part 2: true while this side holds an accepted (or unanswered) outgoing Free-mode map
+        /// request. Only grants round-start authority inside the both-Free branch of
+        /// <see cref="CanBroadcastGameplayStart"/>, so a client requester can pull the peer along once its
+        /// request is accepted. Cleared on cancel, deny, and every mode/session reset.
+        /// </summary>
+        private bool mapRequestStartAuthority;
+
         /// <summary>Raised on the update thread when the peer requests a map (GOALS.md Part 2); the receiver shows the overlay.</summary>
         public event Action<CoopMapRequestInfo> MapRequestReceived;
 
@@ -155,6 +163,12 @@ namespace osu.Game.Online.Steam
 
         /// <summary>Raised on the update thread when the peer denied this side's request; the sender's toast shows ✕.</summary>
         public event Action MapRequestDenied;
+
+        /// <summary>Raised on the update thread when this side sends a map request (GOALS.md Part 2); the sender's toast shows "sent".</summary>
+        public event Action MapRequestSent;
+
+        /// <summary>Raised on the update thread when this side answers a received map request (GOALS.md Part 2); carries the accept flag so the recipient side can apply the requester's mods on accept.</summary>
+        public event Action<bool> MapRequestResponded;
 
         /// <summary>
         /// Smoothed round-trip time to the peer in milliseconds (EMA of ping/pong probes), 0 until
@@ -787,7 +801,8 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public bool CanBroadcastGameplayStart => IsCoopSessionActive
                                                  && (PeerSongSelectMode.Value == CoopSongSelectMode.Mirrored
-                                                     || (LocalSongSelectMode.Value == CoopSongSelectMode.Free && PeerSongSelectMode.Value == CoopSongSelectMode.Free && isHost));
+                                                     || (LocalSongSelectMode.Value == CoopSongSelectMode.Free && PeerSongSelectMode.Value == CoopSongSelectMode.Free
+                                                         && (isHost || mapRequestStartAuthority)));
 
         /// <summary>
         /// Whether local song-select input is locked because this player is mirroring the peer's song
@@ -868,7 +883,9 @@ namespace osu.Game.Online.Steam
                 return false;
 
             mapRequestActive = true;
+            mapRequestStartAuthority = true;
             SendMessage(CoopProtocol.MapRequestPayload(info), SendType.Reliable);
+            MapRequestSent?.Invoke();
             return true;
         }
 
@@ -881,6 +898,7 @@ namespace osu.Game.Online.Steam
                 return;
 
             mapRequestActive = false;
+            mapRequestStartAuthority = false;
             SendMessage(CoopProtocol.MapRequestCancelPayload(), SendType.Reliable);
         }
 
@@ -896,6 +914,8 @@ namespace osu.Game.Online.Steam
 
             mapRequestActive = false;
             SendMessage(accept ? CoopProtocol.MapRequestAcceptPayload() : CoopProtocol.MapRequestDenyPayload(), SendType.Reliable);
+            // GOALS.md Part 2: OsuGame subscribes to apply the requester's mods locally on accept.
+            MapRequestResponded?.Invoke(accept);
         }
 
         /// <summary>
@@ -907,8 +927,9 @@ namespace osu.Game.Online.Steam
         {
             LocalSongSelectMode.Value = CoopSongSelectMode.Free;
             PeerSongSelectMode.Value = CoopSongSelectMode.Free;
-            // GOALS.md Part 2: a dropped/left peer must never leave this side stuck holding a map-request lock.
+            // GOALS.md Part 2: a dropped/left peer must never leave this side stuck holding a map-request lock or stale round authority.
             mapRequestActive = false;
+            mapRequestStartAuthority = false;
         }
 
         /// <summary>
@@ -1297,8 +1318,9 @@ namespace osu.Game.Online.Steam
 
             if (CoopProtocol.TryParseMapRequestDeny(buffer))
             {
-                // GOALS.md Part 2: peer denied our request — free the lock.
+                // GOALS.md Part 2: peer denied our request — free the lock and drop round authority.
                 mapRequestActive = false;
+                mapRequestStartAuthority = false;
                 MapRequestDenied?.Invoke();
                 return;
             }

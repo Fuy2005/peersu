@@ -24,6 +24,7 @@ All verified by compiler/reflection/framework source — keep working around the
 - Inside `Container` subclasses, bare `FadeIn(...)`/`FadeOut(...)` fail CS0103 — qualify as `this.FadeIn(...)`; bare `Schedule(action, ms)` resolves to the `Action<int>` overload (CS1593) — use `Scheduler.AddDelayed(action, ms)` instead.
 - Preview track hot-swap ordering: `MusicController.ReloadCurrentTrack()` calls `WorkingBeatmap.LoadTrack()` which REPLACES the `Track` instance — set `Track.RestartPoint` AFTER the reload, never before (the pre-reload value lands on the discarded track and the new clip silently plays from 0). A fresh `Track` has length 0 until loaded; force materialisation with `track.Seek(track.CurrentTime)` before reading `Length`/clamping (same trick as `WorkingBeatmap.PrepareTrackForPreview`).
 - osu!framework's `[Resolved]` attribute (like any attribute carrying a named constructor argument) uses C# **named-argument colon syntax** — `[Resolved(canBeNull: true)]`. The equals form `[Resolved(canBeNull = true)]` fails CS0246 "'canBeNull' could not be resolved" (`=` is only valid in object initializers, never in attribute arguments).
+- `RulesetInfo` has NO `CreateModFromAcronym` — the method lives on the `Ruleset` **instance** (`Ruleset.Value.CreateInstance()` first; the lookup is `OrdinalIgnoreCase` and returns null for unknown acronyms). `BeatmapInfo.Length` is a **double in milliseconds** (cast explicitly when assigning to `long` fields).
 
 ## Steamworks (FacePunch)
 - `Steamworks.Data.Lobby` and `Connection` are **structs**: no null checks — use a `hasLobby` bool + `default`. `SteamId` lives in `Steamworks` (not `Steamworks.Data`); compare via `.Id.Value`.
@@ -38,6 +39,7 @@ All verified by compiler/reflection/framework source — keep working around the
 - Banned by analyzers: `Task.Result` (RS0030) and `ValueType.Equals(object)` — use event/task-continuation + `Schedule()` patterns instead.
 - SDK 10.0.405 Roslyn (compiler 5.9.0-1.26570.119) intermittently reports bogus CS0103 "name does not exist" for identifiers that resolve fine everywhere else (seen on `PeersuSongsFolder.FolderPath` inline in a `Path.Combine` inside a ternary, and a `PeersuBeatmapDownloader` property passed to `Cache<T>()`; both fixed by fully/`this.`-qualifying). Workaround: hoist to a local — don't fight the binder.
 - New files use `#nullable disable` to match codebase convention (avoids CS86xx noise).
+- `OsuGame.cs` is NOT in a nullable-annotations context: a `?` on a field/parameter there trips warning CS8632 ("annotation ... only be used in code within a '#nullable' annotations context") — use a bare reference (`CoopMapRequestInfo peersuPendingMapRequest;`); `SoloSongSelect.cs` IS nullable-aware, so `?` is fine there.
 - NUnit test classes without `#nullable disable`: fields assigned in `[SetUp]` trigger CS8618 ("must contain a non-null value when exiting constructor") — declare them with `= null!` initializers instead.
 - PowerShell 5.1 `Get-Content` defaults to ANSI — file rewrites need explicit `-Encoding UTF8` / `[System.IO.File]::WriteAllLines` (no BOM).
 

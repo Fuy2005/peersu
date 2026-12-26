@@ -658,6 +658,42 @@ namespace osu.Game
             });
         }
 
+        // Peersu! (GOALS.md Part 2): the recipient remembers the incoming Free-mode map request so the
+        // requester's mods can be adopted on Accept (see onPeersuMapRequestResponded).
+        private CoopMapRequestInfo peersuPendingMapRequest;
+
+        private void onPeersuMapRequestReceived(CoopMapRequestInfo info)
+        {
+            peersuPendingMapRequest = info;
+        }
+
+        private void onPeersuMapRequestResponded(bool accept)
+        {
+            var info = peersuPendingMapRequest;
+            peersuPendingMapRequest = null;
+
+            if (!accept || info == null)
+                return;
+
+            // the recipient adopts the requester's mod selection for the round; SoloSongSelect backs up
+            // the personal selection and restores it when gameplay ends.
+            if (ScreenStack.CurrentScreen is SoloSongSelect songSelect)
+                songSelect.ApplyPeersuRequestedMods(info.ModTypes);
+        }
+
+        /// <summary>
+        /// Peersu! (GOALS.md Part 2): the peer accepted our Free-mode map request — this side now owns the
+        /// round. Re-runs the deferred local start, which announces the round under the session's
+        /// map-request start authority. If song select is no longer current the deferred start lapses.
+        /// </summary>
+        private void onPeersuMapRequestAccepted()
+        {
+            if (ScreenStack.CurrentScreen is SoloSongSelect songSelect)
+                songSelect.StartPeersuRequestedRound();
+            else
+                Logger.Log($"Peersu!: map request accepted but {ScreenStack.CurrentScreen?.GetType().Name ?? "no screen"} is current — deferred start dropped.", level: LogLevel.Important);
+        }
+
         public void CopyToClipboard(string value) => waitForReady(() => onScreenDisplay, _ =>
         {
             Dependencies.Get<Clipboard>().SetText(value);
@@ -1335,9 +1371,29 @@ namespace osu.Game
                 Margin = new MarginPadding(10),
             }, topMostOverlayContent.Add);
 
+            // Peersu! (GOALS.md Part 2): free-mode map-request UI — the sender's status toast
+            // (bottom-right) and the recipient's Accept/Deny prompt (centre). Both self-hide while
+            // no request is in flight.
+            loadComponentSingleFile(new CoopMapRequestToast(PeersuSession)
+            {
+                Anchor = Anchor.TopRight,
+                Origin = Anchor.TopRight,
+                Margin = new MarginPadding(10),
+            }, topMostOverlayContent.Add);
+
+            loadComponentSingleFile(new CoopMapRequestOverlay(PeersuSession), topMostOverlayContent.Add);
+
             // Peersu! M8b: client-side auto-start — when the host begins a round, navigate to song
             // select (if needed) and start the globally-synced beatmap.
             PeersuGameplaySync.GameplayStartReceived += onPeersuGameplayStartRequested;
+
+            // Peersu! (GOALS.md Part 2): Free-mode map-request resolution — the recipient adopts the
+            // requester's mods on Accept; the requester re-runs its deferred start once the peer accepts.
+            PeersuSession.MapRequestReceived += onPeersuMapRequestReceived;
+            PeersuSession.MapRequestResponded += onPeersuMapRequestResponded;
+            PeersuSession.MapRequestAccepted += onPeersuMapRequestAccepted;
+            PeersuSession.MapRequestCancelled += () => peersuPendingMapRequest = null;
+            PeersuSession.MapRequestDenied += () => peersuPendingMapRequest = null;
 
             // Peersu! (Run 4 Part 1): when the peer cancels its own pre-gameplay loader, surface a
             // brief notice (the loader exit / round reset is handled by PlayerLoader + CoopGameplaySync).

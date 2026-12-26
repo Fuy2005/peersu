@@ -187,9 +187,10 @@ namespace osu.Game.Tests.Online.Steam
                 SetOrderId = 7654321,
                 DurationMs = 123456,
                 StarRating = 5.43f,
-                ModTypes = { 1, 2, 3 },
+                ModTypes = { "HD", "DT", "NM" },
                 Title = "Test Map",
                 Artist = "Test Artist",
+                DifficultyName = "Insane",
             };
 
             CoopMapRequestInfo? receivedInfo = null;
@@ -216,6 +217,7 @@ namespace osu.Game.Tests.Online.Steam
             Assert.That(receivedInfo.ModTypes, Is.EqualTo(request.ModTypes));
             Assert.That(receivedInfo.Title, Is.EqualTo(request.Title));
             Assert.That(receivedInfo.Artist, Is.EqualTo(request.Artist));
+            Assert.That(receivedInfo.DifficultyName, Is.EqualTo(request.DifficultyName));
             Assert.That(clientSession.MapRequestActive, Is.True, "receiver holds the lock while deciding");
 
             // single-active-request lock: neither side may stack a second request while one is in flight.
@@ -261,6 +263,67 @@ namespace osu.Game.Tests.Online.Steam
             Assert.That(denyNotified, Is.False, "cancel must not raise deny");
             Assert.That(hostSession.MapRequestActive, Is.False);
             Assert.That(clientSession.MapRequestActive, Is.False);
+        }
+
+        /// <summary>
+        /// GOALS.md Part 2: a non-host requester gains gameplay-start authority while its Free-mode map
+        /// request is live (so it can announce the round once the peer accepts); deny and cancel drop it
+        /// again. The responder side observes <see cref="SteamP2PSession.MapRequestResponded"/> for its
+        /// local mod adoption.
+        /// </summary>
+        [Test]
+        public void Test_MapRequestGrantsNonHostRequesterBroadcastAuthority()
+        {
+            var request = new CoopMapRequestInfo
+            {
+                BeatmapId = 42,
+                Title = "Client Map",
+            };
+
+            // both sides start Free: only the host may announce a round.
+            Assert.That(clientSession.CanBroadcastGameplayStart, Is.False);
+
+            CoopMapRequestInfo? receivedInfo = null;
+            bool? respondAccepted = null;
+            hostSession.MapRequestReceived += info => receivedInfo = info;
+            hostSession.MapRequestResponded += accept => respondAccepted = accept;
+
+            // --- accept path: authority is granted and persists through the accept ---
+            Assert.That(clientSession.SendMapRequest(request), Is.True);
+            PumpUntil(() => receivedInfo != null);
+
+            Assert.That(clientSession.CanBroadcastGameplayStart, Is.True, "live request grants the non-host requester round authority");
+
+            hostSession.RespondToMapRequest(accept: true);
+            PumpUntil(() => respondAccepted == true && !clientSession.MapRequestActive);
+
+            Assert.That(respondAccepted, Is.EqualTo(true), "responder observes its own answer");
+            Assert.That(clientSession.CanBroadcastGameplayStart, Is.True, "accept keeps the requester's round authority for the announcement");
+            Assert.That(hostSession.MapRequestActive, Is.False);
+            Assert.That(clientSession.MapRequestActive, Is.False);
+
+            // --- deny path: authority is dropped ---
+            receivedInfo = null;
+            respondAccepted = null;
+
+            Assert.That(clientSession.SendMapRequest(request), Is.True);
+            PumpUntil(() => receivedInfo != null);
+
+            hostSession.RespondToMapRequest(accept: false);
+            PumpUntil(() => respondAccepted == false && !clientSession.CanBroadcastGameplayStart);
+
+            Assert.That(respondAccepted, Is.EqualTo(false));
+            Assert.That(clientSession.CanBroadcastGameplayStart, Is.False, "deny drops the requester's round authority");
+
+            // --- cancel path: authority is dropped ---
+            receivedInfo = null;
+
+            Assert.That(clientSession.SendMapRequest(request), Is.True);
+            PumpUntil(() => receivedInfo != null);
+            Assert.That(clientSession.CanBroadcastGameplayStart, Is.True);
+
+            clientSession.CancelMapRequest();
+            Assert.That(clientSession.CanBroadcastGameplayStart, Is.False, "cancel drops the requester's round authority");
         }
 
         /// <summary>
