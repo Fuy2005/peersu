@@ -22,6 +22,8 @@ namespace osu.Game.Tests.Online.Steam
     ///       (12,288) payload bytes and at most <see cref="CoopProtocol.MAX_TRANSPORT_FRAGMENT_COUNT"/>
     ///       frames per transfer, so the paced reassembly drain can never overflow,</item>
     /// <item>stale-transfer purge on map change (GOALS.md Run 7 Part 3 bug 1 regression),</item>
+    /// <item>background thumbnail relay request/response flow with failure retry and bulk
+    /// (fragmented) thumbnail delivery (mirrored background over-zoom regression),</item>
     /// <item>round lifecycle transitions including restart-after-deactivation reactivation
     ///       (GOALS.md Run 7 Part 3 bug 2 regression),</item>
     /// <item>orphaned-round prevention: pre-gameplay abort notification and completion-watchdog
@@ -189,6 +191,75 @@ namespace osu.Game.Tests.Online.Steam
 
             Assert.That(clientReceived.Any(m => m.SequenceEqual(original)), Is.False,
                 "a purged stale transfer completed anyway");
+        }
+
+        /// <summary>
+        /// Background thumbnail relay regression (mirrored background over-zoom): the thumbnail
+        /// request/response flow (0x13/0x14) must round-trip over the loopback channel, including the
+        /// failure → re-request → success retry pattern the relay uses when the host cannot serve a
+        /// thumbnail, and a thumbnail payload larger than the 12,288-byte single-message cap must be
+        /// delivered as a reassembled bulk transfer (the client's cover-fallback zoom bug traced back
+        /// to the host failing every thumbnail request).
+        /// </summary>
+        [Test]
+        public void Test_ThumbnailRequestRoundTripWithFailureRetryAndBulkResponse()
+        {
+            string md5Hash = "thumbmd5thumbmd5thumbmd5thumbmd5";
+            byte[] request = CoopProtocol.BeatmapThumbRequestPayload(md5Hash);
+
+            var hostReceived = new List<byte[]>();
+            var clientReceived = new List<byte[]>();
+            hostSession.MessageReceived += hostReceived.Add;
+            clientSession.MessageReceived += clientReceived.Add;
+
+            // client requests the thumbnail — the host parses the request back to the same md5.
+            Assert.That(clientSession.SendMessage(request), Is.True);
+            PumpUntil(() => hostReceived.Any(m => CoopProtocol.TryParseBeatmapThumbRequest(m, out string md5) && md5 == md5Hash));
+
+            Assert.That(hostReceived.Any(m => CoopProtocol.TryParseBeatmapThumbRequest(m, out string md5) && md5 == md5Hash), Is.True,
+                "the thumbnail request never reached the host");
+
+            // host cannot serve it (e.g. background file missing) — the failure marker must reach the
+            // client so the relay schedules a bounded retry instead of staying on the cover fallback.
+            byte[] failure = CoopProtocol.BeatmapThumbDataPayload(md5Hash, false, Array.Empty<byte>());
+            Assert.That(hostSession.SendMessage(failure), Is.True);
+            PumpUntil(() => clientReceived.Any(m => CoopProtocol.TryParseBeatmapThumbData(m, out _, out bool ok, out _) && !ok));
+
+            Assert.That(clientReceived.Any(m => CoopProtocol.TryParseBeatmapThumbData(m, out _, out bool ok, out _) && !ok), Is.True,
+                "the thumbnail failure marker never reached the client");
+
+            // retry: the client re-requests the same md5 — the host receives the request a second time.
+            Assert.That(clientSession.SendMessage(request), Is.True);
+            PumpUntil(() => hostReceived.Count(m => CoopProtocol.TryParseBeatmapThumbRequest(m, out _)) == 2);
+
+            Assert.That(hostReceived.Count(m => CoopProtocol.TryParseBeatmapThumbRequest(m, out _)), Is.EqualTo(2),
+                "the retried thumbnail request never reached the host");
+
+            // success: a thumbnail larger than the single-message cap must be delivered as a
+            // reassembled bulk transfer and parse back to the exact jpeg bytes.
+            byte[] jpeg = MakeDeterministicData(30000);
+            byte[] success = CoopProtocol.BeatmapThumbDataPayload(md5Hash, true, jpeg);
+
+            long transferId = 99;
+            var frames = BuildFragmentFrames(success, transferId);
+
+            Assert.That(frames.Count, Is.GreaterThan(1), "a 30 KB thumbnail must exercise transport fragmentation");
+
+            foreach (byte[] frame in frames)
+                Assert.That(hostSession.SendMessage(frame), Is.True);
+
+            PumpUntil(() => clientReceived.Any(m => m.SequenceEqual(success)));
+
+            Assert.That(clientReceived.Any(m => m.SequenceEqual(success)), Is.True,
+                "the fragmented thumbnail transfer never reassembled into the original message");
+
+            Assert.That(clientReceived.Any(m => CoopProtocol.TryParseBeatmapThumbData(m, out string okMd5, out bool ok, out byte[] okJpeg)
+                                             && ok && okMd5 == md5Hash && okJpeg.SequenceEqual(jpeg)), Is.True,
+                "the reassembled thumbnail payload did not parse back to the original bytes");
+
+            // fragment envelopes must never leak to consumers — only whole messages are dispatched.
+            Assert.That(clientReceived.Any(m => m.Length > 0 && m[0] == CoopProtocol.MSG_TRANSPORT_FRAGMENT), Is.False,
+                "a raw fragment frame was dispatched to a consumer");
         }
 
         /// <summary>

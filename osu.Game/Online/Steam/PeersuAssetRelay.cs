@@ -71,17 +71,18 @@ namespace osu.Game.Online.Steam
         private const long RequestRetryIntervalMs = 5000;
 
         /// <summary>
-        /// Delay between preview-clip request retries. Must be ≥ <see cref="RequestRetryIntervalMs"/> so
-        /// the retry passes the in-flight throttle of <see cref="RequestPreviewClip"/>.
+        /// Delay between asset (preview-clip / background-thumbnail) request retries. Must be ≥
+        /// <see cref="RequestRetryIntervalMs"/> so a retry passes the in-flight throttle of
+        /// <see cref="RequestPreviewClip"/> / <see cref="RequestThumbnail"/>.
         /// </summary>
-        private const int ClipRequestRetryDelayMs = 5000;
+        private const int AssetRequestRetryDelayMs = 5000;
 
         /// <summary>
-        /// Maximum retries for a failed preview-clip request (send failure or host-reported extraction
-        /// failure). Transient relay hiccups recover; a permanently missing audio file gives up after
-        /// this many attempts instead of spinning forever.
+        /// Maximum retries for a failed asset request (send failure or host-reported failure).
+        /// Transient relay hiccups recover; a permanently missing file gives up after this many
+        /// attempts instead of spinning forever.
         /// </summary>
-        private const int ClipRequestMaxRetries = 3;
+        private const int AssetRequestMaxRetries = 3;
 
         private readonly SteamP2PSession session;
         private readonly BeatmapManager beatmaps;
@@ -95,8 +96,11 @@ namespace osu.Game.Online.Steam
         private readonly Dictionary<string, long> inFlightClips = new Dictionary<string, long>();
         private readonly Dictionary<string, PendingClip> pendingClips = new Dictionary<string, PendingClip>();
 
-        /// <summary>Per-md5 retry counter for failed preview-clip requests (bounded by <see cref="ClipRequestMaxRetries"/>).</summary>
+        /// <summary>Per-md5 retry budget for failed preview-clip requests.</summary>
         private readonly Dictionary<string, int> clipRequestRetryCounts = new Dictionary<string, int>();
+
+        /// <summary>Per-md5 retry budget for failed background-thumbnail requests.</summary>
+        private readonly Dictionary<string, int> thumbRequestRetryCounts = new Dictionary<string, int>();
 
         /// <summary>
         /// Incremented on every incoming audio request; in-flight transfers check it and abort when
@@ -157,18 +161,25 @@ namespace osu.Game.Online.Steam
 
         private void onThumbRequest(string md5Hash)
         {
-            var set = resolveSet(md5Hash);
+            var beatmap = beatmaps.QueryBeatmap(b => b.MD5Hash == md5Hash);
+            var set = beatmap?.BeatmapSet;
 
-            if (set == null)
+            if (set == null || set.DeletePending)
             {
+                Logger.Log($"Peersu!: cannot serve background thumbnail for {md5Hash} — the beatmap set is not in the local library.", LoggingTarget.Network);
                 sendThumbData(md5Hash, false, Array.Empty<byte>());
                 return;
             }
 
-            string path = set.GetPathForFile(set.Metadata.BackgroundFile);
+            // Same as the preview-audio path: GetPathForFile returns a storage-relative path, so the
+            // background must be read through the beatmap manager's storage. A plain File.Exists /
+            // File.OpenRead against it always failed, so every thumbnail request failed and the client
+            // fell back to the (square) CDN cover — the "over-zoomed mirrored background" report.
+            string storagePath = set.GetPathForFile(set.Metadata.BackgroundFile);
 
-            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            if (string.IsNullOrEmpty(storagePath))
             {
+                Logger.Log($"Peersu!: cannot serve background thumbnail for {md5Hash} — no file record for {set.Metadata.BackgroundFile} in the library.", LoggingTarget.Network);
                 sendThumbData(md5Hash, false, Array.Empty<byte>());
                 return;
             }
@@ -180,37 +191,48 @@ namespace osu.Game.Online.Steam
 
                 try
                 {
-                    // small backgrounds pass through untouched; larger ones are downscaled and re-encoded as JPEG.
-                    using (var identifyStream = File.OpenRead(path))
-                    {
-                        var info = Image.Identify(identifyStream);
+                    using var stream = beatmaps.GetWorkingBeatmap(beatmap)?.GetStream(storagePath);
 
-                        if (info != null && info.Width <= ThumbnailMaxDimension && info.Height <= ThumbnailMaxDimension)
-                        {
-                            payload = File.ReadAllBytes(path);
-                            success = payload.Length > 0 && payload.Length <= ThumbnailPassthroughMaxBytes;
-                        }
+                    if (stream == null)
+                    {
+                        Logger.Log($"Peersu!: cannot serve background thumbnail for {md5Hash} — the background file is missing from storage ({storagePath}).", LoggingTarget.Network);
                     }
-
-                    if (!success)
+                    else
                     {
-                        using var image = Image.Load<Rgba32>(path);
-                        image.Mutate(x => x.Resize(new ResizeOptions
-                        {
-                            Mode = ResizeMode.Max,
-                            Size = new Size(ThumbnailMaxDimension, ThumbnailMaxDimension),
-                        }));
+                        byte[] data = readFully(stream);
 
-                        using var stream = new MemoryStream();
-                        image.SaveAsJpeg(stream, new JpegEncoder { Quality = ThumbnailJpegQuality });
-                        payload = stream.ToArray();
-                        success = payload.Length > 0;
+                        // small backgrounds pass through untouched; larger ones are downscaled and re-encoded as JPEG.
+                        var info = Image.Identify(new MemoryStream(data));
+
+                        if (info != null && info.Width <= ThumbnailMaxDimension && info.Height <= ThumbnailMaxDimension && data.Length <= ThumbnailPassthroughMaxBytes)
+                        {
+                            payload = data;
+                            success = payload.Length > 0;
+                        }
+
+                        if (!success)
+                        {
+                            using var image = Image.Load<Rgba32>(new MemoryStream(data));
+                            image.Mutate(x => x.Resize(new ResizeOptions
+                            {
+                                Mode = ResizeMode.Max,
+                                Size = new Size(ThumbnailMaxDimension, ThumbnailMaxDimension),
+                            }));
+
+                            using var outStream = new MemoryStream();
+                            image.SaveAsJpeg(outStream, new JpegEncoder { Quality = ThumbnailJpegQuality });
+                            payload = outStream.ToArray();
+                            success = payload.Length > 0;
+                        }
                     }
                 }
                 catch (Exception ex)
                 {
                     Logger.Log($"Peersu!: failed to build thumbnail for {md5Hash}: {ex}", LoggingTarget.Network);
                 }
+
+                if (!success)
+                    Logger.Log($"Peersu!: could not build a background thumbnail for {md5Hash}; the client keeps its cover fallback.", LoggingTarget.Network);
 
                 sendThumbData(md5Hash, success, payload);
             });
@@ -391,8 +413,17 @@ namespace osu.Game.Online.Steam
             inFlightThumbnails.Remove(md5Hash);
 
             if (!success || jpegData == null || jpegData.Length == 0)
-                return;
+            {
+                // host could not build/serve the thumbnail (set not in library, file missing, or the
+                // send failed) — retry a bounded number of times so a transient hiccup does not leave
+                // the client on the (over-zoomed) CDN cover for the whole session.
+                if (!session.IsHost)
+                    scheduleThumbRequestRetry(md5Hash);
 
+                return;
+            }
+
+            thumbRequestRetryCounts.Remove(md5Hash);
             thumbnailCache.Set(ThumbnailKey(md5Hash), jpegData);
             ThumbnailReceived?.Invoke(md5Hash);
         }
@@ -495,7 +526,11 @@ namespace osu.Game.Online.Steam
             session.ScheduleDelayed(() =>
             {
                 if (!session.SendMessage(CoopProtocol.BeatmapThumbRequestPayload(md5Hash), SendType.NoNagle))
+                {
+                    Logger.Log($"Peersu!: background thumbnail request for {md5Hash} could not be sent (relay not ready); will retry.", LoggingTarget.Network);
                     inFlightThumbnails.Remove(md5Hash);
+                    scheduleThumbRequestRetry(md5Hash);
+                }
             }, 0);
         }
 
@@ -565,7 +600,7 @@ namespace osu.Game.Online.Steam
         /// Schedules a bounded retry for a failed preview-clip request (send failure or host-reported
         /// extraction failure). The retry only re-requests while <paramref name="md5Hash"/> is still the
         /// client's current preview and nothing is cached/pending for it; the per-md5 counter is bounded
-        /// by <see cref="ClipRequestMaxRetries"/> so a permanently missing audio file gives up instead
+        /// by <see cref="AssetRequestMaxRetries"/> so a permanently missing audio file gives up instead
         /// of spinning. The delay matches <see cref="RequestRetryIntervalMs"/> so the retry passes the
         /// in-flight throttle of <see cref="RequestPreviewClip"/>.
         /// </summary>
@@ -577,9 +612,9 @@ namespace osu.Game.Online.Steam
             int attempts = (clipRequestRetryCounts.TryGetValue(md5Hash, out int count) ? count : 0) + 1;
             clipRequestRetryCounts[md5Hash] = attempts;
 
-            if (attempts > ClipRequestMaxRetries)
+            if (attempts > AssetRequestMaxRetries)
             {
-                Logger.Log($"Peersu!: giving up on the preview clip for {md5Hash} after {ClipRequestMaxRetries} retries.", LoggingTarget.Network);
+                Logger.Log($"Peersu!: giving up on the preview clip for {md5Hash} after {AssetRequestMaxRetries} retries.", LoggingTarget.Network);
                 return;
             }
 
@@ -597,7 +632,40 @@ namespace osu.Game.Online.Steam
                     return;
 
                 RequestPreviewClip(md5Hash, previewTimeMs);
-            }, ClipRequestRetryDelayMs);
+            }, AssetRequestRetryDelayMs);
+        }
+
+        /// <summary>
+        /// Schedules a bounded retry for a failed background-thumbnail request (send failure or
+        /// host-reported build failure). Unlike clips, thumbnails are requested per visible card, so
+        /// the retry is not gated on the current preview map — it only re-checks that nothing is
+        /// cached or already in flight for <paramref name="md5Hash"/>. Bounded by
+        /// <see cref="AssetRequestMaxRetries"/>.
+        /// </summary>
+        private void scheduleThumbRequestRetry(string md5Hash)
+        {
+            if (string.IsNullOrEmpty(md5Hash))
+                return;
+
+            int attempts = (thumbRequestRetryCounts.TryGetValue(md5Hash, out int count) ? count : 0) + 1;
+            thumbRequestRetryCounts[md5Hash] = attempts;
+
+            if (attempts > AssetRequestMaxRetries)
+            {
+                Logger.Log($"Peersu!: giving up on the background thumbnail for {md5Hash} after {AssetRequestMaxRetries} retries; keeping the cover fallback.", LoggingTarget.Network);
+                return;
+            }
+
+            session.ScheduleDelayed(() =>
+            {
+                if (session.IsHost || !session.IsCoopSessionActive)
+                    return;
+
+                if (thumbnailCache.ContainsKey(ThumbnailKey(md5Hash)))
+                    return;
+
+                RequestThumbnail(md5Hash);
+            }, AssetRequestRetryDelayMs);
         }
 
         private bool tryBeginTrackedRequest(Dictionary<string, long> inFlight, string md5Hash)
@@ -677,17 +745,6 @@ namespace osu.Game.Online.Steam
         #endregion
 
         #region helpers
-
-        private BeatmapSetInfo resolveSet(string md5Hash)
-        {
-            var beatmap = beatmaps.QueryBeatmap(b => b.MD5Hash == md5Hash);
-            var set = beatmap?.BeatmapSet;
-
-            if (set == null || set.DeletePending)
-                return null;
-
-            return set;
-        }
 
         private static string ThumbnailKey(string md5Hash) => ThumbnailKeyPrefix + md5Hash;
 

@@ -523,6 +523,12 @@ namespace osu.Game.Online.Steam
             loopback.OnConnected += onLoopbackConnected;
             loopback.OnDisconnected += onLoopbackDisconnected;
             loopback.OnMessage += HandleLoopbackMessage;
+
+            // the client worker connects asynchronously and can fire OnConnected before the
+            // subscriptions above attach (localhost connect is faster than this method returns) —
+            // recover the missed event via IsConnected instead of hanging in Connecting forever.
+            if (loopback.IsConnected)
+                onLoopbackConnected();
         }
 
         /// <summary>Leave the current lobby and close any active relay connection, returning to idle.</summary>

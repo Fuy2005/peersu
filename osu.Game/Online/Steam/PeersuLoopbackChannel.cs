@@ -52,10 +52,24 @@ namespace osu.Game.Online.Steam
         private volatile bool disposed;
 
         /// <summary>
+        /// Set once the peer connection is established, before <see cref="OnConnected"/> fires. A
+        /// subscriber that attaches after the event was raised (the worker can connect before
+        /// <see cref="CreateClient"/> returns) can still detect the connection through this flag.
+        /// </summary>
+        private volatile bool connected;
+
+        /// <summary>
         /// The TCP port in use: the bound listener port for hosts (pass <c>0</c> to pick an ephemeral port),
         /// or the target port for clients. Available immediately after construction.
         /// </summary>
         public int Port { get; }
+
+        /// <summary>
+        /// Whether the peer connection is established. Set before <see cref="OnConnected"/> is raised,
+        /// so a subscriber that attaches after the event can still detect the connection (recovery hook
+        /// for the worker-connects-before-subscribe race in <see cref="CreateClient"/>).
+        /// </summary>
+        public bool IsConnected => connected;
 
         private PeersuLoopbackChannel(TcpListener listener, int connectPort)
         {
@@ -101,8 +115,6 @@ namespace osu.Game.Online.Steam
 
         private void Run()
         {
-            bool connected = false;
-
             try
             {
                 if (listener != null)
