@@ -174,6 +174,96 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
+        /// GOALS.md Part 2: the Free-mode map request round-trips over the wire (the payload parses back
+        /// to identical metadata), the single-active-request lock prevents stacking, and accept / deny /
+        /// cancel each notify the requesting side exactly once while clearing both locks.
+        /// </summary>
+        [Test]
+        public void Test_MapRequestRoundTripAcceptDenyCancelAndSingleActiveLock()
+        {
+            var request = new CoopMapRequestInfo
+            {
+                BeatmapId = 1234567,
+                SetOrderId = 7654321,
+                DurationMs = 123456,
+                StarRating = 5.43f,
+                ModTypes = { 1, 2, 3 },
+                Title = "Test Map",
+                Artist = "Test Artist",
+            };
+
+            CoopMapRequestInfo? receivedInfo = null;
+            bool acceptNotified = false;
+            bool denyNotified = false;
+            bool cancelNotified = false;
+
+            clientSession.MapRequestReceived += info => receivedInfo = info;
+            hostSession.MapRequestAccepted += () => acceptNotified = true;
+            hostSession.MapRequestDenied += () => denyNotified = true;
+            clientSession.MapRequestCancelled += () => cancelNotified = true;
+
+            // --- request → accept ---
+            Assert.That(hostSession.SendMapRequest(request), Is.True);
+            Assert.That(hostSession.MapRequestActive, Is.True);
+
+            PumpUntil(() => receivedInfo != null);
+
+            Assert.That(receivedInfo, Is.Not.Null, "host → client map request delivery failed");
+            Assert.That(receivedInfo!.BeatmapId, Is.EqualTo(request.BeatmapId));
+            Assert.That(receivedInfo.SetOrderId, Is.EqualTo(request.SetOrderId));
+            Assert.That(receivedInfo.DurationMs, Is.EqualTo(request.DurationMs));
+            Assert.That(receivedInfo.StarRating, Is.EqualTo(request.StarRating));
+            Assert.That(receivedInfo.ModTypes, Is.EqualTo(request.ModTypes));
+            Assert.That(receivedInfo.Title, Is.EqualTo(request.Title));
+            Assert.That(receivedInfo.Artist, Is.EqualTo(request.Artist));
+            Assert.That(clientSession.MapRequestActive, Is.True, "receiver holds the lock while deciding");
+
+            // single-active-request lock: neither side may stack a second request while one is in flight.
+            Assert.That(hostSession.SendMapRequest(request), Is.False, "requester already has a request in flight");
+            Assert.That(clientSession.SendMapRequest(request), Is.False, "receiver already holds the lock");
+
+            // the client accepts → the host is notified and both locks clear.
+            clientSession.RespondToMapRequest(accept: true);
+            PumpUntil(() => acceptNotified);
+
+            Assert.That(acceptNotified, Is.True);
+            Assert.That(hostSession.MapRequestActive, Is.False);
+            Assert.That(clientSession.MapRequestActive, Is.False);
+
+            // --- request → deny ---
+            receivedInfo = null;
+            acceptNotified = false;
+
+            Assert.That(hostSession.SendMapRequest(request), Is.True);
+            PumpUntil(() => receivedInfo != null);
+            Assert.That(receivedInfo, Is.Not.Null);
+
+            clientSession.RespondToMapRequest(accept: false);
+            PumpUntil(() => denyNotified);
+
+            Assert.That(denyNotified, Is.True);
+            Assert.That(acceptNotified, Is.False, "deny must not raise accept");
+            Assert.That(hostSession.MapRequestActive, Is.False);
+            Assert.That(clientSession.MapRequestActive, Is.False);
+
+            // --- request → cancel (sender aborts before the peer decides) ---
+            receivedInfo = null;
+            denyNotified = false;
+
+            Assert.That(hostSession.SendMapRequest(request), Is.True);
+            PumpUntil(() => receivedInfo != null);
+            Assert.That(receivedInfo, Is.Not.Null);
+
+            hostSession.CancelMapRequest();
+            PumpUntil(() => cancelNotified);
+
+            Assert.That(cancelNotified, Is.True);
+            Assert.That(denyNotified, Is.False, "cancel must not raise deny");
+            Assert.That(hostSession.MapRequestActive, Is.False);
+            Assert.That(clientSession.MapRequestActive, Is.False);
+        }
+
+        /// <summary>
         /// GOALS.md Run 7 Part 3 bug 1 regression: a bulk preview clip (≤ 160 KB) is split into
         /// fragment frames that each respect the Steamworks P2P limits, and the receiver reassembles
         /// them into exactly one whole message — the fragment frames themselves are never dispatched

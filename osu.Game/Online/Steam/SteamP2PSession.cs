@@ -136,6 +136,27 @@ namespace osu.Game.Online.Steam
         public readonly Bindable<CoopSongSelectMode> PeerSongSelectMode = new Bindable<CoopSongSelectMode>(CoopSongSelectMode.Free);
 
         /// <summary>
+        /// True while a Free-mode map request is pending on this side (GOALS.md Part 2) — either this
+        /// player sent one and awaits the peer's answer, or this player received one and awaits their own
+        /// Accept/Deny. Only one request is in flight at a time; <see cref="SendMapRequest"/> refuses while set.
+        /// </summary>
+        public bool MapRequestActive => mapRequestActive;
+
+        private bool mapRequestActive;
+
+        /// <summary>Raised on the update thread when the peer requests a map (GOALS.md Part 2); the receiver shows the overlay.</summary>
+        public event Action<CoopMapRequestInfo> MapRequestReceived;
+
+        /// <summary>Raised on the update thread when the sender cancels their pending request; the receiver dismisses the overlay.</summary>
+        public event Action MapRequestCancelled;
+
+        /// <summary>Raised on the update thread when the peer accepted this side's request; the sender's toast shows ✓.</summary>
+        public event Action MapRequestAccepted;
+
+        /// <summary>Raised on the update thread when the peer denied this side's request; the sender's toast shows ✕.</summary>
+        public event Action MapRequestDenied;
+
+        /// <summary>
         /// Smoothed round-trip time to the peer in milliseconds (EMA of ping/pong probes), 0 until
         /// the first probe completes. Drives the RTT / 2 gameplay-clock stagger for the authoritative
         /// player in AimBias / TapBias.
@@ -833,6 +854,51 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
+        /// Sends a Free-mode map request to the peer (GOALS.md Part 2): "I selected this beatmap — want to
+        /// play it together?" Refused while not connected, or while a request is already in flight
+        /// (single-active-request lock). Returns true when the request went out.
+        /// </summary>
+        public bool SendMapRequest(CoopMapRequestInfo info)
+        {
+            if (disposed || !IsCoopSessionActive || info == null)
+                return false;
+
+            // single-active-request lock: at most one pending request at a time on this side.
+            if (mapRequestActive)
+                return false;
+
+            mapRequestActive = true;
+            SendMessage(CoopProtocol.MapRequestPayload(info), SendType.Reliable);
+            return true;
+        }
+
+        /// <summary>
+        /// Cancels this side's pending outgoing map request (GOALS.md Part 2). The peer dismisses its overlay.
+        /// </summary>
+        public void CancelMapRequest()
+        {
+            if (disposed || !IsCoopSessionActive || !mapRequestActive)
+                return;
+
+            mapRequestActive = false;
+            SendMessage(CoopProtocol.MapRequestCancelPayload(), SendType.Reliable);
+        }
+
+        /// <summary>
+        /// Responds to a received map request (GOALS.md Part 2). <paramref name="accept"/> true sends an
+        /// accept (the peer's toast turns green ✓); false sends a deny (the peer's toast turns red ✕). Either
+        /// way the local request lock clears so a new request can be sent.
+        /// </summary>
+        public void RespondToMapRequest(bool accept)
+        {
+            if (disposed || !IsCoopSessionActive || !mapRequestActive)
+                return;
+
+            mapRequestActive = false;
+            SendMessage(accept ? CoopProtocol.MapRequestAcceptPayload() : CoopProtocol.MapRequestDenyPayload(), SendType.Reliable);
+        }
+
+        /// <summary>
         /// Resets both song-select modes to <see cref="CoopSongSelectMode.Free"/> without sending anything
         /// (used on connect / disconnect / leave so every room starts fresh and a dropped peer never leaves
         /// this side stuck in a mirror).
@@ -841,6 +907,8 @@ namespace osu.Game.Online.Steam
         {
             LocalSongSelectMode.Value = CoopSongSelectMode.Free;
             PeerSongSelectMode.Value = CoopSongSelectMode.Free;
+            // GOALS.md Part 2: a dropped/left peer must never leave this side stuck holding a map-request lock.
+            mapRequestActive = false;
         }
 
         /// <summary>
@@ -1195,6 +1263,43 @@ namespace osu.Game.Online.Steam
             if (CoopProtocol.TryParsePong(buffer, out long pongTimestampMs))
             {
                 updateRttFromPong(pongTimestampMs);
+                return;
+            }
+
+            if (CoopProtocol.TryParseMapRequest(buffer, out CoopMapRequestInfo incomingMapRequest))
+            {
+                // GOALS.md Part 2: peer requests a map. Ignore while this side already holds a request in
+                // flight (single-active-request lock) so two overlays never stack.
+                if (!mapRequestActive)
+                {
+                    mapRequestActive = true;
+                    MapRequestReceived?.Invoke(incomingMapRequest);
+                }
+
+                return;
+            }
+
+            if (CoopProtocol.TryParseMapRequestCancel(buffer))
+            {
+                // GOALS.md Part 2: sender cancelled — dismiss the overlay and free the local lock.
+                mapRequestActive = false;
+                MapRequestCancelled?.Invoke();
+                return;
+            }
+
+            if (CoopProtocol.TryParseMapRequestAccept(buffer))
+            {
+                // GOALS.md Part 2: peer accepted our request — free the lock so we can request again.
+                mapRequestActive = false;
+                MapRequestAccepted?.Invoke();
+                return;
+            }
+
+            if (CoopProtocol.TryParseMapRequestDeny(buffer))
+            {
+                // GOALS.md Part 2: peer denied our request — free the lock.
+                mapRequestActive = false;
+                MapRequestDenied?.Invoke();
                 return;
             }
 

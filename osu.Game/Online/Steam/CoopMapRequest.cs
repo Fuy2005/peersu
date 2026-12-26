@@ -1,0 +1,146 @@
+// Copyright (c) ppy Pty Ltd. Licensed under the MIT Licence.
+// See the LICENCE file in the repository root for full licence text.
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+
+#nullable disable
+
+namespace osu.Game.Online.Steam
+{
+    /// <summary>
+    /// Describes a beatmap a player wants their peer to join for a Free-mode round (GOALS.md Part 2).
+    /// Carries just enough metadata for the recipient to decide (title / artist / stars / length / mods)
+    /// plus the identifiers needed to download + launch the map on accept.
+    /// </summary>
+    public class CoopMapRequestInfo
+    {
+        public int BeatmapId { get; set; }
+        public int SetOrderId { get; set; }
+        public long DurationMs { get; set; }
+        public float StarRating { get; set; }
+
+        /// <summary>
+        /// The requester's currently-selected mod types (mod enum values), applied on the peer for that
+        /// round once the request is accepted.
+        /// </summary>
+        public List<int> ModTypes { get; set; } = new List<int>();
+
+        public string Title { get; set; } = string.Empty;
+        public string Artist { get; set; } = string.Empty;
+    }
+
+    /// <summary>
+    /// Peersu! Free-mode map-request exchange messages (GOALS.md Part 2). A player browsing freely can
+    /// request that the peer play the map they just selected; the peer sees an overlay with metadata and
+    /// can Accept or Deny. Only one request is in flight at a time (enforced by the session).
+    /// </summary>
+    public static partial class CoopProtocol
+    {
+        /// <summary>
+        /// Map request: sender -> recipient. Sent reliably when a player selects a beatmap in Free mode.
+        /// Wire format: <c>[id][int beatmapId][int setOrderId][long durationMs][float starRating]
+        /// [byte modCount][int modType]*[string title][string artist]</c>.
+        /// </summary>
+        public const byte MSG_MAP_REQUEST = 0x1D;
+
+        /// <summary>
+        /// Map request cancelled by the sender before the peer responded. Wire format: <c>[id]</c>.
+        /// </summary>
+        public const byte MSG_MAP_REQUEST_CANCEL = 0x1E;
+
+        /// <summary>
+        /// Recipient accepted the request. Wire format: <c>[id]</c>.
+        /// </summary>
+        public const byte MSG_MAP_REQUEST_ACCEPT = 0x1F;
+
+        /// <summary>
+        /// Recipient denied the request. Wire format: <c>[id]</c>.
+        /// </summary>
+        public const byte MSG_MAP_REQUEST_DENY = 0x20;
+
+        public static byte[] MapRequestPayload(CoopMapRequestInfo info)
+        {
+            using var ms = new MemoryStream();
+            using var w = new BinaryWriter(ms);
+
+            w.Write(MSG_MAP_REQUEST);
+            w.Write(info.BeatmapId);
+            w.Write(info.SetOrderId);
+            w.Write(info.DurationMs);
+            w.Write(info.StarRating);
+
+            var mods = info.ModTypes ?? new List<int>();
+            w.Write((byte)Math.Min(mods.Count, byte.MaxValue));
+            foreach (var mod in mods)
+                w.Write(mod);
+
+            w.Write(info.Title ?? string.Empty);
+            w.Write(info.Artist ?? string.Empty);
+
+            w.Flush();
+            return ms.ToArray();
+        }
+
+        public static bool TryParseMapRequest(byte[] data, out CoopMapRequestInfo info)
+        {
+            info = null;
+
+            if (data == null || data.Length == 0 || data[0] != MSG_MAP_REQUEST)
+                return false;
+
+            try
+            {
+                using var ms = new MemoryStream(data, 1, data.Length - 1);
+                using var r = new BinaryReader(ms);
+
+                var parsed = new CoopMapRequestInfo
+                {
+                    BeatmapId = r.ReadInt32(),
+                    SetOrderId = r.ReadInt32(),
+                    DurationMs = r.ReadInt64(),
+                    StarRating = r.ReadSingle(),
+                };
+
+                int modCount = r.ReadByte();
+                for (int i = 0; i < modCount; i++)
+                    parsed.ModTypes.Add(r.ReadInt32());
+
+                parsed.Title = r.ReadString();
+                parsed.Artist = r.ReadString();
+
+                info = parsed;
+                return true;
+            }
+            catch (EndOfStreamException)
+            {
+                return false;
+            }
+        }
+
+        public static byte[] MapRequestCancelPayload()
+        {
+            return new[] { MSG_MAP_REQUEST_CANCEL };
+        }
+
+        public static byte[] MapRequestAcceptPayload()
+        {
+            return new[] { MSG_MAP_REQUEST_ACCEPT };
+        }
+
+        public static byte[] MapRequestDenyPayload()
+        {
+            return new[] { MSG_MAP_REQUEST_DENY };
+        }
+
+        public static bool TryParseMapRequestCancel(byte[] data)
+            => data != null && data.Length == 1 && data[0] == MSG_MAP_REQUEST_CANCEL;
+
+        public static bool TryParseMapRequestAccept(byte[] data)
+            => data != null && data.Length == 1 && data[0] == MSG_MAP_REQUEST_ACCEPT;
+
+        public static bool TryParseMapRequestDeny(byte[] data)
+            => data != null && data.Length == 1 && data[0] == MSG_MAP_REQUEST_DENY;
+    }
+}
