@@ -1,4 +1,4 @@
-﻿// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
 // See the LICENCE file in the repository root for full licence text.
 
 #nullable disable
@@ -7,7 +7,6 @@ using System;
 using osu.Framework.Screens;
 using osu.Framework.Graphics;
 using osu.Framework.Input.Events;
-using osuTK;
 
 namespace osu.Game.Screens
 {
@@ -44,11 +43,11 @@ namespace osu.Game.Screens
         /// <param name="action">The operation to perform.</param>
         public void ApplyToBackground(Action<BackgroundScreen> action) => Schedule(() => action.Invoke(this));
 
-        protected override void Update()
-        {
-            base.Update();
-            Scale = new Vector2(1 + x_movement_amount / DrawSize.X * 2);
-        }
+        // Peersu! (GOALS.md Run 7 Part 1): the parallax zoom multiplier this screen used to apply every
+        // frame (Scale = 1 + x_movement_amount / DrawSize.X * 2) is removed so the full-screen background
+        // renders at Scale = Vector2.One. Combined with the Background base's RelativeSizeAxes.Both /
+        // FillMode.Fill / Anchor.Origin.Centre, the peer's framing now matches the host 1:1 with no extra
+        // zoom and no letterbox bars.
 
         public override void OnEntering(ScreenTransitionEvent e)
         {

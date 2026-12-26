@@ -4,6 +4,7 @@
 #nullable disable
 
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
@@ -179,6 +180,62 @@ namespace osu.Game.Online.Steam
         private string pendingJoinRoomCode = string.Empty;
         private Connection activeConnection;
         private bool hasActiveConnection;
+
+        #region transport-level fragmentation (GOALS.md Run 7 Part 1)
+
+        /// <summary>
+        /// Maximum fragment frames kept awaiting a send-queue retry. Bounded so a sustained
+        /// <see cref="Result.LimitExceeded"/> condition cannot grow the queue without limit.
+        /// </summary>
+        private const int MAX_PENDING_FRAGMENT_SEND = 512;
+
+        /// <summary>Maximum send attempts for one fragment frame before it is dropped (paced retries).</summary>
+        private const int FRAGMENT_SEND_MAX_ATTEMPTS = 40;
+
+        /// <summary>Maximum number of partially-received fragment transfers kept at once (oldest evicted).</summary>
+        private const int MAX_FRAGMENT_REASSEMBLIES = 8;
+
+        /// <summary>Incomplete fragment transfers older than this are pruned (lost final frames, etc.).</summary>
+        private const long FRAGMENT_REASSEMBLY_TIMEOUT_MS = 30000;
+
+        /// <summary>Monotonic source of <see cref="CoopProtocol.MSG_TRANSPORT_FRAGMENT"/> transfer ids.</summary>
+        private long nextFragmentTransferId;
+
+        /// <summary>Fragment frames queued for paced retry after <see cref="Result.LimitExceeded"/>.</summary>
+        private readonly List<PendingFragmentSend> pendingFragmentSends = new List<PendingFragmentSend>();
+
+        /// <summary>Guards <see cref="pendingFragmentSends"/> (written from send threads and the update thread).</summary>
+        private readonly object sendQueueLock = new object();
+
+        /// <summary>Inbound fragment frames awaiting completion, keyed by transfer id.</summary>
+        private readonly Dictionary<long, FragmentReassembly> fragmentReassemblies = new Dictionary<long, FragmentReassembly>();
+
+        /// <summary>One fragment frame awaiting a send-queue retry.</summary>
+        private class PendingFragmentSend
+        {
+            public byte[] Packet { get; set; }
+            public SendType SendType { get; set; }
+            public int Attempts;
+            public long NextAttemptMs;
+        }
+
+        /// <summary>Reassembly state for one in-flight fragment transfer.</summary>
+        private class FragmentReassembly
+        {
+            public readonly ushort TotalChunks;
+            public readonly byte[][] Chunks;
+            public readonly long CreatedMs;
+            public int Received;
+
+            public FragmentReassembly(ushort totalChunks)
+            {
+                TotalChunks = totalChunks;
+                Chunks = new byte[totalChunks][];
+                CreatedMs = Environment.TickCount64;
+            }
+        }
+
+        #endregion
 
         /// <summary>
         /// The host's relay socket manager. Steam only delivers incoming packets when the application
@@ -438,6 +495,9 @@ namespace osu.Game.Online.Steam
 
             RunOnUpdateThread(() =>
             {
+                // GOALS.md Run 7 Part 1: dropping the session drops any paced fragment frames too.
+                clearPendingFragmentSends();
+
                 if (LoopbackEnabled)
                 {
                     loopback?.Dispose();
@@ -464,6 +524,12 @@ namespace osu.Game.Online.Steam
         /// <summary>
         /// Send a message to the connected peer over the relay connection. Only valid when
         /// <see cref="SteamSessionState.Connected"/>; returns whether the send succeeded.
+        /// <para>
+        /// GOALS.md Run 7 Part 1: payloads larger than <see cref="CoopProtocol.TRANSPORT_CHUNK_MAX_BYTES"/>
+        /// (12 KB) are split into <see cref="CoopProtocol.MSG_TRANSPORT_FRAGMENT"/> frames so they never
+        /// trip the relay's send-buffer budget; frames refused with <see cref="Result.LimitExceeded"/>
+        /// are paced through a retry queue instead of being dropped.
+        /// </para>
         /// </summary>
         public bool SendMessage(byte[] data, SendType sendType = SendType.Reliable)
         {
@@ -481,6 +547,10 @@ namespace osu.Game.Online.Steam
             if (!hasActiveConnection)
                 return false;
 
+            // universal transport-level chunking: anything above 12 KB goes out as fragment frames.
+            if (data.Length > CoopProtocol.TRANSPORT_CHUNK_MAX_BYTES)
+                return SendFragmented(data, sendType);
+
             Result result = activeConnection.SendMessage(data, sendType);
 
             if (result != Result.OK)
@@ -491,6 +561,170 @@ namespace osu.Game.Online.Steam
             }
 
             return true;
+        }
+
+        /// <summary>
+        /// Splits an oversized payload into fragment frames and sends them sequentially. A frame refused
+        /// with <see cref="Result.LimitExceeded"/> (or any other non-OK result) is queued for paced retry
+        /// on the update thread instead of failing the whole send — the receiver reassembles out-of-order
+        /// and duplicate frames by transfer id.
+        /// </summary>
+        private bool SendFragmented(byte[] data, SendType sendType)
+        {
+            int chunkCount = CoopProtocol.TransportFragmentCount(data.Length);
+            if (chunkCount < 1)
+                return false;
+
+            if ((long)chunkCount * CoopProtocol.TRANSPORT_CHUNK_MAX_BYTES < data.Length)
+            {
+                // beyond the 1024-frame cap the payload cannot be carried losslessly — refuse it
+                // instead of silently truncating.
+                Logger.Log($"Peersu!: {data.Length}-byte payload exceeds the fragment limit ({(long)CoopProtocol.MAX_TRANSPORT_FRAGMENT_COUNT * CoopProtocol.TRANSPORT_CHUNK_MAX_BYTES} bytes); not sending.");
+                return false;
+            }
+
+            long transferId = System.Threading.Interlocked.Increment(ref nextFragmentTransferId);
+            ushort totalChunks = checked((ushort)chunkCount);
+
+            Logger.Log($"Peersu!: fragmented send (transfer {transferId}, {data.Length} bytes → {chunkCount} chunks, message type 0x{(data.Length > 0 ? data[0] : 0):X2}).");
+
+            for (int chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++)
+            {
+                if (disposed)
+                    return false;
+
+                byte[] frame = CoopProtocol.TransportFragmentPayload(transferId, (ushort)chunkIndex, totalChunks, data);
+
+                Result result = activeConnection.SendMessage(frame, sendType);
+
+                if (result == Result.OK)
+                    continue;
+
+                if (result == Result.LimitExceeded)
+                {
+                    // relay send buffer saturated: pace this frame through the retry queue and keep
+                    // pushing the remaining chunks — the receiver tolerates out-of-order arrival.
+                    EnqueueFragmentSend(frame, sendType);
+                    continue;
+                }
+
+                byte messageType = data.Length > 0 ? data[0] : (byte)0;
+                Logger.Log($"Peersu!: relay fragmented send failed with {result} (transfer {transferId}, chunk {chunkIndex}/{totalChunks}, message type 0x{messageType:X2}).");
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>Queues a fragment frame for paced retry (update-thread pump).</summary>
+        private void EnqueueFragmentSend(byte[] frame, SendType sendType)
+        {
+            lock (sendQueueLock)
+            {
+                if (pendingFragmentSends.Count >= MAX_PENDING_FRAGMENT_SEND)
+                {
+                    Logger.Log("Peersu!: fragment send queue is full; dropping the oldest queued frame.");
+                    pendingFragmentSends.RemoveAt(0);
+                }
+
+                pendingFragmentSends.Add(new PendingFragmentSend
+                {
+                    Packet = frame,
+                    SendType = sendType,
+                    Attempts = 1,
+                    NextAttemptMs = Environment.TickCount64 + 25,
+                });
+            }
+        }
+
+        /// <summary>
+        /// Retries queued fragment frames once their backoff elapsed. Called every update frame from
+        /// <see cref="PumpMessages"/>; frames that keep hitting <see cref="Result.LimitExceeded"/> back
+        /// off exponentially and are dropped after <see cref="FRAGMENT_SEND_MAX_ATTEMPTS"/> attempts.
+        /// </summary>
+        private void pumpFragmentSendQueue()
+        {
+            if (disposed)
+                return;
+
+            PendingFragmentSend[] due = null;
+
+            lock (sendQueueLock)
+            {
+                if (pendingFragmentSends.Count == 0)
+                    return;
+
+                long nowMs = Environment.TickCount64;
+                var ready = new List<PendingFragmentSend>();
+
+                for (int i = pendingFragmentSends.Count - 1; i >= 0; i--)
+                {
+                    if (pendingFragmentSends[i].NextAttemptMs <= nowMs)
+                    {
+                        ready.Add(pendingFragmentSends[i]);
+                        pendingFragmentSends.RemoveAt(i);
+                    }
+                }
+
+                if (ready.Count > 0)
+                {
+                    ready.Reverse();
+                    due = ready.ToArray();
+                }
+            }
+
+            if (due == null)
+                return;
+
+            if (!hasActiveConnection)
+            {
+                clearPendingFragmentSends();
+                return;
+            }
+
+            foreach (PendingFragmentSend pending in due)
+            {
+                if (disposed)
+                    break;
+
+                Result result = activeConnection.SendMessage(pending.Packet, pending.SendType);
+
+                if (result == Result.OK)
+                    continue;
+
+                if (result != Result.LimitExceeded)
+                {
+                    Logger.Log($"Peersu!: queued fragment send failed with {result}; dropping it.");
+                    continue;
+                }
+
+                pending.Attempts++;
+
+                if (pending.Attempts > FRAGMENT_SEND_MAX_ATTEMPTS)
+                {
+                    Logger.Log($"Peersu!: queued fragment send exceeded {FRAGMENT_SEND_MAX_ATTEMPTS} attempts; dropping it.");
+                    continue;
+                }
+
+                // exponential backoff capped at 250 ms — keeps retrying without flooding a saturated buffer.
+                long backoffMs = Math.Min(25L << Math.Min(pending.Attempts - 1, 4), 250);
+                pending.NextAttemptMs = Environment.TickCount64 + backoffMs;
+
+                lock (sendQueueLock)
+                    pendingFragmentSends.Add(pending);
+            }
+        }
+
+        /// <summary>Drops every queued fragment frame (connection loss / session teardown).</summary>
+        private void clearPendingFragmentSends()
+        {
+            lock (sendQueueLock)
+            {
+                if (pendingFragmentSends.Count > 0)
+                    Logger.Log($"Peersu!: dropping {pendingFragmentSends.Count} queued fragment frame(s) (connection closed).");
+
+                pendingFragmentSends.Clear();
+            }
         }
 
         /// <summary>
@@ -736,6 +970,8 @@ namespace osu.Game.Online.Steam
                     {
                         hasActiveConnection = false;
                         activeConnection = default;
+                        // GOALS.md Run 7 Part 1: the peer is gone — drop any paced fragment frames.
+                        clearPendingFragmentSends();
                         State.Value = hasLobby ? SteamSessionState.Hosting : SteamSessionState.Idle;
                         PeerDisconnected?.Invoke();
                     }
@@ -767,55 +1003,145 @@ namespace osu.Game.Online.Steam
             var buffer = new byte[size];
             Marshal.Copy(data, buffer, 0, size);
 
-            RunOnUpdateThread(() =>
+            RunOnUpdateThread(() => DispatchReceivedPacket(buffer));
+        }
+
+        /// <summary>
+        /// GOALS.md Run 7 Part 1: reassembles <see cref="CoopProtocol.MSG_TRANSPORT_FRAGMENT"/> frames
+        /// into whole messages and runs the built-in protocol handling + <see cref="MessageReceived"/>
+        /// dispatch on the update thread. Incomplete transfers return silently (their remaining frames
+        /// complete them later); fragments older than <see cref="FRAGMENT_REASSEMBLY_TIMEOUT_MS"/> are
+        /// pruned lazily here.
+        /// </summary>
+        private void DispatchReceivedPacket(byte[] buffer)
+        {
+            if (disposed || buffer == null || buffer.Length == 0)
+                return;
+
+            if (CoopProtocol.TryParseTransportFragment(buffer, out long transferId, out ushort chunkIndex, out ushort totalChunks, out byte originalType, out byte[] chunkData))
             {
-                if (CoopProtocol.TryParseHostTransfer(buffer))
-                {
-                    // host authority transferred in: take over, reassign the deterministic roles
-                    // (new host = Aim) and let UI / song-select sync react via HostChanged.
-                    setIsHost(true);
-                    assignDeterministicRoles();
-                    HostChanged?.Invoke();
-                }
+                long nowMs = Environment.TickCount64;
 
-                if (CoopProtocol.TryParseRoleChange(buffer, out CoopRole peerRole))
-                {
-                    PeerRole.Value = peerRole;
-                    LocalRole.Value = CoopProtocol.Opposite(peerRole);
-                    rolesExplicitlySet = true;
-                }
+                // prune stale transfers first so a lost peer cannot grow the reassembly map forever.
+                foreach (long staleId in fragmentReassemblies.Where(kv => nowMs - kv.Value.CreatedMs > FRAGMENT_REASSEMBLY_TIMEOUT_MS).Select(kv => kv.Key).ToList())
+                    fragmentReassemblies.Remove(staleId);
 
-                // built-in Part 5 protocol messages (handled here, not dispatched to consumers):
-                if (CoopProtocol.TryParseSyncBias(buffer, out CoopSyncBias receivedBias) && !isHost)
+                if (!fragmentReassemblies.TryGetValue(transferId, out FragmentReassembly reassembly))
                 {
-                    // Part 4 (Run 2): a locked/disabled UI subscriber on SyncBias.ValueChanged used to
-                    // throw here and kill the relay receive pump; never let the mirror fail the pump.
-                    try
+                    if (fragmentReassemblies.Count >= MAX_FRAGMENT_REASSEMBLIES && fragmentReassemblies.Count > 0)
                     {
-                        SyncBias.Value = receivedBias;
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.Log($"Peersu!: failed to mirror the host's sync bias ({ex.Message}).");
+                        // evict the oldest transfer to make room — a stalled transfer must not block new ones.
+                        long oldestId = fragmentReassemblies.OrderBy(kv => kv.Value.CreatedMs).First().Key;
+                        Logger.Log($"Peersu!: fragment reassembly map full; evicted transfer {oldestId}.");
+                        fragmentReassemblies.Remove(oldestId);
                     }
 
-                    return;
+                    reassembly = new FragmentReassembly(totalChunks);
+                    fragmentReassemblies[transferId] = reassembly;
                 }
 
-                if (CoopProtocol.TryParsePing(buffer, out long pingTimestampMs))
+                if (reassembly.TotalChunks != totalChunks)
                 {
-                    SendMessage(CoopProtocol.PongPayload(pingTimestampMs), SendType.NoDelay);
+                    // conflicting frame for an existing transfer — drop the whole transfer rather than
+                    // deliver a corrupted message.
+                    Logger.Log($"Peersu!: conflicting fragment frame for transfer {transferId} (totalChunks mismatch); dropping it.");
+                    fragmentReassemblies.Remove(transferId);
                     return;
                 }
 
-                if (CoopProtocol.TryParsePong(buffer, out long pongTimestampMs))
+                if (chunkIndex < reassembly.TotalChunks && reassembly.Chunks[chunkIndex] == null)
                 {
-                    updateRttFromPong(pongTimestampMs);
-                    return;
+                    reassembly.Chunks[chunkIndex] = chunkData;
+                    reassembly.Received++;
                 }
 
-                MessageReceived?.Invoke(buffer);
-            });
+                if (reassembly.Received < reassembly.TotalChunks)
+                    return;
+
+                // every chunk arrived — rebuild the original payload and deliver it as one message.
+                fragmentReassemblies.Remove(transferId);
+
+                int originalLength = 0;
+                foreach (byte[] chunk in reassembly.Chunks)
+                    originalLength += chunk.Length;
+
+                var original = new byte[originalLength];
+                int offset = 0;
+
+                foreach (byte[] chunk in reassembly.Chunks)
+                {
+                    Array.Copy(chunk, 0, original, offset, chunk.Length);
+                    offset += chunk.Length;
+                }
+
+                if (original.Length > 0 && original[0] != originalType)
+                    Logger.Log($"Peersu!: reassembled transfer {transferId} type 0x{original[0]:X2} disagrees with the fragment header (0x{originalType:X2}); delivering anyway.");
+
+                Logger.Log($"Peersu!: reassembled fragmented message (transfer {transferId}, {original.Length} bytes, type 0x{(original.Length > 0 ? original[0] : 0):X2}).");
+
+                DispatchBuiltInMessage(original);
+                return;
+            }
+
+            DispatchBuiltInMessage(buffer);
+        }
+
+        /// <summary>
+        /// Applies the built-in protocol messages (host transfer, role swap, sync bias, ping/pong) and
+        /// delivers the remaining payload to <see cref="MessageReceived"/>. Shared by the relay and
+        /// loopback entry points (previously duplicated) so both transports behave identically.
+        /// </summary>
+        private void DispatchBuiltInMessage(byte[] buffer)
+        {
+            if (disposed || buffer == null || buffer.Length == 0)
+                return;
+
+            if (CoopProtocol.TryParseHostTransfer(buffer))
+            {
+                // host authority transferred in: take over, reassign the deterministic roles
+                // (new host = Aim) and let UI / song-select sync react via HostChanged.
+                setIsHost(true);
+                assignDeterministicRoles();
+                HostChanged?.Invoke();
+            }
+
+            if (CoopProtocol.TryParseRoleChange(buffer, out CoopRole peerRole))
+            {
+                PeerRole.Value = peerRole;
+                LocalRole.Value = CoopProtocol.Opposite(peerRole);
+                rolesExplicitlySet = true;
+            }
+
+            // built-in Part 5 protocol messages (handled here, not dispatched to consumers):
+            if (CoopProtocol.TryParseSyncBias(buffer, out CoopSyncBias receivedBias) && !isHost)
+            {
+                // Part 4 (Run 2): a locked/disabled UI subscriber on SyncBias.ValueChanged used to
+                // throw here and kill the relay receive pump; never let the mirror fail the pump.
+                try
+                {
+                    SyncBias.Value = receivedBias;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"Peersu!: failed to mirror the host's sync bias ({ex.Message}).");
+                }
+
+                return;
+            }
+
+            if (CoopProtocol.TryParsePing(buffer, out long pingTimestampMs))
+            {
+                SendMessage(CoopProtocol.PongPayload(pingTimestampMs), SendType.NoDelay);
+                return;
+            }
+
+            if (CoopProtocol.TryParsePong(buffer, out long pongTimestampMs))
+            {
+                updateRttFromPong(pongTimestampMs);
+                return;
+            }
+
+            MessageReceived?.Invoke(buffer);
         }
 
         /// <summary>
@@ -842,6 +1168,10 @@ namespace osu.Game.Online.Steam
                     SendMessage(CoopProtocol.PingPayload(nowMs), SendType.NoDelay);
                 }
             }
+
+            // GOALS.md Run 7 Part 1: pace queued fragment frames (LimitExceeded backpressure).
+            // Stale inbound reassemblies are pruned lazily inside DispatchReceivedPacket.
+            pumpFragmentSendQueue();
 
             try
             {
@@ -915,52 +1245,7 @@ namespace osu.Game.Online.Steam
             if (disposed || buffer == null || buffer.Length == 0)
                 return;
 
-            RunOnUpdateThread(() =>
-            {
-                if (CoopProtocol.TryParseHostTransfer(buffer))
-                {
-                    // mirrors the relay path's built-in host-transfer handling.
-                    setIsHost(true);
-                    assignDeterministicRoles();
-                    HostChanged?.Invoke();
-                }
-
-                if (CoopProtocol.TryParseRoleChange(buffer, out CoopRole peerRole))
-                {
-                    PeerRole.Value = peerRole;
-                    LocalRole.Value = CoopProtocol.Opposite(peerRole);
-                    rolesExplicitlySet = true;
-                }
-
-                // built-in Part 5 protocol messages (mirrors HandleRelayMessage):
-                if (CoopProtocol.TryParseSyncBias(buffer, out CoopSyncBias receivedBias) && !isHost)
-                {
-                    try
-                    {
-                        SyncBias.Value = receivedBias;
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.Log($"Peersu!: failed to mirror the host's sync bias ({ex.Message}).");
-                    }
-
-                    return;
-                }
-
-                if (CoopProtocol.TryParsePing(buffer, out long pingTimestampMs))
-                {
-                    SendMessage(CoopProtocol.PongPayload(pingTimestampMs), SendType.NoDelay);
-                    return;
-                }
-
-                if (CoopProtocol.TryParsePong(buffer, out long pongTimestampMs))
-                {
-                    updateRttFromPong(pongTimestampMs);
-                    return;
-                }
-
-                MessageReceived?.Invoke(buffer);
-            });
+            RunOnUpdateThread(() => DispatchReceivedPacket(buffer));
         }
 
         #endregion

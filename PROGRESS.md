@@ -1,9 +1,11 @@
 # PROGRESS.md — Peersu!
 
 ## Current Status
-- `GOALS.md` Run 6: **complete** — Parts 1–6 all done; `dist/peersu!/` freshly packaged from the final source.
+- `GOALS.md` Run 7 **in progress** — Part 1 done; Parts 2–6 remaining.
 
 ## Recent Log Entries
+
+- **[DONE] GOALS.md Run 7 Part 1 — universal transport-level chunking + send pacing + full-screen background over-zoom fix.** Any outbound message >12 KB is split into ≤12 KB `0x1B` frames (`CoopTransportFragment`: transferId/chunkIndex/totalChunks/originalType header, ≤1024 frames, oversized payloads refused not truncated); `LimitExceeded` frames go to a paced retry queue (exponential backoff capped 250 ms, ≤40 attempts) drained from `PumpMessages` instead of being dropped; inbound frames reassemble on the update thread (≤8 transfers, 30 s timeout, oldest-evicted, duplicate/out-of-order tolerant) then flow through the shared `DispatchBuiltInMessage` path (relay + loopback). Full-screen background: removed the `BackgroundScreen` parallax zoom multiplier so it renders at `Scale = Vector2.One` — with the existing `Background` base properties (`RelativeSizeAxes.Both`, `FillMode.Fill`, `Anchor/Origin.Centre`) and `RemoteCoopWorkingBeatmap`'s 1:1 relayed-thumbnail preference, peer framing now matches host 1:1 with no over-zoom and no black bars. `dotnet build osu.Desktop`: 0 warnings, 0 errors.
 
 - **[DONE] GOALS.md Run 6 Part 6 — Build & Package Verification.** `dotnet build osu.Desktop`: 0 warnings, 0 errors (Debug), and `package-release.ps1` succeeded end-to-end (osu.Desktop Release build + single-file win-x64 launcher publish, both 0 warnings / 0 errors), reassembling `dist\peersu!\` — `peersu!.exe` (327 KB), 342 files under `bin\`, fresh `logs\`. The packaged `bin\osu.Game.dll` postdates every Run 6 source edit, confirming the release carries the Part 5 peer-cursor / read-only mod-overlay changes. Run 6 is complete.
 
