@@ -203,20 +203,23 @@ namespace osu.Game.Online.Steam
             // supersede any transfer still streaming for an older request.
             int generation = ++audioGeneration;
 
-            var set = resolveSet(md5Hash);
+            var beatmap = beatmaps.QueryBeatmap(b => b.MD5Hash == md5Hash);
+            var set = beatmap?.BeatmapSet;
 
-            if (set == null)
+            if (set == null || set.DeletePending)
             {
                 Logger.Log($"Peersu!: cannot serve preview audio for {md5Hash} — the beatmap set is not in the local library.", LoggingTarget.Network);
                 sendAudioFailure(md5Hash, previewTimeMs, generation);
                 return;
             }
 
-            string path = set.GetPathForFile(set.Metadata.AudioFile);
+            // GetPathForFile returns a path relative to the game's hashed file store (not a plain disk
+            // path), so it must be resolved through the beatmap manager's storage rather than File.Exists.
+            string storagePath = set.GetPathForFile(set.Metadata.AudioFile);
 
-            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            if (string.IsNullOrEmpty(storagePath))
             {
-                Logger.Log($"Peersu!: cannot serve preview audio for {md5Hash} — the audio file is missing on disk.", LoggingTarget.Network);
+                Logger.Log($"Peersu!: cannot serve preview audio for {md5Hash} — no file record for {set.Metadata.AudioFile} in the library.", LoggingTarget.Network);
                 sendAudioFailure(md5Hash, previewTimeMs, generation);
                 return;
             }
@@ -228,7 +231,19 @@ namespace osu.Game.Online.Steam
 
                 try
                 {
-                    clip = extractPreviewClip(path, previewTimeMs, out resumeOffsetMs);
+                    using (var stream = beatmaps.GetWorkingBeatmap(beatmap)?.GetStream(storagePath))
+                    {
+                        if (stream == null)
+                        {
+                            Logger.Log($"Peersu!: cannot serve preview audio for {md5Hash} — the audio file is missing from storage ({storagePath}).", LoggingTarget.Network);
+                            clip = null;
+                            resumeOffsetMs = 0;
+                        }
+                        else
+                        {
+                            clip = extractPreviewClip(readFully(stream), set.Metadata.AudioFile, previewTimeMs, out resumeOffsetMs);
+                        }
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -253,14 +268,13 @@ namespace osu.Game.Online.Steam
         /// (non-MP3 / unparseable / preview time beyond the file) — the whole audio file (client resumes at
         /// <paramref name="resumeOffsetMs"/> within it).
         /// </summary>
-        private static byte[] extractPreviewClip(string path, int previewTimeMs, out int resumeOffsetMs)
+        private static byte[] extractPreviewClip(byte[] data, string audioFilename, int previewTimeMs, out int resumeOffsetMs)
         {
             resumeOffsetMs = 0;
 
-            var data = File.ReadAllBytes(path);
             int startMs = Math.Max(0, previewTimeMs);
 
-            if (path.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase))
+            if (Path.GetExtension(audioFilename).Equals(".mp3", StringComparison.OrdinalIgnoreCase))
             {
                 var sliced = trySliceMp3Preview(data, startMs, PreviewClipLengthMs);
 
@@ -269,13 +283,13 @@ namespace osu.Game.Online.Steam
 
                 if (data.Length > WholeFileFallbackMaxBytes)
                 {
-                    Logger.Log($"Peersu!: preview clip extraction failed for {path} and the audio file exceeds {WholeFileFallbackMaxBytes / 1024 / 1024} MB; skipping preview audio.", LoggingTarget.Network);
+                    Logger.Log($"Peersu!: preview clip extraction failed for {audioFilename} and the audio file exceeds {WholeFileFallbackMaxBytes / 1024 / 1024} MB; skipping preview audio.", LoggingTarget.Network);
                     return null;
                 }
             }
             else if (data.Length > WholeFileFallbackMaxBytes)
             {
-                Logger.Log($"Peersu!: non-MP3 audio {path} exceeds {WholeFileFallbackMaxBytes / 1024 / 1024} MB and cannot be sliced; skipping preview audio.", LoggingTarget.Network);
+                Logger.Log($"Peersu!: non-MP3 audio {audioFilename} exceeds {WholeFileFallbackMaxBytes / 1024 / 1024} MB and cannot be sliced; skipping preview audio.", LoggingTarget.Network);
                 return null;
             }
 
@@ -581,6 +595,16 @@ namespace osu.Game.Online.Steam
         private static readonly int[] mpeg1SampleRates = { 44100, 48000, 32000 };
         private static readonly int[] mpeg2SampleRates = { 22050, 24000, 16000 };
         private static readonly int[] mpeg25SampleRates = { 11025, 12000, 8000 };
+
+        /// <summary>Reads a stream to its end (the audio file store may not support length-seekable reads).</summary>
+        private static byte[] readFully(Stream stream)
+        {
+            using (var buffer = new MemoryStream())
+            {
+                stream.CopyTo(buffer);
+                return buffer.ToArray();
+            }
+        }
 
         /// <summary>
         /// Cuts <paramref name="data"/> at MP3 frame boundaries into [startMs, startMs + lengthMs]. Returns null
