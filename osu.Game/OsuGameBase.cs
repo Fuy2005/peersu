@@ -275,11 +275,6 @@ namespace osu.Game
         protected PeersuAssetRelay PeersuAssetRelay => peersuAssetRelay;
         private PeersuAssetRelay peersuAssetRelay;
 
-        /// <summary>Debounce window for preview-clip requests (ms) — only the settled host selection
-        /// asks the host for audio, so rapid scrolling doesn't hammer the relay.</summary>
-        private const double peersuPreviewClipRequestDebounceMs = 100;
-        private ScheduledDelegate peersuClipRequestHandle;
-
         private CoopInputSync peersuInputSync;
 
         private CoopGameplaySync peersuGameplaySync;
@@ -1130,8 +1125,8 @@ namespace osu.Game
 
             setPeersuGlobalBeatmap(preview);
 
-            // ask the host for the preview clip (debounced; no-op when already cached/in-flight).
-            schedulePeersuPreviewClipRequest(state.BeatmapMD5Hash, state.PreviewTime);
+            // ask the host for the preview clip immediately (no-op when already cached/in-flight).
+            requestPeersuPreviewClip(state.BeatmapMD5Hash, state.PreviewTime);
         }
 
         /// <summary>
@@ -1154,14 +1149,19 @@ namespace osu.Game
             }
         }
 
-        private void schedulePeersuPreviewClipRequest(string md5Hash, int previewTimeMs)
+        /// <summary>
+        /// Peersu!: request the host's preview clip for a selected map. No debounce — the request fires
+        /// immediately when a selection is applied so audio starts as soon as the relay allows. The relay
+        /// side is already safe to call this way: <see cref="PeersuAssetRelay.RequestPreviewClip"/> is a
+        /// no-op when the clip is cached or already in flight, and a request for a different map supersedes
+        /// the older transfer, so rapid scrolling can't stack transfers.
+        /// </summary>
+        private void requestPeersuPreviewClip(string md5Hash, int previewTimeMs)
         {
-            peersuClipRequestHandle?.Cancel();
-
             if (string.IsNullOrEmpty(md5Hash))
                 return;
 
-            peersuClipRequestHandle = Scheduler.AddDelayed(() => peersuAssetRelay.RequestPreviewClip(md5Hash, previewTimeMs), peersuPreviewClipRequestDebounceMs);
+            peersuAssetRelay.RequestPreviewClip(md5Hash, previewTimeMs);
         }
 
         /// <summary>
@@ -1742,7 +1742,6 @@ namespace osu.Game
 
             realm?.Dispose();
 
-            peersuClipRequestHandle?.Cancel();
             peersuAssetRelay?.Dispose();
             peersuGameplaySync?.Dispose();
             peersuInputSync?.Dispose();

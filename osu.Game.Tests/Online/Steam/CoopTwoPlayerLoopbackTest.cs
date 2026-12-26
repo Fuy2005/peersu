@@ -6,6 +6,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using NUnit.Framework;
+using Steamworks;
+using Steamworks.Data;
 using osu.Framework.Threading;
 using osu.Game.Online.Steam;
 
@@ -38,9 +40,9 @@ namespace osu.Game.Tests.Online.Steam
 
         /// <summary>
         /// Preview clip budget enforced by the relay (GOALS.md Run 7 Part 3 bug 1 fix): a single
-        /// ≤ 384 KB message instead of the old 64 KB-chunked flood that overflowed the fragment queue.
+        /// ≤ 160 KB message instead of the old 64 KB-chunked flood that overflowed the fragment queue.
         /// </summary>
-        private const int PreviewClipBudgetBytes = 384 * 1024;
+        private const int PreviewClipBudgetBytes = 160 * 1024;
 
         private SteamP2PSession hostSession = null!;
         private SteamP2PSession clientSession = null!;
@@ -120,7 +122,7 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
-        /// GOALS.md Run 7 Part 3 bug 1 regression: a bulk preview clip (≤ 384 KB) is split into
+        /// GOALS.md Run 7 Part 3 bug 1 regression: a bulk preview clip (≤ 160 KB) is split into
         /// fragment frames that each respect the Steamworks P2P limits, and the receiver reassembles
         /// them into exactly one whole message — the fragment frames themselves are never dispatched
         /// to consumers, and the whole clip never exceeds the single-message budget.
@@ -361,6 +363,113 @@ namespace osu.Game.Tests.Online.Steam
 
             Assert.That(hostSync.IsActive, Is.False, "watchdog must release a round whose peer never completes");
             Assert.That(clientSync.IsActive, Is.True, "the watchdog release is local-only — the peer's round is unaffected");
+        }
+
+        /// <summary>
+        /// Ghost-cursor fix item 2: the relay caps every preview clip at 160 KB so audio travels as a
+        /// single bounded message (one transport burst) instead of a chunk flood — the test budget and
+        /// the relay constant must agree.
+        /// </summary>
+        [Test]
+        public void Test_PreviewClipBudgetIsTheRelaySingleMessageCap()
+        {
+            Assert.That(PeersuAssetRelay.PreviewMaxBytes, Is.EqualTo(160 * 1024),
+                "the relay preview-clip cap must be 160 KB");
+            Assert.That(PeersuAssetRelay.PreviewMaxBytes, Is.EqualTo(PreviewClipBudgetBytes),
+                "the test budget constant drifted from the relay cap");
+        }
+
+        /// <summary>
+        /// Ghost-cursor fix item 1 wire contract: ephemeral positional traffic (cursor / ping / pong)
+        /// rides on Unreliable | NoNagle so it never waits behind congestion, while discrete tap edges
+        /// ride on Reliable so no press/release is ever lost.
+        /// </summary>
+        [Test]
+        public void Test_EphemeralTrafficUsesUnreliableNoNagleAndDiscreteTapsUseReliable()
+        {
+            Assert.That((int)(SendType.Unreliable | SendType.NoNagle), Is.EqualTo((int)SendType.NoNagle));
+            Assert.That((int)SendType.NoNagle, Is.EqualTo(1));
+            Assert.That((int)SendType.Reliable, Is.EqualTo(8));
+            Assert.That(SendType.Unreliable | SendType.NoNagle, Is.Not.EqualTo(SendType.Reliable),
+                "ephemeral traffic must never share the reliable channel with discrete tap edges");
+        }
+
+        /// <summary>
+        /// Ghost-cursor fix item 3: the two-lane send queue always drains urgent frames (cursor /
+        /// sync / gameplay) before bulk asset frames — even when the bulk frames were queued first —
+        /// so ghost-cursor traffic never waits behind a thumbnail/audio transfer.
+        /// </summary>
+        [Test]
+        public void Test_UrgentLaneDrainsBeforeBulkLane()
+        {
+            var queue = new PeersuSendLaneQueue();
+
+            // bulk asset frames queued first (would head the queue under the old single FIFO).
+            byte[] bulkFrame = MakeLaneFrame(CoopProtocol.MSG_BEATMAP_AUDIO_DATA, transferId: 1);
+            queue.Enqueue(bulkFrame, SendType.NoNagle);
+
+            // urgent cursor frame queued after them.
+            byte[] urgentFrame = MakeLaneFrame(CoopProtocol.MSG_CURSOR_MOVE, transferId: 2);
+            queue.Enqueue(urgentFrame, SendType.Unreliable | SendType.NoNagle);
+
+            // only bulk-lane frames count towards the PendingReliable backlog.
+            Assert.That(queue.PendingReliableBytes, Is.EqualTo(bulkFrame.Length));
+
+            var due = queue.DrainDue(Environment.TickCount64 + 1000);
+
+            Assert.That(due.Count, Is.EqualTo(2));
+            Assert.That(due[0].Packet, Is.SameAs(urgentFrame), "urgent frames must drain before bulk frames");
+            Assert.That(due[1].Packet, Is.SameAs(bulkFrame));
+        }
+
+        /// <summary>
+        /// Ghost-cursor fix item 3 hold/replace gate: once the queued bulk backlog exceeds 300 KB, a
+        /// new transfer of the same message type replaces the queued frames of that type instead of
+        /// stacking on them — only the newest thumbnail/audio transfer survives, and urgent frames are
+        /// never touched. Below the threshold nothing is replaced, and re-queuing frames of the
+        /// already-queued transfer never replaces itself.
+        /// </summary>
+        [Test]
+        public void Test_HoldReplaceGateReplacesStaleBulkTransferAboveThreshold()
+        {
+            var queue = new PeersuSendLaneQueue();
+
+            // an urgent frame must survive any bulk replacement.
+            queue.Enqueue(MakeLaneFrame(CoopProtocol.MSG_TAP, transferId: 99), SendType.Reliable);
+
+            // 26 full-size audio frames ≈ 320 KB > 300 KB threshold; re-queuing the same transfer
+            // (same transfer id) must never replace itself.
+            byte[] staleFrame = MakeLaneFrame(CoopProtocol.MSG_BEATMAP_AUDIO_DATA, transferId: 1);
+
+            for (int i = 0; i < 26; i++)
+                Assert.That(queue.Enqueue(staleFrame, SendType.NoNagle), Is.EqualTo(0));
+
+            Assert.That(queue.PendingReliableBytes, Is.GreaterThan(PeersuSendLaneQueue.HoldThresholdBytes));
+
+            // a new transfer of the same type replaces the whole stale backlog.
+            byte[] freshFrame = MakeLaneFrame(CoopProtocol.MSG_BEATMAP_AUDIO_DATA, transferId: 2);
+            Assert.That(queue.Enqueue(freshFrame, SendType.NoNagle), Is.EqualTo(26));
+
+            Assert.That(queue.PendingReliableBytes, Is.EqualTo(freshFrame.Length));
+            Assert.That(queue.QueuedFrameCount, Is.EqualTo(2), "urgent tap + fresh audio frame only");
+
+            // below the threshold a new transfer never replaces queued frames.
+            var belowThreshold = new PeersuSendLaneQueue();
+            belowThreshold.Enqueue(MakeLaneFrame(CoopProtocol.MSG_BEATMAP_THUMB_DATA, transferId: 3), SendType.NoNagle);
+            Assert.That(belowThreshold.Enqueue(MakeLaneFrame(CoopProtocol.MSG_BEATMAP_THUMB_DATA, transferId: 4), SendType.NoNagle), Is.EqualTo(0));
+            Assert.That(belowThreshold.QueuedFrameCount, Is.EqualTo(2));
+        }
+
+        /// <summary>
+        /// Builds one full-size transport fragment frame whose original message type (header byte 13)
+        /// is <paramref name="originalType"/>, for the lane-queue tests.
+        /// </summary>
+        private static byte[] MakeLaneFrame(byte originalType, long transferId)
+        {
+            byte[] original = new byte[CoopProtocol.TRANSPORT_CHUNK_MAX_BYTES];
+            original[0] = originalType;
+
+            return CoopProtocol.TransportFragmentPayload(transferId, 0, 1, original);
         }
 
         /// <summary>

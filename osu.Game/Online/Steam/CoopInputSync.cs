@@ -183,7 +183,8 @@ namespace osu.Game.Online.Steam
         /// <summary>
         /// Screen-space menu cursor position. Normalized to 0..1 of the window (normX = x / drawWidth,
         /// normY = y / drawHeight, both clamped) so the position maps 1:1 onto the receiver's window regardless
-        /// of resolution / window size. Sent with <see cref="SendType.NoDelay"/> at ~60 Hz whenever a co-op
+        /// of resolution / window size. Sent with <see cref="SendType.Unreliable"/> | <see cref="SendType.NoNagle"/>
+        /// (ephemeral positional data) at ~60 Hz whenever a co-op
         /// session is active and unpaused gameplay is not running, plus a ~250 ms keep-alive while idle, so both
         /// peers can mirror each other's menu cursor. Unlike gameplay input this is role-agnostic — both the Aim
         /// and Tap peers send and receive it.
@@ -301,26 +302,28 @@ namespace osu.Game.Online.Steam
 
         /// <summary>
         /// Streams a cursor position (gamefield coordinates) to the peer. Only the cursor-owning peer sends
-        /// cursor data; returns false otherwise or when no peer is connected.
+        /// cursor data; returns false otherwise or when no peer is connected. Ephemeral positional data —
+        /// unreliable + no-nagle keeps the freshest sample flowing without retransmit stalls.
         /// </summary>
         public bool SendCursorMove(Vector2 gamefieldPosition)
         {
             if (disposed || !IsCursorSender)
                 return false;
 
-            return session.SendMessage(CoopProtocol.CursorMovePayload(gamefieldPosition), SendType.NoDelay);
+            return session.SendMessage(CoopProtocol.CursorMovePayload(gamefieldPosition), SendType.Unreliable | SendType.NoNagle);
         }
 
         /// <summary>
         /// Streams a single tap edge (press or release) to the peer. Only the tap-owning peer sends taps;
-        /// returns false otherwise or when no peer is connected.
+        /// returns false otherwise or when no peer is connected. Discrete input events are reliable —
+        /// a lost edge would desync the hit sequence.
         /// </summary>
         public bool SendTap(int actionCode, bool pressed)
         {
             if (disposed || !IsTapSender)
                 return false;
 
-            return session.SendMessage(CoopProtocol.TapPayload(actionCode, pressed), SendType.NoNagle);
+            return session.SendMessage(CoopProtocol.TapPayload(actionCode, pressed), SendType.Reliable);
         }
 
         /// <summary>
@@ -339,14 +342,15 @@ namespace osu.Game.Online.Steam
         /// Streams the local menu cursor position (normalized to 0..1 of the window) and the current left-button
         /// press state to the peer. Role-agnostic: unlike gameplay cursor/tap streaming, both the Aim and Tap peers
         /// send and receive menu cursors so each can draw the other's ghost cursor (including click feedback) while
-        /// in menus. Returns false when disposed or no peer is connected.
+        /// in menus. Ephemeral positional data — unreliable + no-nagle; returns false when disposed or no peer is
+        /// connected.
         /// </summary>
         public bool SendMenuCursor(float normalizedX, float normalizedY, bool isPressed)
         {
             if (disposed || !IsActive)
                 return false;
 
-            return session.SendMessage(CoopProtocol.MenuCursorPayload(normalizedX, normalizedY, isPressed), SendType.NoDelay);
+            return session.SendMessage(CoopProtocol.MenuCursorPayload(normalizedX, normalizedY, isPressed), SendType.Unreliable | SendType.NoNagle);
         }
 
         /// <summary>

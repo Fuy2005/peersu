@@ -30,7 +30,7 @@ namespace osu.Game.Online.Steam
     /// downscales the set's background to a ≤640px JPEG and sends it as a single payload.</description></item>
     /// <item><description><b>Preview clips</b> (<see cref="CoopProtocol.BeatmapAudioRequestPayload"/>) — the host
     /// cuts an ~18s window starting at the map's preview time (frame-boundary MP3 slice, byte-slice or
-    /// whole-file fallback), capped at 384 KB and sent as a single bounded message.</description></item>
+    /// whole-file fallback), capped at 160 KB and sent as a single bounded message.</description></item>
     /// </list>
     /// The host side answers requests for maps it owns; the client side reassembles chunks strictly in order,
     /// caches the results in small LRU stores, and raises <see cref="ThumbnailReceived"/> / <see cref="ClipReceived"/>
@@ -61,11 +61,12 @@ namespace osu.Game.Online.Steam
         private const int PreviewClipLengthMs = 18000;
 
         /// <summary>
-        /// Hard cap for a relayed preview-audio transfer (384 KB). The extractor bounds every clip to
+        /// Hard cap for a relayed preview-audio transfer (160 KB). The extractor bounds every clip to
         /// this size so it goes out as a single <see cref="CoopProtocol.MSG_BEATMAP_AUDIO_DATA"/> message
         /// (one transport-fragment burst) instead of flooding the fragment send queue with paced chunks.
+        /// Internal so the loopback tests can assert the single-message budget.
         /// </summary>
-        private const int PreviewMaxBytes = 384 * 1024;
+        internal const int PreviewMaxBytes = 160 * 1024;
 
         /// <summary>Requests are retried at most every few seconds (a lost request must not block forever).</summary>
         private const long RequestRetryIntervalMs = 5000;

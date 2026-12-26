@@ -195,18 +195,6 @@ namespace osu.Game.Online.Steam
         #region transport-level fragmentation (GOALS.md Run 7 Part 1)
 
         /// <summary>
-        /// Maximum fragment frames kept awaiting a send-queue retry. Bounded so a sustained
-        /// <see cref="Result.LimitExceeded"/> condition cannot grow the queue without limit. Sized for
-        /// the largest single co-op transfer (a 384 KB preview-audio clip = 32 frames) plus several
-        /// concurrent thumbnail transfers, so a burst of bulk frames cannot overflow the queue and
-        /// drop frames of other transfers.
-        /// </summary>
-        private const int MAX_PENDING_FRAGMENT_SEND = 1024;
-
-        /// <summary>Maximum send attempts for one fragment frame before it is dropped (paced retries).</summary>
-        private const int FRAGMENT_SEND_MAX_ATTEMPTS = 40;
-
-        /// <summary>
         /// Maximum number of partially-received fragment transfers kept at once (oldest evicted). Sized
         /// so concurrent asset streams (thumbnails + preview audio per beatmap) never collide with the
         /// reassembly map — a full map previously evicted healthy transfers and broke asset delivery.
@@ -219,32 +207,17 @@ namespace osu.Game.Online.Steam
         /// <summary>Monotonic source of <see cref="CoopProtocol.MSG_TRANSPORT_FRAGMENT"/> transfer ids.</summary>
         private long nextFragmentTransferId;
 
-        /// <summary>Fragment frames queued for paced retry after <see cref="Result.LimitExceeded"/>.</summary>
-        private readonly List<PendingFragmentSend> pendingFragmentSends = new List<PendingFragmentSend>();
-
-        /// <summary>Guards <see cref="pendingFragmentSends"/> (written from send threads and the update thread).</summary>
-        private readonly object sendQueueLock = new object();
+        /// <summary>
+        /// Two-lane paced retry queue for fragment frames: lane 0 (urgent control frames) drains before
+        /// lane 1 (bulk thumbnail / preview-audio frames), and a newly starting bulk transfer replaces
+        /// queued frames of its type once the queued bulk backlog exceeds 300 KB. Facepunch.Steamworks
+        /// 2.3.3 exposes no native connection-lane API, so the priority/gating is enforced here
+        /// (see <see cref="PeersuSendLaneQueue"/>).
+        /// </summary>
+        private readonly PeersuSendLaneQueue sendLanes = new PeersuSendLaneQueue();
 
         /// <summary>Inbound fragment frames awaiting completion, keyed by transfer id.</summary>
         private readonly Dictionary<long, FragmentReassembly> fragmentReassemblies = new Dictionary<long, FragmentReassembly>();
-
-        /// <summary>One fragment frame awaiting a send-queue retry.</summary>
-        private class PendingFragmentSend
-        {
-            public byte[] Packet { get; set; }
-            public SendType SendType { get; set; }
-            public int Attempts;
-            public long NextAttemptMs;
-
-            /// <summary>
-            /// Whether this frame carries bulk asset-streaming data (thumbnail/audio chunk, message types
-            /// 0x14/0x16). Bulk frames are retried only after every control frame in the queue has
-            /// drained, so round/playback control never starves behind a large asset transfer.
-            /// </summary>
-            public bool IsBulk =>
-                Packet != null && Packet.Length > 13
-                && (Packet[13] == CoopProtocol.MSG_BEATMAP_THUMB_DATA || Packet[13] == CoopProtocol.MSG_BEATMAP_AUDIO_DATA);
-        }
 
         /// <summary>Reassembly state for one in-flight fragment transfer.</summary>
         private class FragmentReassembly
@@ -642,9 +615,13 @@ namespace osu.Game.Online.Steam
 
                 if (result == Result.LimitExceeded)
                 {
-                    // relay send buffer saturated: pace this frame through the retry queue and keep
-                    // pushing the remaining chunks — the receiver tolerates out-of-order arrival.
-                    EnqueueFragmentSend(frame, sendType);
+                    // relay send buffer saturated: pace this frame through the two-lane retry queue and
+                    // keep pushing the remaining chunks — the receiver tolerates out-of-order arrival.
+                    int replaced = sendLanes.Enqueue(frame, sendType);
+
+                    if (replaced > 0)
+                        Logger.Log($"Peersu!: queued bulk backlog exceeds {PeersuSendLaneQueue.HoldThresholdBytes} bytes — replaced {replaced} stale queued frame(s) of the same transfer type.");
+
                     continue;
                 }
 
@@ -656,68 +633,16 @@ namespace osu.Game.Online.Steam
             return true;
         }
 
-        /// <summary>Queues a fragment frame for paced retry (update-thread pump).</summary>
-        private void EnqueueFragmentSend(byte[] frame, SendType sendType)
-        {
-            lock (sendQueueLock)
-            {
-                if (pendingFragmentSends.Count >= MAX_PENDING_FRAGMENT_SEND)
-                {
-                    Logger.Log("Peersu!: fragment send queue is full; dropping the oldest queued frame.");
-                    pendingFragmentSends.RemoveAt(0);
-                }
-
-                pendingFragmentSends.Add(new PendingFragmentSend
-                {
-                    Packet = frame,
-                    SendType = sendType,
-                    Attempts = 1,
-                    NextAttemptMs = Environment.TickCount64 + 25,
-                });
-            }
-        }
-
         /// <summary>
-        /// Retries queued fragment frames once their backoff elapsed. Called every update frame from
-        /// <see cref="PumpMessages"/>; frames that keep hitting <see cref="Result.LimitExceeded"/> back
-        /// off exponentially and are dropped after <see cref="FRAGMENT_SEND_MAX_ATTEMPTS"/> attempts.
+        /// Drains fragment frames whose retry deadline has arrived, lane 0 (urgent control frames)
+        /// strictly before lane 1 (bulk thumbnail / preview-audio frames). Called from
+        /// <see cref="PumpMessages"/> every frame; frames that keep hitting <see cref="Result.LimitExceeded"/>
+        /// are re-queued with exponential backoff and dropped after <see cref="PeersuSendLaneQueue.MaxAttempts"/>
+        /// attempts.
         /// </summary>
         private void pumpFragmentSendQueue()
         {
             if (disposed)
-                return;
-
-            PendingFragmentSend[] due = null;
-
-            lock (sendQueueLock)
-            {
-                if (pendingFragmentSends.Count == 0)
-                    return;
-
-                long nowMs = Environment.TickCount64;
-                var ready = new List<PendingFragmentSend>();
-
-                for (int i = pendingFragmentSends.Count - 1; i >= 0; i--)
-                {
-                    if (pendingFragmentSends[i].NextAttemptMs <= nowMs)
-                    {
-                        ready.Add(pendingFragmentSends[i]);
-                        pendingFragmentSends.RemoveAt(i);
-                    }
-                }
-
-                if (ready.Count > 0)
-                {
-                    ready.Reverse();
-
-                    // control frames drain before bulk asset frames (stable order within each group),
-                    // so a saturated queue never delays round/playback control behind a large transfer.
-                    ready = ready.OrderBy(pending => pending.IsBulk).ToList();
-                    due = ready.ToArray();
-                }
-            }
-
-            if (due == null)
                 return;
 
             if (!hasActiveConnection)
@@ -726,7 +651,9 @@ namespace osu.Game.Online.Steam
                 return;
             }
 
-            foreach (PendingFragmentSend pending in due)
+            List<PeersuSendLaneQueue.Entry> due = sendLanes.DrainDue(Environment.TickCount64);
+
+            foreach (PeersuSendLaneQueue.Entry pending in due)
             {
                 if (disposed)
                     break;
@@ -742,33 +669,27 @@ namespace osu.Game.Online.Steam
                     continue;
                 }
 
-                pending.Attempts++;
-
-                if (pending.Attempts > FRAGMENT_SEND_MAX_ATTEMPTS)
-                {
-                    Logger.Log($"Peersu!: queued fragment send exceeded {FRAGMENT_SEND_MAX_ATTEMPTS} attempts; dropping it.");
-                    continue;
-                }
-
-                // exponential backoff capped at 250 ms — keeps retrying without flooding a saturated buffer.
-                long backoffMs = Math.Min(25L << Math.Min(pending.Attempts - 1, 4), 250);
-                pending.NextAttemptMs = Environment.TickCount64 + backoffMs;
-
-                lock (sendQueueLock)
-                    pendingFragmentSends.Add(pending);
+                if (!sendLanes.Reschedule(pending))
+                    Logger.Log($"Peersu!: queued fragment send exceeded {PeersuSendLaneQueue.MaxAttempts} attempts; dropping it.");
             }
         }
+
+        /// <summary>
+        /// Bytes of bulk-lane (thumbnail / preview-audio) frames currently queued for retry — the
+        /// application-level PendingReliable proxy (Facepunch.Steamworks 2.3.3 exposes no native
+        /// <c>QuickStatus()</c>). Drives the hold/replace gate and diagnostics.
+        /// </summary>
+        public long PendingReliableBytes => sendLanes.PendingReliableBytes;
 
         /// <summary>Drops every queued fragment frame (connection loss / session teardown).</summary>
         private void clearPendingFragmentSends()
         {
-            lock (sendQueueLock)
-            {
-                if (pendingFragmentSends.Count > 0)
-                    Logger.Log($"Peersu!: dropping {pendingFragmentSends.Count} queued fragment frame(s) (connection closed).");
+            int queued = sendLanes.QueuedFrameCount;
 
-                pendingFragmentSends.Clear();
-            }
+            if (queued > 0)
+                Logger.Log($"Peersu!: dropping {queued} queued fragment frame(s) (connection closed).");
+
+            sendLanes.Clear();
         }
 
         /// <summary>
@@ -778,21 +699,7 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public void DiscardPendingFragmentSends(byte originalType)
         {
-            int discarded = 0;
-
-            lock (sendQueueLock)
-            {
-                for (int i = pendingFragmentSends.Count - 1; i >= 0; i--)
-                {
-                    byte[] packet = pendingFragmentSends[i].Packet;
-
-                    if (packet != null && packet.Length > 13 && packet[13] == originalType)
-                    {
-                        pendingFragmentSends.RemoveAt(i);
-                        discarded++;
-                    }
-                }
-            }
+            int discarded = sendLanes.DiscardByOriginalType(originalType);
 
             if (discarded > 0)
                 Logger.Log($"Peersu!: discarded {discarded} queued fragment frame(s) of message type 0x{originalType:X2} (superseded transfer).");
@@ -1185,7 +1092,8 @@ namespace osu.Game.Online.Steam
 
             if (CoopProtocol.TryParsePing(buffer, out long pingTimestampMs))
             {
-                SendMessage(CoopProtocol.PongPayload(pingTimestampMs), SendType.NoDelay);
+                // ephemeral latency probe — unreliable is fine; a lost pong just skips one sample.
+                SendMessage(CoopProtocol.PongPayload(pingTimestampMs), SendType.Unreliable | SendType.NoNagle);
                 return;
             }
 
@@ -1219,7 +1127,8 @@ namespace osu.Game.Online.Steam
                 if (nowMs - lastPingSentTimeMs >= PING_INTERVAL_MS)
                 {
                     lastPingSentTimeMs = nowMs;
-                    SendMessage(CoopProtocol.PingPayload(nowMs), SendType.NoDelay);
+                    // ephemeral latency probe — unreliable is fine; a lost ping just skips one RTT sample.
+                    SendMessage(CoopProtocol.PingPayload(nowMs), SendType.Unreliable | SendType.NoNagle);
                 }
             }
 
