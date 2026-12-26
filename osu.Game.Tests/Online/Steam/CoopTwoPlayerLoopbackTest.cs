@@ -27,10 +27,7 @@ namespace osu.Game.Tests.Online.Steam
     /// <item>round lifecycle transitions including restart-after-deactivation reactivation
     ///       (GOALS.md Run 7 Part 3 bug 2 regression),</item>
     /// <item>orphaned-round prevention: pre-gameplay abort notification and completion-watchdog
-    ///       self-heal so a round can never stay stuck active (transfer-host button regression),</item>
-    /// <item>consecutive host transfers (A → B → A → B): authority/role flips, Transfer-Host button
-    ///       gating, and the demoted peer accepting the new host's fresh carousel sequence counter
-    ///       (GOALS.md Run 7 Part 3 regression).</item>
+    ///       self-heal so a round can never stay stuck active (stuck-round regression).</item>
     /// </list>
     /// </summary>
     [TestFixture]
@@ -316,143 +313,10 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
-        /// GOALS.md Run 7 Part 3 (host transfer): three consecutive authority swaps (A → B → A → B)
-        /// must keep both peers in sync — the <see cref="SteamP2PSession.IsHost"/> flag, the
-        /// Transfer-Host button predicate, and the deterministic Aim/Tap roles flip on every swap,
-        /// and the demoted peer must immediately accept the newly promoted host's carousel
-        /// state/selection/scroll even though the new host restarts its viewport sequence counter
-        /// (a stale seed left over from the previous host would otherwise reject every fresh
-        /// snapshot and freeze the mirror).
-        /// </summary>
-        [Test]
-        public void Test_ConsecutiveHostTransfersSwapAuthorityAndCarouselState()
-        {
-            var hostSelectSync = new CoopSongSelectSync(hostSession);
-            var clientSelectSync = new CoopSongSelectSync(clientSession);
-            var hostGameplaySync = new CoopGameplaySync(hostSession);
-            var clientGameplaySync = new CoopGameplaySync(clientSession);
-
-            try
-            {
-                int hostChangedFires = 0;
-                hostSession.HostChanged += () => hostChangedFires++;
-                clientSession.HostChanged += () => hostChangedFires++;
-
-                // A → B → A → B: even swaps promote the client session, odd swaps promote the host session.
-                for (int swap = 0; swap < 3; swap++)
-                {
-                    bool clientPromoted = swap % 2 == 0;
-
-                    SteamP2PSession from = clientPromoted ? hostSession : clientSession;
-                    SteamP2PSession to = clientPromoted ? clientSession : hostSession;
-                    CoopSongSelectSync fromSync = clientPromoted ? hostSelectSync : clientSelectSync;
-                    CoopSongSelectSync toSync = clientPromoted ? clientSelectSync : hostSelectSync;
-                    CoopGameplaySync fromGameplaySync = clientPromoted ? hostGameplaySync : clientGameplaySync;
-                    CoopGameplaySync toGameplaySync = clientPromoted ? clientGameplaySync : hostGameplaySync;
-
-                    // The current host drives the carousel first. The high sequence id becomes the
-                    // stale seed that the promoted peer must discard before it can accept the new
-                    // host's fresh counter.
-                    long staleSequence = 100 + swap * 10;
-                    string beforeTitle = $"BeforeSwap{swap}";
-
-                    Assert.That(fromSync.PushLocalState(MakeSelectState(beforeTitle)), Is.True);
-                    Assert.That(fromSync.PushViewport(MakeViewport(staleSequence, beforeTitle)), Is.True);
-
-                    PumpUntil(() => toSync.State.Value.Title == beforeTitle
-                                   && toSync.LatestViewport?.SequenceId == staleSequence);
-
-                    Assert.That(toSync.LatestViewport?.SequenceId, Is.EqualTo(staleSequence));
-                    Assert.That(toSync.LatestViewport?.SearchText, Is.EqualTo(beforeTitle));
-
-                    // Only the current host may hand authority over.
-                    Assert.That(to.TransferHost(), Is.False, "a non-host must not be able to transfer host");
-                    Assert.That(from.IsHost, Is.True);
-
-                    // The swap itself.
-                    Assert.That(from.TransferHost(), Is.True);
-
-                    PumpUntil(() => to.IsHost && !from.IsHost);
-
-                    // 1. Authority/role flags flip cleanly on both sides and the connection survives.
-                    Assert.That(to.IsHost, Is.True);
-                    Assert.That(from.IsHost, Is.False);
-                    Assert.That(to.IsCoopSessionActive, Is.True);
-                    Assert.That(from.IsCoopSessionActive, Is.True);
-                    Assert.That(to.State.Value, Is.EqualTo(SteamSessionState.Connected));
-                    Assert.That(from.State.Value, Is.EqualTo(SteamSessionState.Connected));
-                    Assert.That(to.PeerCount.Value, Is.EqualTo(1));
-                    Assert.That(from.PeerCount.Value, Is.EqualTo(1));
-
-                    // The Transfer-Host button predicate (CoopTransferHostButton.updateVisibility) is
-                    // visible only for the current host. The drawable needs a live game host, but it
-                    // re-evaluates exactly these session signals on every HostChanged / IsHostBindable change.
-                    Assert.That(TransferHostButtonVisible(to, toGameplaySync), Is.True,
-                        $"swap {swap}: the newly promoted host must show the Transfer-Host button");
-                    Assert.That(TransferHostButtonVisible(from, fromGameplaySync), Is.False,
-                        $"swap {swap}: the demoted peer must not show the Transfer-Host button");
-
-                    // Deterministic roles: the new host takes Aim, the demoted player takes Tap.
-                    Assert.That(to.LocalRole.Value, Is.EqualTo(CoopRole.Aim));
-                    Assert.That(from.LocalRole.Value, Is.EqualTo(CoopRole.Tap));
-                    Assert.That(to.PeerRole.Value, Is.EqualTo(CoopRole.Tap));
-                    Assert.That(from.PeerRole.Value, Is.EqualTo(CoopRole.Aim));
-
-                    // HostChanged fired once on each side for this swap.
-                    Assert.That(hostChangedFires, Is.EqualTo((swap + 1) * 2),
-                        $"swap {swap}: HostChanged must fire on both peers");
-
-                    // The promoted peer discarded the stale viewport seed — otherwise the new host's
-                    // fresh counter (starting again at 1) would be rejected by the ordering guard.
-                    Assert.That(toSync.LatestViewport, Is.Null, $"swap {swap}: the stale viewport seed must be cleared");
-                    Assert.That(fromSync.LatestViewport, Is.Null);
-
-                    // 2. The newly promoted host can immediately drive state updates: a fresh sequence
-                    //    counter that a stale seed would have rejected must be accepted without stalling.
-                    string afterTitle = $"AfterSwap{swap}-1";
-
-                    Assert.That(toSync.PushLocalState(MakeSelectState(afterTitle)), Is.True);
-                    Assert.That(toSync.PushViewport(MakeViewport(1, afterTitle)), Is.True);
-
-                    PumpUntil(() => fromSync.State.Value.Title == afterTitle
-                                   && fromSync.LatestViewport?.SequenceId == 1);
-
-                    Assert.That(fromSync.LatestViewport?.SequenceId, Is.EqualTo(1),
-                        "the demoted peer must accept the new host's fresh sequence numbering");
-                    Assert.That(fromSync.LatestViewport?.ScrollOffset, Is.EqualTo(123.5));
-                    Assert.That(fromSync.State.Value.Title, Is.EqualTo(afterTitle));
-
-                    // …and it can keep driving updates immediately afterwards.
-                    string afterTitle2 = $"AfterSwap{swap}-2";
-
-                    Assert.That(toSync.PushLocalState(MakeSelectState(afterTitle2)), Is.True);
-                    Assert.That(toSync.PushViewport(MakeViewport(2, afterTitle2)), Is.True);
-
-                    PumpUntil(() => fromSync.State.Value.Title == afterTitle2
-                                   && fromSync.LatestViewport?.SequenceId == 2);
-
-                    Assert.That(fromSync.LatestViewport?.SequenceId, Is.EqualTo(2));
-                    Assert.That(fromSync.State.Value.Title, Is.EqualTo(afterTitle2));
-                }
-
-                // Gameplay never started, so the button predicate stays gated purely by host state.
-                Assert.That(hostGameplaySync.IsActive, Is.False);
-                Assert.That(clientGameplaySync.IsActive, Is.False);
-            }
-            finally
-            {
-                hostSelectSync.Dispose();
-                clientSelectSync.Dispose();
-                hostGameplaySync.Dispose();
-                clientGameplaySync.Dispose();
-            }
-        }
-
-        /// <summary>
         /// A round aborted before gameplay start (unowned map, resolution failure, user navigating away)
         /// must not leave the peer holding an orphaned active round — the abort is broadcast as a load
         /// cancel so the peer's loader releases immediately instead of waiting out the ready-timeout
-        /// fallback and then stranding an active round (which hides the transfer-host button).
+        /// fallback and then stranding an active round (a phantom round neither player can exit).
         /// </summary>
         [Test]
         public void Test_PreGameplayAbortNotifiesPeerAndReleasesBothRounds()
@@ -540,46 +404,6 @@ namespace osu.Game.Tests.Online.Steam
 
             return data;
         }
-
-        /// <summary>Builds a selection-state snapshot tagged with <paramref name="title"/> so the receiver can identify it.</summary>
-        private static CoopSongSelectState MakeSelectState(string title) => new CoopSongSelectState
-        {
-            BeatmapSetOnlineID = 1234,
-            BeatmapOnlineID = 5678,
-            BeatmapMD5Hash = "loopbackmd5loopbackmd5loopbackmd5",
-            Title = title,
-            Artist = "peersu!",
-            Creator = "loopback",
-            DifficultyName = "Another",
-            StarRating = 5.5,
-            BPM = 180,
-            Length = 120,
-        };
-
-        /// <summary>Builds a viewport snapshot with the given sequence id and search text so the receiver can identify it.</summary>
-        private static CoopSongSelectViewport MakeViewport(long sequenceId, string searchText) => new CoopSongSelectViewport
-        {
-            SequenceId = sequenceId,
-            SelectedIndex = 3,
-            ScrollOffset = 123.5,
-            ViewportHeight = 400,
-            ContentHeight = 2000,
-            TotalFilteredCount = 10,
-            SearchText = searchText,
-            SortMode = "Beatmap",
-            GroupMode = "None",
-        };
-
-        /// <summary>
-        /// Mirrors the visibility predicate of the Transfer-Host toolbar button
-        /// (<c>CoopTransferHostButton.updateVisibility</c>): an active co-op session, the local peer is the
-        /// host, and no gameplay round is running. The drawable itself needs a live game host, but it
-        /// re-evaluates exactly these session signals on every <c>HostChanged</c> / <c>IsHostBindable</c>
-        /// change — note <c>IsHostBindable</c> only tracks on the real update thread, so the predicate is
-        /// checked against the plain <see cref="SteamP2PSession.IsHost"/> flag here.
-        /// </summary>
-        private static bool TransferHostButtonVisible(SteamP2PSession session, CoopGameplaySync gameplaySync)
-            => session.IsCoopSessionActive && session.IsHost && gameplaySync?.IsActive != true;
 
         /// <summary>Pumps both schedulers until <paramref name="condition"/> holds or the timeout expires.</summary>
         private void PumpUntil(Func<bool> condition)

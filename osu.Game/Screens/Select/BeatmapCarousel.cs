@@ -123,8 +123,9 @@ namespace osu.Game.Screens.Select
 
         /// <summary>
         /// Peersu! (GOALS.md Run 7 Part 3): force a clean layout pass — invalidate every reusable panel and
-        /// re-run the filter. Used immediately after a host transfer so the carousel never keeps displaying
-        /// the previous host's cards at their old positions (bunched/overlapping panels, stale layout
+        /// re-run the filter. Used when the song-select role is re-evaluated (e.g. the session state
+        /// changes while song select is open) so the carousel never keeps displaying cards from a
+        /// previous mirror session at their old positions (bunched/overlapping panels, stale layout
         /// height, scroll pinned to a stale offset). Safe to call in either role: with a coop drive active
         /// it re-lays out the host's cards, without one it re-runs the local filters.
         /// </summary>

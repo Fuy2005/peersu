@@ -782,9 +782,8 @@ namespace osu.Game.Online.Steam
         /// start but can't enter gameplay — unowned map with no downloadable source, resolution failure,
         /// or the user left song select while the background download was still pending). Notifies the
         /// peer via the load-cancel broadcast so the peer's loader releases immediately instead of
-        /// waiting out the ready-timeout fallback and then holding an orphaned active round (which used
-        /// to leave the transfer-host button hidden forever on the peer). Idempotent; safe to call from
-        /// any state.
+        /// waiting out the ready-timeout fallback and then holding an orphaned active round.
+        /// Idempotent; safe to call from any state.
         /// </summary>
         public void AbortRound()
         {
@@ -799,8 +798,8 @@ namespace osu.Game.Online.Steam
         /// <summary>
         /// Schedules the completion grace watchdog for the current round: if the local player has reported
         /// completion but the peer's completion never arrives within <see cref="CompletionWatchdogGraceMs"/>,
-        /// the round is released locally so it can never stay stuck active (which would hide the
-        /// transfer-host button and reject playback controls). The peer runs the same watchdog, so whichever
+        /// the round is released locally so it can never stay stuck active (which would reject
+        /// playback controls). The peer runs the same watchdog, so whichever
         /// side goes silent self-heals; the release never notifies the peer (it may still be mid-map).
         /// </summary>
         private void scheduleCompletionGraceWatchdog()

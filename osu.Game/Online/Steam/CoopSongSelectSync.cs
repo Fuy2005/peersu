@@ -76,7 +76,6 @@ namespace osu.Game.Online.Steam
             session.MessageReceived += ProcessIncomingMessage;
             session.PeerConnected += onPeerConnected;
             session.PeerDisconnected += onPeerDisconnected;
-            session.HostChanged += onHostTransfer;
         }
 
         /// <summary>Whether the peer already owns the beatmap set with the given online ID.</summary>
@@ -190,32 +189,6 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
-        /// Host transfer (MSG_HOST_TRANSFER): both peers' host/client roles just swapped. Re-send the
-        /// installed-library manifest so each side's "Installed" badges reflect the new arrangement, and
-        /// discard the cached viewport seed (GOALS.md Run 7 Part 3).
-        /// </summary>
-        /// <remarks>
-        /// The new host restarts its viewport sequence counter with its own numbering, so the stale-order
-        /// guard (<c>sequenceId &lt;= LatestViewport.SequenceId</c>) would reject every snapshot from the
-        /// new host — and a demoted peer seeding its fresh mirror from the old host's cached viewport
-        /// would render the previous host's cards at a stale scroll offset (the "bunched/overlapping
-        /// cards, scroll locked until a map is clicked" bug). Clearing the seed here (this handler is
-        /// subscribed at game start, before any song-select screen) guarantees the first snapshot from
-        /// the new host is always accepted.
-        /// </remarks>
-        private void onHostTransfer()
-        {
-            if (disposed)
-                return;
-
-            LatestViewport = null;
-            viewportChunkBuffers.Clear();
-
-            if (localInstalledMaps.Count > 0)
-                sendManifestWithRetry(0);
-        }
-
-        /// <summary>
         /// Processes a raw relay message from the peer: song-select state updates <see cref="State"/> and
         /// raises <see cref="PeerStateChanged"/>; an installed-library manifest updates <see cref="PeerInstalledSetIds"/>.
         /// Public so headless tests can simulate peer messages without a live Steam connection.
@@ -309,7 +282,6 @@ namespace osu.Game.Online.Steam
             session.MessageReceived -= ProcessIncomingMessage;
             session.PeerConnected -= onPeerConnected;
             session.PeerDisconnected -= onPeerDisconnected;
-            session.HostChanged -= onHostTransfer;
         }
     }
 }

@@ -155,8 +155,9 @@ namespace osu.Game.Overlays
             session.State.BindValueChanged(_ => Schedule(UpdateVisibility), true);
             songSelectSync.State.BindValueChanged(onSyncStateChanged, true);
 
-            // host transfer (MSG_HOST_TRANSFER) flips IsHost without changing State — re-evaluate
-            // visibility so the demoted host's mirror shows up and the promoted client's hides.
+            // IsHost can change without State changing during session setup/teardown — re-evaluate
+            // visibility so the mirror shows up once this peer is a connected client and hides
+            // again if it ever becomes the host.
             session.IsHostBindable.BindValueChanged(_ => Schedule(UpdateVisibility), true);
         }
 

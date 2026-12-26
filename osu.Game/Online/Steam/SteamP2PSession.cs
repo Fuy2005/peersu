@@ -106,7 +106,7 @@ namespace osu.Game.Online.Steam
 
         /// <summary>
         /// Whether the Aim/Tap roles have been explicitly chosen or exchanged at least once in this
-        /// session (host pill switch, received RoleChange packet or host transfer). Part 4 (Run 2):
+        /// session (host pill switch, received RoleChange packet). Part 4 (Run 2):
         /// once true, peer connects must not reset the roles back to the deterministic defaults — the
         /// host keeps its chosen role and re-broadcasts it on connect and round start, and the client
         /// keeps mirroring until a fresh broadcast corrects it.
@@ -150,20 +150,16 @@ namespace osu.Game.Online.Steam
         private bool isHost;
 
         /// <summary>
-        /// Whether this player created the lobby (song-select authority, ready-handshake initiator)
-        /// or received host authority via a mid-session transfer (MSG_HOST_TRANSFER). True until the
-        /// authority is transferred away or the session is left/disposed.
+        /// Whether this player created the lobby (song-select authority, ready-handshake initiator).
+        /// True until the session is left/disposed.
         /// </summary>
         public bool IsHost => isHost;
 
         /// <summary>
-        /// Reactive mirror of <see cref="IsHost"/> for UI binding (the toolbar transfer-host button
-        /// and the song-select mirror visibility). Only refreshed on the update thread.
+        /// Reactive mirror of <see cref="IsHost"/> for UI binding (the song-select mirror visibility
+        /// and the connection settings panel). Only refreshed on the update thread.
         /// </summary>
         public readonly BindableBool IsHostBindable = new BindableBool();
-
-        /// <summary>Raised on the update thread when the co-op host authority moved between peers (in either direction).</summary>
-        public event Action HostChanged;
 
         /// <summary>
         /// Sets <see cref="isHost"/> and refreshes the reactive mirror when on the update thread.
@@ -893,39 +889,10 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
-        /// Hands co-op host authority to the connected peer without dropping the relay connection
-        /// (MSG_HOST_TRANSFER, reliable). Song-select authority, ready-handshake initiation and the
-        /// Aim role move to the peer (deterministic host = Aim); the former host becomes a client.
-        /// Only valid while hosting an active session.
-        /// </summary>
-        /// <returns>
-        /// True if the transfer packet was handed to the transport; false otherwise (the local host
-        /// state is left untouched on failure).
-        /// </returns>
-        public bool TransferHost()
-        {
-            if (disposed || !isHost || !IsCoopSessionActive)
-                return false;
-
-            if (!SendMessage(CoopProtocol.HostTransferPayload(), SendType.Reliable))
-            {
-                Logger.Log("Peersu!: host transfer failed — could not send the transfer packet. Staying as host.");
-                return false;
-            }
-
-            setIsHost(false);
-            assignDeterministicRoles();
-            HostChanged?.Invoke();
-
-            Logger.Log("Peersu!: host authority transferred to the peer; local role reassigned (host = Aim).");
-            return true;
-        }
-
-        /// <summary>
         /// Deterministically assigns roles the moment a peer connection becomes active: the host takes
         /// Aim and the joining client takes Tap, so both switches start as inverse mirrors without any
         /// handshake packet (both sides compute the same result independently). Runs on the update thread
-        /// before <see cref="PeerConnected"/> fires; re-run after a mid-session host transfer (MSG_HOST_TRANSFER).
+        /// before <see cref="PeerConnected"/> fires.
         /// </summary>
         private void assignDeterministicRoles()
         {
@@ -1183,7 +1150,7 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
-        /// Applies the built-in protocol messages (host transfer, role swap, sync bias, ping/pong) and
+        /// Applies the built-in protocol messages (role swap, sync bias, ping/pong) and
         /// delivers the remaining payload to <see cref="MessageReceived"/>. Shared by the relay and
         /// loopback entry points (previously duplicated) so both transports behave identically.
         /// </summary>
@@ -1191,15 +1158,6 @@ namespace osu.Game.Online.Steam
         {
             if (disposed || buffer == null || buffer.Length == 0)
                 return;
-
-            if (CoopProtocol.TryParseHostTransfer(buffer))
-            {
-                // host authority transferred in: take over, reassign the deterministic roles
-                // (new host = Aim) and let UI / song-select sync react via HostChanged.
-                setIsHost(true);
-                assignDeterministicRoles();
-                HostChanged?.Invoke();
-            }
 
             if (CoopProtocol.TryParseRoleChange(buffer, out CoopRole peerRole))
             {
@@ -1474,24 +1432,5 @@ namespace osu.Game.Online.Steam
             if (Current == this)
                 Current = null;
         }
-    }
-
-    /// <summary>
-    /// Session-level protocol messages. Other message families live in their feature files;
-    /// all parts merge into this single static class.
-    /// </summary>
-    public static partial class CoopProtocol
-    {
-        /// <summary>
-        /// Logical host-authority transfer: 1 byte, reliable (SendType.NoNagle). The relay connection
-        /// and lobby stay alive; only the co-op host role swaps. The receiver becomes host and both
-        /// peers reassign the deterministic roles (host = Aim).
-        /// </summary>
-        public const byte MSG_HOST_TRANSFER = 0x0F;
-
-        public static byte[] HostTransferPayload() => new[] { MSG_HOST_TRANSFER };
-
-        public static bool TryParseHostTransfer(byte[] data) =>
-            data != null && data.Length == 1 && data[0] == MSG_HOST_TRANSFER;
     }
 }

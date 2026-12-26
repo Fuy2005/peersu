@@ -573,10 +573,6 @@ namespace osu.Game
             // mirrors the host right away instead of waiting for the first local change.
             peersuSession.PeerConnected += onPeersuPeerConnected;
 
-            // host authority: if a host transfer (MSG_HOST_TRANSFER) promotes us to host, push the
-            // current selection so the demoted peer's client mirrors it right away.
-            peersuSession.HostChanged += onPeersuHostTransfer;
-
             // keep the manifest of locally installed maps fresh (re-sent to the peer on every connect).
             BeatmapManager.PostNotification += _ => updatePeersuInstalledManifest();
             updatePeersuInstalledManifest();
@@ -677,23 +673,6 @@ namespace osu.Game
         /// immediately. No-op when applying remote state or when this client is not the host.
         /// </summary>
         private void onPeersuPeerConnected()
-        {
-            if (peersuApplyingRemoteState || peersuSongSelectSync == null)
-                return;
-
-            if (peersuSession.State.Value != SteamSessionState.Connected || !peersuSession.IsHost)
-                return;
-
-            peersuSongSelectSync.PushLocalStateWithRetry(buildPeersuSelectionState());
-        }
-
-        /// <summary>
-        /// Host authority: a host transfer (MSG_HOST_TRANSFER) just fired. When it promoted us to host,
-        /// push the current selection (with retries) so the demoted peer's client mirrors it right away.
-        /// The demoted side also fires this handler, but the IsHost re-check filters it out — it will
-        /// receive state instead.
-        /// </summary>
-        private void onPeersuHostTransfer()
         {
             if (peersuApplyingRemoteState || peersuSongSelectSync == null)
                 return;

@@ -175,8 +175,7 @@ namespace osu.Game.Overlays.Toolbar
         /// Notifies the toolbar's auto-sizing ancestors that the switch's slot width just changed.
         /// A Width change only emits DrawSize invalidation, which auto-sizing containers (which
         /// re-measure on RequiredParentSizeToFit/Presence) ignore — without this the expanded
-        /// switch never receives a layout slot. Same root cause as the "Transfer Host never
-        /// renders" bug fixed in <see cref="CoopTransferHostButton"/>.
+        /// switch never receives a layout slot.
         /// </summary>
         private void InvalidateParentAutoSize()
         {

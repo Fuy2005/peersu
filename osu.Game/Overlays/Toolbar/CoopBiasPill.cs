@@ -41,9 +41,8 @@ namespace osu.Game.Overlays.Toolbar
         public CoopBiasPill()
         {
             // Start collapsed (Width 0 + Alpha 0) so the toolbar has no gap before a session exists —
-            // same width-based collapse + InvalidateParentAutoSize pattern as CoopRoleSwitch /
-            // CoopTransferHostButton. Never use Show()/Hide() here (Hide expires the lifetime —
-            // run 2 regression).
+            // same width-based collapse + InvalidateParentAutoSize pattern as CoopRoleSwitch.
+            // Never use Show()/Hide() here (Hide expires the lifetime — run 2 regression).
             Width = 0;
             Height = pill_height;
             Alpha = 0;
@@ -96,7 +95,7 @@ namespace osu.Game.Overlays.Toolbar
         {
             base.Update();
 
-            // Poll IsCoopSessionActive (plain bool, not bindable) like CoopTransferHostButton so the
+            // Poll IsCoopSessionActive (plain bool, not bindable) so the
             // pill hides the moment the session ends and returns when it starts.
             updateVisibility();
         }
@@ -157,8 +156,8 @@ namespace osu.Game.Overlays.Toolbar
 
         /// <summary>
         /// Notifies the toolbar's auto-sizing ancestors that this control's slot width changed —
-        /// Width alone doesn't re-measure the toolbar's FillFlowContainers (see CoopTransferHostButton
-        /// for the full rationale; run 3's invisible-button bug came from missing this).
+        /// Width alone only emits DrawSize invalidation, which auto-sizing containers ignore
+        /// (run 3's invisible-pill bug came from missing this).
         /// </summary>
         private void InvalidateParentAutoSize()
         {
