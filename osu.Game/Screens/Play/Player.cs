@@ -916,10 +916,12 @@ namespace osu.Game.Screens.Play
 
             isRestarting = true;
 
-            // Peersu!: tell the peer about the restart and reset the round's ready state so both
-            // fresh player instances re-run the ready handshake instead of trusting stale readiness
-            // from the previous run.
-            if (peersuGameplaySync != null && peersuGameplaySync.IsActive)
+            // Peersu!: guarantee an active round first — a retry from the fail overlay or the results
+            // screen can arrive after the round was already deactivated (both peers reported their
+            // completion). Reactivate it while the session is still connected, then tell the peer
+            // about the restart and reset the ready state so both fresh player instances re-run the
+            // ready handshake instead of trusting stale readiness from the previous run.
+            if (peersuGameplaySync != null && peersuGameplaySync.EnsureRoundActiveForRestart())
             {
                 peersuGameplaySync.ResetRoundReadyState();
                 broadcastPeersuPlaybackControl(CoopProtocol.PLAYBACK_RESTART, GameplayClockContainer?.CurrentTime ?? 0);
@@ -1357,8 +1359,18 @@ namespace osu.Game.Screens.Play
         /// </summary>
         private void onPeersuPlaybackControlReceived(byte control, double timestampMs)
         {
-            if (peersuGameplaySync == null || !peersuGameplaySync.IsActive)
+            if (peersuGameplaySync == null)
                 return;
+
+            // Peersu! (Run 7 Part 3 bugfix): a mirrored restart can arrive after the local round was
+            // already deactivated (e.g. this side reported completion and is sitting on the results
+            // screen). Reactivate while the session is still connected so the peer's restart is
+            // mirrored instead of dropped; every other control still requires an active round.
+            if (!peersuGameplaySync.IsActive)
+            {
+                if (control != CoopProtocol.PLAYBACK_RESTART || !peersuGameplaySync.EnsureRoundActiveForRestart())
+                    return;
+            }
 
             switch (control)
             {

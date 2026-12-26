@@ -29,8 +29,8 @@ namespace osu.Game.Online.Steam
     /// <item><description><b>Thumbnails</b> (<see cref="CoopProtocol.BeatmapThumbRequestPayload"/>) — the host
     /// downscales the set's background to a ≤640px JPEG and sends it as a single payload.</description></item>
     /// <item><description><b>Preview clips</b> (<see cref="CoopProtocol.BeatmapAudioRequestPayload"/>) — the host
-    /// cuts an ~18s window starting at the map's preview time (frame-boundary MP3 slice) or, when that is not
-    /// possible, sends the whole audio file; both are chunked at 64KB and paced across update ticks.</description></item>
+    /// cuts an ~18s window starting at the map's preview time (frame-boundary MP3 slice, byte-slice or
+    /// whole-file fallback), capped at 384 KB and sent as a single bounded message.</description></item>
     /// </list>
     /// The host side answers requests for maps it owns; the client side reassembles chunks strictly in order,
     /// caches the results in small LRU stores, and raises <see cref="ThumbnailReceived"/> / <see cref="ClipReceived"/>
@@ -58,11 +58,14 @@ namespace osu.Game.Online.Steam
         private const int ThumbnailCacheSize = 32;
 
         private const int ClipCacheSize = 8;
-        private const int AudioChunkSize = 64 * 1024;
-        private const int AudioMaxChunks = 1024;
-        private const int AudioChunksPerBatch = 4;
-        private const double AudioBatchIntervalMs = 30;
         private const int PreviewClipLengthMs = 18000;
+
+        /// <summary>
+        /// Hard cap for a relayed preview-audio transfer (384 KB). The extractor bounds every clip to
+        /// this size so it goes out as a single <see cref="CoopProtocol.MSG_BEATMAP_AUDIO_DATA"/> message
+        /// (one transport-fragment burst) instead of flooding the fragment send queue with paced chunks.
+        /// </summary>
+        private const int PreviewMaxBytes = 384 * 1024;
 
         /// <summary>Requests are retried at most every few seconds (a lost request must not block forever).</summary>
         private const long RequestRetryIntervalMs = 5000;
@@ -80,10 +83,17 @@ namespace osu.Game.Online.Steam
         private readonly Dictionary<string, PendingClip> pendingClips = new Dictionary<string, PendingClip>();
 
         /// <summary>
-        /// Incremented on every incoming audio request; in-flight chunk batches check it and abort when
-        /// superseded (the client scrolled to a different map while chunks were still streaming).
+        /// Incremented on every incoming audio request; in-flight transfers check it and abort when
+        /// superseded (the client scrolled to a different map while a clip was still streaming).
         /// </summary>
         private int audioGeneration;
+
+        /// <summary>
+        /// The md5 of the beatmap whose preview-audio transfer is currently targeted — the last map the
+        /// client requested (client side) or the last request served (host side). When it changes, any
+        /// queued or partially-reassembled frames of the previous transfer are stale and get purged.
+        /// </summary>
+        private string currentPreviewMd5;
 
         public PeersuAssetRelay(SteamP2PSession session, BeatmapManager beatmaps, AudioManager audio, TextureStore textures)
         {
@@ -199,8 +209,17 @@ namespace osu.Game.Online.Steam
 
         private void onAudioRequest(string md5Hash, int previewTimeMs)
         {
-            // supersede any transfer still streaming for an older request.
+            // supersede any transfer still streaming for an older request: bump the generation (aborts
+            // in-flight batches) and purge the old transfer's queued fragment frames so they stop
+            // occupying the paced send queue. The new clip's frames are only produced after extraction
+            // completes, so every queued 0x16 frame at this point belongs to the superseded transfer.
             int generation = ++audioGeneration;
+
+            if (!string.Equals(md5Hash, currentPreviewMd5, StringComparison.Ordinal))
+                Logger.Log($"Peersu!: host preview target changed to {md5Hash}; discarding stale preview-audio frames.", LoggingTarget.Network);
+
+            currentPreviewMd5 = md5Hash;
+            session.DiscardPendingFragmentSends(CoopProtocol.MSG_BEATMAP_AUDIO_DATA);
 
             var beatmap = beatmaps.QueryBeatmap(b => b.MD5Hash == md5Hash);
             var set = beatmap?.BeatmapSet;
@@ -262,35 +281,56 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
-        /// Cuts the preview clip: a frame-boundary MP3 slice of [previewTime, previewTime + 18s] whose sample 0
-        /// maps to the original preview time (client resumes from its own 0), or — when slicing is not possible
-        /// (non-MP3 / unparseable / preview time beyond the audio) — the whole audio file at any size (client
-        /// resumes at <paramref name="resumeOffsetMs"/> within it; GOALS Run 6 Part 4 removed the old 1 MB
-        /// skip so every unowned beatmap gets preview audio).
+        /// Cuts the preview clip, always bounded to <see cref="PreviewMaxBytes"/> so it travels as a single
+        /// relay message: a frame-boundary MP3 slice of [previewTime, previewTime + 18s] whose sample 0 maps
+        /// to the original preview time (the client resumes from its own 0). When frame slicing is not
+        /// possible (unparseable header / preview time beyond the audio), falls back to a byte slice
+        /// anchored at the first frame sync (CBR bitrate estimate); non-MP3 or sync-less files are capped
+        /// by a whole-file slice from the start. The client resumes at <paramref name="resumeOffsetMs"/>
+        /// within whole-file results.
         /// </summary>
         private static byte[] extractPreviewClip(byte[] data, string audioFilename, int previewTimeMs, out int resumeOffsetMs)
         {
             resumeOffsetMs = 0;
 
             int startMs = Math.Max(0, previewTimeMs);
+            bool isMp3 = Path.GetExtension(audioFilename).Equals(".mp3", StringComparison.OrdinalIgnoreCase);
 
-            if (Path.GetExtension(audioFilename).Equals(".mp3", StringComparison.OrdinalIgnoreCase))
+            if (isMp3)
             {
-                var sliced = trySliceMp3Preview(data, startMs, PreviewClipLengthMs);
+                var sliced = trySliceMp3Preview(data, startMs, PreviewClipLengthMs, PreviewMaxBytes);
 
                 if (sliced != null)
                     return sliced;
 
-                Logger.Log($"Peersu!: could not frame-slice {audioFilename} at {startMs} ms; streaming the whole file for preview audio.", LoggingTarget.Network);
-            }
-            else
-            {
-                Logger.Log($"Peersu!: non-MP3 audio {audioFilename}; streaming the whole file for preview audio.", LoggingTarget.Network);
+                // frame walking failed — estimate the preview-time byte offset from the first valid
+                // frame sync and byte-slice from there (still bounded to a single message).
+                int byteOffset = estimateMp3PreviewByteOffset(data, startMs);
+
+                if (byteOffset >= 0 && byteOffset < data.Length)
+                {
+                    var byteSlice = new byte[Math.Min(PreviewMaxBytes, data.Length - byteOffset)];
+                    Buffer.BlockCopy(data, byteOffset, byteSlice, 0, byteSlice.Length);
+
+                    Logger.Log($"Peersu!: could not frame-slice {audioFilename} at {startMs} ms; byte-sliced {byteSlice.Length / 1024} KB from offset {byteOffset} instead.", LoggingTarget.Network);
+                    return byteSlice;
+                }
             }
 
-            // whole-file fallback (any size): the client starts playback at the requested preview offset.
-            resumeOffsetMs = startMs;
-            return data;
+            // whole-file fallback: only viable when the file fits a single bounded message; otherwise
+            // cap by slicing the start of the file (better than aborting the transfer entirely).
+            if (data.Length <= PreviewMaxBytes)
+            {
+                // the client starts playback at the requested preview offset within the whole file.
+                resumeOffsetMs = startMs;
+                return data;
+            }
+
+            var capped = new byte[PreviewMaxBytes];
+            Buffer.BlockCopy(data, 0, capped, 0, capped.Length);
+
+            Logger.Log($"Peersu!: {(isMp3 ? $"could not frame-slice {audioFilename}" : $"non-MP3 audio {audioFilename}")} at {startMs} ms and too large for a whole-file transfer; capped preview audio to the first {PreviewMaxBytes / 1024} KB.", LoggingTarget.Network);
+            return capped;
         }
 
         private void sendAudioFailure(string md5Hash, int previewTimeMs, int generation)
@@ -298,49 +338,24 @@ namespace osu.Game.Online.Steam
 
         private void sendAudioChunked(string md5Hash, int resumeOffsetMs, byte[] clip, int generation)
         {
-            int totalChunks = Math.Max(1, (clip.Length + AudioChunkSize - 1) / AudioChunkSize);
-
-            if (totalChunks > AudioMaxChunks)
+            // bounded preview transfer: the extractor caps the clip at PreviewMaxBytes, so it goes out as
+            // ONE 0x16 message (a single transport-fragment burst) instead of dozens of paced 64 KB chunk
+            // messages that used to flood the fragment send queue on big maps.
+            if (clip.Length > PreviewMaxBytes)
             {
-                Logger.Log($"Peersu!: preview clip for {md5Hash} exceeds {AudioMaxChunks} chunks; transfer aborted.", LoggingTarget.Network);
+                Logger.Log($"Peersu!: preview clip for {md5Hash} exceeds {PreviewMaxBytes / 1024} KB; transfer aborted.", LoggingTarget.Network);
                 sendAudioFailure(md5Hash, resumeOffsetMs, generation);
                 return;
             }
 
-            sendAudioChunkBatch(md5Hash, resumeOffsetMs, clip, totalChunks, 0, generation);
-        }
-
-        private void sendAudioChunkBatch(string md5Hash, int resumeOffsetMs, byte[] clip, int totalChunks, int firstChunkIndex, int generation)
-        {
             // aborted: superseded by a newer request, or the session is no longer hosting.
             if (generation != audioGeneration || !session.IsHost)
                 return;
 
-            int lastChunkIndex = Math.Min(firstChunkIndex + AudioChunksPerBatch, totalChunks) - 1;
-
-            for (int i = firstChunkIndex; i <= lastChunkIndex; i++)
-            {
-                int offset = i * AudioChunkSize;
-                int length = Math.Min(AudioChunkSize, clip.Length - offset);
-
-                var chunk = new byte[length];
-                Buffer.BlockCopy(clip, offset, chunk, 0, length);
-
-                if (!sendAudioChunk(md5Hash, resumeOffsetMs, (ushort)i, (ushort)totalChunks, true, chunk, generation))
-                {
-                    Logger.Log($"Peersu!: preview clip streaming for {md5Hash} aborted — the relay message could not be sent.", LoggingTarget.Network);
-                    return;
-                }
-            }
-
-            if (lastChunkIndex + 1 < totalChunks)
-            {
-                session.ScheduleDelayed(() => sendAudioChunkBatch(md5Hash, resumeOffsetMs, clip, totalChunks, lastChunkIndex + 1, generation), AudioBatchIntervalMs);
-            }
+            if (!sendAudioChunk(md5Hash, resumeOffsetMs, 0, 1, true, clip, generation))
+                Logger.Log($"Peersu!: preview clip transfer for {md5Hash} aborted — the relay message could not be sent.", LoggingTarget.Network);
             else
-            {
-                Logger.Log($"Peersu!: finished streaming preview clip for {md5Hash} ({clip.Length / 1024} KB, resume offset {resumeOffsetMs} ms).", LoggingTarget.Network);
-            }
+                Logger.Log($"Peersu!: sent preview clip for {md5Hash} ({clip.Length / 1024} KB, resume offset {resumeOffsetMs} ms) as a single message.", LoggingTarget.Network);
         }
 
         private bool sendAudioChunk(string md5Hash, int previewTimeMs, ushort chunkIndex, ushort totalChunks, bool success, byte[] data, int generation)
@@ -474,6 +489,29 @@ namespace osu.Game.Online.Steam
             if (!tryBeginTrackedRequest(inFlightClips, md5Hash))
                 return;
 
+            // beatmap change: the previous map's transfer is now stale — purge its partial assembly
+            // state and any queued/partial fragment frames of it, so they cannot collide with or
+            // starve the new transfer (the old "0x16 flood" scenario).
+            if (!string.Equals(md5Hash, currentPreviewMd5, StringComparison.Ordinal))
+            {
+                currentPreviewMd5 = md5Hash;
+
+                foreach (string staleKey in pendingClips.Keys.ToList())
+                {
+                    if (staleKey != key)
+                        pendingClips.Remove(staleKey);
+                }
+
+                foreach (string staleMd5 in inFlightClips.Keys.ToList())
+                {
+                    if (staleMd5 != md5Hash)
+                        inFlightClips.Remove(staleMd5);
+                }
+
+                session.DiscardPendingFragmentSends(CoopProtocol.MSG_BEATMAP_AUDIO_DATA);
+                session.DiscardPartialFragmentReassemblies(CoopProtocol.MSG_BEATMAP_AUDIO_DATA);
+            }
+
             session.ScheduleDelayed(() =>
             {
                 if (!session.SendMessage(CoopProtocol.BeatmapAudioRequestPayload(md5Hash, previewTimeMs), SendType.NoNagle))
@@ -602,11 +640,13 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
-        /// Cuts <paramref name="data"/> at MP3 frame boundaries into [startMs, startMs + lengthMs]. Returns null
-        /// when the stream cannot be reliably frame-parsed (not Layer III, free/bad bitrate index, truncated
-        /// frame, or <paramref name="startMs"/> beyond the audio) — the caller then falls back to the whole file.
+        /// Cuts <paramref name="data"/> at MP3 frame boundaries into [startMs, startMs + lengthMs], never
+        /// exceeding <paramref name="maxBytes"/> (the slice window is shortened to fit the single-message
+        /// transfer cap). Returns null when the stream cannot be reliably frame-parsed (not Layer III,
+        /// free/bad bitrate index, truncated frame, or <paramref name="startMs"/> beyond the audio) — the
+        /// caller then falls back to a byte slice or the whole file.
         /// </summary>
-        private static byte[] trySliceMp3Preview(byte[] data, int startMs, int lengthMs)
+        private static byte[] trySliceMp3Preview(byte[] data, int startMs, int lengthMs, int maxBytes)
         {
             int offset = skipId3v2(data);
 
@@ -649,6 +689,11 @@ namespace osu.Game.Online.Steam
 
                 if (sliceStart >= 0)
                 {
+                    // stop before the frame-boundary slice would exceed the single-message transfer cap —
+                    // the preview window is shortened to fit rather than overflowing it.
+                    if (offset + frameLength - sliceStart > maxBytes)
+                        break;
+
                     sliceEnd = offset + frameLength;
 
                     if (currentMs >= startMs + lengthMs)
@@ -675,6 +720,43 @@ namespace osu.Game.Online.Steam
             // sync-safe integer body size.
             int size = (data[6] << 21) | (data[7] << 14) | (data[8] << 7) | data[9];
             return 10 + size;
+        }
+
+        /// <summary>
+        /// Estimates the byte offset of <paramref name="startMs"/> inside an MP3 that could not be
+        /// frame-walked (e.g. a corrupted header): finds the first frame sync after ID3v2, reads its
+        /// bitrate, and assumes constant bitrate from there. Returns -1 when no sync can be found.
+        /// </summary>
+        private static int estimateMp3PreviewByteOffset(byte[] data, int startMs)
+        {
+            int offset = skipId3v2(data);
+
+            while (offset + 4 <= data.Length)
+            {
+                if (data[offset] == 0xFF && (data[offset + 1] & 0xE0) == 0xE0)
+                {
+                    int versionBits = (data[offset + 1] >> 3) & 0x03;
+                    int layerBits = (data[offset + 1] >> 1) & 0x03;
+                    int bitrateIndex = (data[offset + 2] >> 4) & 0x0F;
+                    int sampleRateIndex = (data[offset + 2] >> 2) & 0x03;
+
+                    if (versionBits != 1 && layerBits == 1 && bitrateIndex != 0 && bitrateIndex != 15 && sampleRateIndex != 3)
+                    {
+                        int bitrate = versionBits == 3
+                            ? mpeg1Layer3Bitrates[bitrateIndex - 1]
+                            : mpeg2Layer3Bitrates[bitrateIndex - 1];
+
+                        // CBR estimate: seconds of audio × bytes per second, anchored at the first sync.
+                        long byteOffset = offset + (long)(startMs / 1000.0 * bitrate * 1000 / 8);
+
+                        return (int)Math.Min(byteOffset, data.Length - 1);
+                    }
+                }
+
+                offset++;
+            }
+
+            return -1;
         }
 
         #endregion

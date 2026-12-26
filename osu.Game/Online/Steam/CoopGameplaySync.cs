@@ -554,6 +554,29 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
+        /// Peersu! (Run 7 Part 3 bugfix): guarantees an active round before a restart is broadcast.
+        /// A retry from the fail overlay or the results screen can arrive after the round has already
+        /// been deactivated (both peers reported completion), which used to make
+        /// <see cref="BroadcastPlaybackControl"/> refuse the restart and strand the peer on its own
+        /// results screen. While the session is still connected, the round is reactivated with fresh
+        /// ready/completion state so both sides restart together. Returns whether the round is active
+        /// afterwards.
+        /// </summary>
+        public bool EnsureRoundActiveForRestart()
+        {
+            if (disposed)
+                return false;
+
+            if (!IsActive && session.IsCoopSessionActive)
+            {
+                Logger.Log("Peersu!: round was already deactivated; reactivating it for the restart.");
+                resetRoundState();
+            }
+
+            return IsActive;
+        }
+
+        /// <summary>
         /// Peersu! (Run 4 Part 1): broadcast that the local player cancelled/exited the pre-gameplay
         /// loader. The peer exits its own loader, resets its round state and shows a cancellation notice
         /// immediately. Deliberately not gated on <see cref="IsActive"/>: the local round may already

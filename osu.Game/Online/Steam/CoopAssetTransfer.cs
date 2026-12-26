@@ -35,22 +35,23 @@ namespace osu.Game.Online.Steam
         public const byte MSG_BEATMAP_AUDIO_REQ = 0x15;
 
         /// <summary>
-        /// Preview audio chunk (host → client): <c>[id][string md5Hash][int previewTimeMs][ushort chunkIndex]
-        /// [ushort totalChunks][bool success][int length][byte[] data]</c>. Sent with SendType.Reliable.
-        /// Chunks are ordered slices of the extracted preview clip; a <c>success</c> = false marker aborts
+        /// Preview audio chunk (host → client): <c>[id][md5Hash][previewTimeMs][chunkIndex]
+        /// [totalChunks][success][data]</c>. Sent with SendType.Reliable. The extractor bounds every clip
+        /// to 384 KB, so a transfer is normally a single message (chunkIndex 0, totalChunks 1); the
+        /// chunked wire format is retained for compatibility. A <c>success</c> = false marker aborts
         /// the transfer without a payload.
         /// </summary>
         public const byte MSG_BEATMAP_AUDIO_DATA = 0x16;
 
         /// <summary>
         /// Safety cap for a single thumbnail / chunk payload. Thumbnails are downscaled JPEGs (~25-60 KB)
-        /// and audio chunks are 64 KB, so this only rejects malformed or hostile payloads.
+        /// and preview clips are capped at 384 KB, so this only rejects malformed or hostile payloads.
         /// </summary>
         private const int MAX_ASSET_PAYLOAD_LENGTH = 4 * 1024 * 1024;
 
         /// <summary>
-        /// Safety cap for the chunk count of one audio transfer (64 KB chunks → 64 MB ceiling; real clips
-        /// are ≤ ~1 MB, and the whole-file fallback is capped at 1.5 MB by the extractor).
+        /// Safety cap for the chunk count of one audio transfer (legacy 64 KB chunks → 64 MB ceiling).
+        /// Real transfers are single bounded messages; this only rejects malformed or hostile payloads.
         /// </summary>
         private const int MAX_AUDIO_CHUNK_COUNT = 1024;
 

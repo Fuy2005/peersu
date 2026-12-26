@@ -200,15 +200,22 @@ namespace osu.Game.Online.Steam
 
         /// <summary>
         /// Maximum fragment frames kept awaiting a send-queue retry. Bounded so a sustained
-        /// <see cref="Result.LimitExceeded"/> condition cannot grow the queue without limit.
+        /// <see cref="Result.LimitExceeded"/> condition cannot grow the queue without limit. Sized for
+        /// the largest single co-op transfer (a 384 KB preview-audio clip = 32 frames) plus several
+        /// concurrent thumbnail transfers, so a burst of bulk frames cannot overflow the queue and
+        /// drop frames of other transfers.
         /// </summary>
-        private const int MAX_PENDING_FRAGMENT_SEND = 512;
+        private const int MAX_PENDING_FRAGMENT_SEND = 1024;
 
         /// <summary>Maximum send attempts for one fragment frame before it is dropped (paced retries).</summary>
         private const int FRAGMENT_SEND_MAX_ATTEMPTS = 40;
 
-        /// <summary>Maximum number of partially-received fragment transfers kept at once (oldest evicted).</summary>
-        private const int MAX_FRAGMENT_REASSEMBLIES = 8;
+        /// <summary>
+        /// Maximum number of partially-received fragment transfers kept at once (oldest evicted). Sized
+        /// so concurrent asset streams (thumbnails + preview audio per beatmap) never collide with the
+        /// reassembly map — a full map previously evicted healthy transfers and broke asset delivery.
+        /// </summary>
+        private const int MAX_FRAGMENT_REASSEMBLIES = 64;
 
         /// <summary>Incomplete fragment transfers older than this are pruned (lost final frames, etc.).</summary>
         private const long FRAGMENT_REASSEMBLY_TIMEOUT_MS = 30000;
@@ -232,6 +239,15 @@ namespace osu.Game.Online.Steam
             public SendType SendType { get; set; }
             public int Attempts;
             public long NextAttemptMs;
+
+            /// <summary>
+            /// Whether this frame carries bulk asset-streaming data (thumbnail/audio chunk, message types
+            /// 0x14/0x16). Bulk frames are retried only after every control frame in the queue has
+            /// drained, so round/playback control never starves behind a large asset transfer.
+            /// </summary>
+            public bool IsBulk =>
+                Packet != null && Packet.Length > 13
+                && (Packet[13] == CoopProtocol.MSG_BEATMAP_THUMB_DATA || Packet[13] == CoopProtocol.MSG_BEATMAP_AUDIO_DATA);
         }
 
         /// <summary>Reassembly state for one in-flight fragment transfer.</summary>
@@ -240,13 +256,20 @@ namespace osu.Game.Online.Steam
             public readonly ushort TotalChunks;
             public readonly byte[][] Chunks;
             public readonly long CreatedMs;
+
+            /// <summary>
+            /// Original message type carried by this transfer (from the fragment header), so stale
+            /// transfers can be purged per message type when a beatmap change supersedes them.
+            /// </summary>
+            public readonly byte OriginalType;
             public int Received;
 
-            public FragmentReassembly(ushort totalChunks)
+            public FragmentReassembly(ushort totalChunks, byte originalType)
             {
                 TotalChunks = totalChunks;
                 Chunks = new byte[totalChunks][];
                 CreatedMs = Environment.TickCount64;
+                OriginalType = originalType;
             }
         }
 
@@ -684,6 +707,10 @@ namespace osu.Game.Online.Steam
                 if (ready.Count > 0)
                 {
                     ready.Reverse();
+
+                    // control frames drain before bulk asset frames (stable order within each group),
+                    // so a saturated queue never delays round/playback control behind a large transfer.
+                    ready = ready.OrderBy(pending => pending.IsBulk).ToList();
                     due = ready.ToArray();
                 }
             }
@@ -739,6 +766,47 @@ namespace osu.Game.Online.Steam
                     Logger.Log($"Peersu!: dropping {pendingFragmentSends.Count} queued fragment frame(s) (connection closed).");
 
                 pendingFragmentSends.Clear();
+            }
+        }
+
+        /// <summary>
+        /// Drops every queued outbound fragment frame carrying the given original message type (e.g. a
+        /// superseded preview-audio transfer, 0x16). Called when a beatmap change invalidates an
+        /// in-flight asset stream, so stale frames stop occupying the paced send queue.
+        /// </summary>
+        public void DiscardPendingFragmentSends(byte originalType)
+        {
+            int discarded = 0;
+
+            lock (sendQueueLock)
+            {
+                for (int i = pendingFragmentSends.Count - 1; i >= 0; i--)
+                {
+                    byte[] packet = pendingFragmentSends[i].Packet;
+
+                    if (packet != null && packet.Length > 13 && packet[13] == originalType)
+                    {
+                        pendingFragmentSends.RemoveAt(i);
+                        discarded++;
+                    }
+                }
+            }
+
+            if (discarded > 0)
+                Logger.Log($"Peersu!: discarded {discarded} queued fragment frame(s) of message type 0x{originalType:X2} (superseded transfer).");
+        }
+
+        /// <summary>
+        /// Drops every partially-received inbound fragment transfer carrying the given original message
+        /// type (update thread only — the reassembly map is mutated from <see cref="DispatchReceivedPacket"/>).
+        /// Called when a beatmap change invalidates an in-flight asset stream.
+        /// </summary>
+        public void DiscardPartialFragmentReassemblies(byte originalType)
+        {
+            foreach (long transferId in fragmentReassemblies.Where(kv => kv.Value.OriginalType == originalType).Select(kv => kv.Key).ToList())
+            {
+                Logger.Log($"Peersu!: discarding partial fragment transfer {transferId} of message type 0x{originalType:X2} (superseded transfer).");
+                fragmentReassemblies.Remove(transferId);
             }
         }
 
@@ -1058,7 +1126,7 @@ namespace osu.Game.Online.Steam
                         fragmentReassemblies.Remove(oldestId);
                     }
 
-                    reassembly = new FragmentReassembly(totalChunks);
+                    reassembly = new FragmentReassembly(totalChunks, originalType);
                     fragmentReassemblies[transferId] = reassembly;
                 }
 
