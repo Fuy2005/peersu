@@ -20,6 +20,15 @@ Write-Host '== Building game (osu.Desktop, Release) =='
 dotnet build $gameProject -c Release --nologo -v m
 if ($LASTEXITCODE -ne 0) { throw "Game build failed (exit code $LASTEXITCODE)." }
 
+# Realm's Fody weaver must have run for this Release build (see the
+# EnsureRealmWeaving target in osu.Game.csproj). Without weaving, Realm schema
+# discovery fails at runtime ("The class X is not in the limited set of classes
+# for this realm"), so refuse to package an un-woven osu.Game.dll.
+$fodyWeaveCache = Join-Path $repoRoot 'osu.Game\obj\Release\net10.0\osu.Game.csproj.Fody.CopyLocal.cache'
+if (-not (Test-Path $fodyWeaveCache)) {
+    throw "Realm Fody weaving cache missing for osu.Game Release - refusing to package an un-woven osu.Game.dll."
+}
+
 Write-Host '== Publishing launcher (single-file, win-x64) =='
 dotnet publish $launcherProject -c Release -r win-x64 --nologo -v m
 if ($LASTEXITCODE -ne 0) { throw "Launcher publish failed (exit code $LASTEXITCODE)." }

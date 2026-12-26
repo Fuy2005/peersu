@@ -53,4 +53,15 @@
     <Compile Remove="..\reference-src\**"/>
     <None Remove="..\reference-src\**"/>
   </ItemGroup>
+  <Target Name="EnsureRealmWeaving" AfterTargets="Build" Condition="'$(DisableFody)' != 'true' And '$(DesignTimeBuild)' != 'true' And Exists('$(ProjectDir)FodyWeavers.xml')">
+    <!-- Realm's Fody weaver normally runs inside CoreCompile via $(TargetsTriggeredByCompilation).
+         If a build is interrupted between Csc and the weaver, CoreCompile's up-to-date check then
+         skips the compile (and the weaver with it) on every later build, leaving an UN-woven
+         osu.Game.dll that gets packaged; Realm schema discovery then fails at runtime with
+         "The class X is not in the limited set of classes for this realm". Re-invoke FodyTarget
+         after Build (its own up-to-date check decides whether weaving is actually needed) and
+         refresh the output-directory copy so the packaged assembly is always woven. -->
+    <CallTarget Targets="FodyTarget" Condition="Exists(@(IntermediateAssembly))"/>
+    <Copy SourceFiles="@(IntermediateAssembly)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" Condition="Exists(@(IntermediateAssembly))"/>
+  </Target>
 </Project>

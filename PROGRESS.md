@@ -3,6 +3,8 @@
 ## Current Status
 - `GOALS.md` Run 5: **complete** (Parts 1–5 done). Release re-packaged and verified (`dist\peersu!\`: `peersu!.exe` + `bin\` 342 files + empty `logs\`), package postdates the Part 4 source edits. Run 4 (Parts 1–7) also complete.
 
+- **[DONE] Fix packaged Release Realm crash (`RulesetInfo`/`ScoreInfo` "not in the limited set of classes for this realm").** The packaged `osu.Game.dll` shipped un-woven (the Realm Fody weaver only runs from inside `CoreCompile`, so an interrupted/skipped weave never re-ran on incremental builds). Added an `EnsureRealmWeaving` post-Build target to `osu.Game.csproj` + a weaving-cache guard to `package-release.ps1`; verified the repair path re-weaves an un-woven dll to the known-good hash, `dotnet build osu.Desktop -c Release`: 0 warnings/0 errors, re-packaged, and the smoke test reaches the main menu with `client.realm` v53 opened and no Realm errors.
+
 ## Recent Log Entries
 
 - **[DONE] GOALS.md Run 5 Part 5 — Build & Package Verification.** `dotnet build osu.Desktop`: 0 warnings, 0 errors (Debug). Ran `package-release.ps1`: osu.Desktop Release build + single-file `win-x64` launcher publish both succeeded (0 warnings, 0 errors) and `dist\peersu!\` was reassembled fresh — `peersu!.exe` (327 KB) + `bin\` (342 files) + empty `logs\`. The packaged `bin\osu.Game.dll` postdates the Run 5 Part 4 source edits, confirming the release carries the RX/AP role-ownership changes. Run 5 is complete.
