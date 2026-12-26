@@ -28,10 +28,11 @@ namespace osu.Game.Graphics.Backgrounds
             var background = Beatmap?.GetBackground();
             Sprite.Texture = background ?? textures.Get(fallbackTextureName);
 
-            // Peersu!: remote preview covers and relayed thumbnails carry arbitrary aspect ratios —
-            // fit them inside the fullscreen area instead of the vanilla crop-to-fill so they don't
-            // appear zoomed in. Local beatmaps keep the vanilla cropped fill.
-            Sprite.FillMode = background != null && Beatmap is RemoteCoopWorkingBeatmap ? FillMode.Fit : FillMode.Fill;
+            // Peersu!: relayed thumbnails and remote covers carry arbitrary aspect ratios, but must frame
+            // identically to vanilla full-resolution backgrounds — crop-to-fill (FillMode.Fill). Never
+            // FillMode.Fit (letterboxes the image with side black bars) and never FillMode.Stretch (distorts
+            // the aspect ratio). RelativeSizeAxes.Both / Anchor.Centre / Origin.Centre come from the base.
+            Sprite.FillMode = FillMode.Fill;
         }
 
         public override bool Equals(Background other)

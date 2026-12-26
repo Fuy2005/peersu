@@ -291,6 +291,26 @@ namespace osu.Game.Screens.Select
         }
 
         /// <summary>
+        /// Peersu! (Run 5 Part 2): the host cancelled the round (exited PlayerLoader) while this client
+        /// was still downloading or importing the .osz. The in-flight download is never interrupted — the
+        /// map still installs — but the pending auto-launch is cleared so the completed import does not
+        /// push PlayerLoader / start solo gameplay. The client simply stays on song select.
+        /// </summary>
+        private void onPeersuLoadCancelReceived()
+        {
+            if (!peersuPendingStartResolutionArmed)
+                return;
+
+            Logger.Log($"Peersu! host cancelled the round while set {peersuPendingStartSetOnlineId} was still downloading/importing — clearing the pending auto-launch; the download will finish but gameplay will not start.");
+
+            disarmPeersuPendingStartResolution();
+            peersuPendingStartSetOnlineId = 0;
+            peersuPendingStartMD5Hash = null;
+            peersuPendingStartOnlineBeatmapId = 0;
+            peersuPendingStartResolveRetries = 0;
+        }
+
+        /// <summary>
         /// Peersu!: import-completion callback (raised on the import worker thread). Ignores sets other
         /// than the pending one, then marshals the resolution onto the update thread.
         /// </summary>
@@ -501,6 +521,12 @@ namespace osu.Game.Screens.Select
             // — route a connected non-host into mirror mode the same way.
             if (peersuSession != null)
                 peersuSession.State.ValueChanged += onPeersuSessionStateChanged;
+
+            // Peersu! (Run 5 Part 2): if the host cancels the round while this client is still
+            // downloading/importing the .osz, clear the pending auto-launch so the completed import
+            // does not push gameplay (the download itself is left to finish).
+            if (peersuGameplaySync != null)
+                peersuGameplaySync.LoadCancelReceived += onPeersuLoadCancelReceived;
         }
 
         public void Edit(BeatmapInfo beatmap)
@@ -554,6 +580,9 @@ namespace osu.Game.Screens.Select
                 peersuSession.HostChanged -= onPeersuHostRoleChanged;
                 peersuSession.State.ValueChanged -= onPeersuSessionStateChanged;
             }
+
+            if (peersuGameplaySync != null)
+                peersuGameplaySync.LoadCancelReceived -= onPeersuLoadCancelReceived;
 
             stopPeersuViewportStreaming();
 

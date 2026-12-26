@@ -652,7 +652,6 @@ namespace osu.Game
         /// </summary>
         private void onPeersuLoadCancelReceived()
         {
-            Logger.Log("Peersu!: peer cancelled the map load — notifying local player.", level: LogLevel.Important);
             Notifications.Post(new SimpleNotification
             {
                 Text = "The other player cancelled the map load.",

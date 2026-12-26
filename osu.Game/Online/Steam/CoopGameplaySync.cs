@@ -680,7 +680,6 @@ namespace osu.Game.Online.Steam
                     // Deactivate first so any screen reacting to the event (e.g. PlayerLoader exiting)
                     // observes an inactive round and does not echo the cancel back to the peer.
                     deactivate();
-                    Logger.Log("Peersu!: peer cancelled the map load — resetting round state and exiting loader.", level: LogLevel.Important);
                     LoadCancelReceived?.Invoke();
                     return;
                 }
