@@ -49,6 +49,13 @@ namespace osu.Game.Overlays
         [Resolved]
         private OsuColour colours { get; set; } = null!;
 
+        /// <summary>
+        /// The FPS counter this pill stacks above (and copies its width from). Resolved optionally so
+        /// the pill still renders standalone if the counter is not mounted.
+        /// </summary>
+        [Resolved(canBeNull: true)]
+        private Graphics.UserInterface.FPSCounter? fpsCounter { get; set; }
+
         private Container background = null!;
         private FillFlowContainer rttRow = null!;
         private FillFlowContainer jitterRow = null!;
@@ -63,6 +70,11 @@ namespace osu.Game.Overlays
 
         private bool isExpanded;
         private double nextUpdateTime;
+
+        /// <summary>Collapsed width; synced to the FPS counter's width while it is visible.</summary>
+        private float collapsedWidth = collapsed_width;
+
+        private bool? lastFpsVisible;
 
         public CoopPingCounter()
         {
@@ -160,10 +172,42 @@ namespace osu.Game.Overlays
         {
             base.Update();
 
+            // track the FPS counter's effective visibility (both the setting toggle and the Ctrl+F11
+            // shortcut end up in its State) so the pill docks above it exactly while it is on screen.
+            bool fpsVisible = fpsCounter != null && fpsCounter.State.Value == Visibility.Visible;
+
+            if (lastFpsVisible != fpsVisible)
+            {
+                lastFpsVisible = fpsVisible;
+                updateDocking();
+
+                if (!fpsVisible && collapsedWidth != collapsed_width)
+                {
+                    collapsedWidth = collapsed_width;
+
+                    if (!isExpanded)
+                        Width = collapsedWidth;
+                }
+            }
+
             if (Time.Current < nextUpdateTime)
                 return;
 
             nextUpdateTime = Time.Current + 250;
+
+            // match the FPS counter's pill width while it is visible so the two stack cleanly.
+            if (fpsVisible && fpsCounter != null)
+            {
+                float targetWidth = fpsCounter.DrawWidth;
+
+                if (targetWidth > 0 && Math.Abs(targetWidth - collapsedWidth) > 0.5f)
+                {
+                    collapsedWidth = targetWidth;
+
+                    if (!isExpanded)
+                        Width = collapsedWidth;
+                }
+            }
 
             double latestOnewayMs = session != null && session.LatestPingSampleMs > 0 ? session.LatestPingSampleMs / 2 : -1;
             rttValue.Text = latestOnewayMs >= 0 ? $"{(int) Math.Round(latestOnewayMs)}ms" : "--ms";
@@ -211,8 +255,10 @@ namespace osu.Game.Overlays
         /// </summary>
         private void updateDocking()
         {
-            // the FPS counter is docked 5px from the bottom and is 26px tall
-            float targetY = showFpsDisplay.Value ? -(26 + 5) : 0;
+            // the FPS counter is docked 5px from the bottom and is 26px tall; stack above it only
+            // while it is actually on screen (setting toggle or Ctrl+F11 shortcut).
+            bool fpsVisible = fpsCounter != null && fpsCounter.State.Value == Visibility.Visible;
+            float targetY = fpsVisible ? -(26 + 5) : 0;
             this.MoveToY(targetY, expand_duration, Easing.OutQuint);
         }
 
@@ -241,7 +287,7 @@ namespace osu.Game.Overlays
 
             const Easing easing = Easing.OutQuint;
 
-            this.ResizeTo(new Vector2(expanded ? expanded_width : collapsed_width,
+            this.ResizeTo(new Vector2(expanded ? expanded_width : collapsedWidth,
                                       expanded ? expanded_height : collapsed_height), expand_duration, easing);
 
             rttRow.MoveTo(new Vector2(expanded ? -105 : 0, expanded ? 8 : -1), expand_duration, easing);

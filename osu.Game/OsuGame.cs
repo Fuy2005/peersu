@@ -1280,6 +1280,10 @@ namespace osu.Game
                 Margin = new MarginPadding(5),
             }, topMostOverlayContent.Add);
 
+            // Peersu!: the ping HUD pill docks relative to the FPS counter (above it, same width),
+            // so expose the counter for dependency injection into CoopPingCounter.
+            Dependencies.Cache(fpsCounter);
+
             // Peersu! (Run 7 Part 5): bottom-right co-op ping/RTT HUD pill. Sits above the FPS
             // counter when ShowFpsDisplay is on (the counter docks itself accordingly); only
             // visible while the "Show ping counter" setting is on and a session is connected.
