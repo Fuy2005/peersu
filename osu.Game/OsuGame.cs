@@ -1280,6 +1280,16 @@ namespace osu.Game
                 Margin = new MarginPadding(5),
             }, topMostOverlayContent.Add);
 
+            // Peersu! (Run 7 Part 5): bottom-right co-op ping/RTT HUD pill. Sits above the FPS
+            // counter when ShowFpsDisplay is on (the counter docks itself accordingly); only
+            // visible while the "Show ping counter" setting is on and a session is connected.
+            loadComponentSingleFile(new CoopPingCounter
+            {
+                Anchor = Anchor.BottomRight,
+                Origin = Anchor.BottomRight,
+                Margin = new MarginPadding(5),
+            }, topMostOverlayContent.Add);
+
             if (!IsDeployedBuild)
                 loadComponentSingleFile(devBuildBanner = new DevBuildBanner(), ScreenContainer.Add);
 

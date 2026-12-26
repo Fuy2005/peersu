@@ -87,6 +87,13 @@ namespace osu.Game.Overlays.Settings.Sections
             showPeerCursorItem.Current = config.GetBindable<bool>(OsuSetting.PeersuShowPeerMenuCursor);
             AddInternal(showPeerCursorItem);
 
+            var showPingCounterItem = new SettingsCheckbox
+            {
+                LabelText = "Show ping counter",
+            };
+            showPingCounterItem.Current = config.GetBindable<bool>(OsuSetting.PeersuShowPingCounter);
+            AddInternal(showPingCounterItem);
+
             // osu! account sign-in state (scores / personal bests are tied to the signed-in account).
             AddInternal(osuAccountStatusText = new OsuSpriteText
             {

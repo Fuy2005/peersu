@@ -81,6 +81,7 @@ namespace osu.Game.Configuration
             // overwritten by this fork.
             SetDefault(OsuSetting.PeersuToken, string.Empty);
             SetDefault(OsuSetting.PeersuShowPeerMenuCursor, true);
+            SetDefault(OsuSetting.PeersuShowPingCounter, true);
 
             SetDefault(OsuSetting.AutomaticallyDownloadMissingBeatmaps, true);
 
@@ -381,6 +382,12 @@ namespace osu.Game.Configuration
         /// local display.
         /// </summary>
         PeersuShowPeerMenuCursor,
+
+        /// <summary>
+        /// Whether to show the bottom-right co-op ping/RTT HUD pill (latest ping/pong probe and the
+        /// smoothed round-trip time) while a co-op session is connected. Off by default.
+        /// </summary>
+        PeersuShowPingCounter,
         MenuCursorSize,
         GameplayCursorSize,
         AutoCursorSize,

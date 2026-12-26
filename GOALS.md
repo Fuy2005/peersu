@@ -18,7 +18,7 @@
   - **Broadcast & Apply Mod-Adjusted Star Rating (`image_1jY18K.png`):** Have the Host compute the mod-adjusted `StarRating` (`BeatmapDifficultyCache`) whenever `SelectedMods` or the selected beatmap changes and include `ModdedStarRating` in its state broadcast so the Peer's `UserModSelectOverlay` (fixing `0.00★`), top-left `BeatmapInfoWedge`, and active carousel card all display the exact mod-adjusted star rating live (and update the Host's top-left `BeatmapInfoWedge` & carousel card live too).
   - **Fix Peer `F1` & `Esc` in Mirrored Song Select:** Ensure pressing `F1` (or clicking Mods) on the non-host peer reliably opens `UserModSelectOverlay` in read-only mode, and pressing `Esc` (or clicking Back) reliably exits `SoloSongSelect` back to `MainMenu` without being swallowed by `CoopCarouselDrive`.
 
-- [ ] **Part 5 — Add Bottom-Right Ping / RTT HUD Counter + `"Show ping counter"` Setting (`OsuSetting.cs`, `PeersuSection.cs`, `CoopPingCounter.cs`, `OsuGame.cs`):**
+- [x] **Part 5 — Add Bottom-Right Ping / RTT HUD Counter + `"Show ping counter"` Setting (`OsuSetting.cs`, `PeersuSection.cs`, `CoopPingCounter.cs`, `OsuGame.cs`):**
   - Add a boolean setting `OsuSetting.PeersuShowPingCounter` (`default: true`) in the `Peersu!` settings section labeled **`"Show ping counter"`**.
   - When enabled and connected to a co-op session, render a compact bottom-right HUD pill (`CoopPingCounter`) styled identically to `FPSCounter` (dark rounded pill with tabular text showing **`Ping: XX ms`** and **`RTT: XX ms`**).
   - Automatically offset `CoopPingCounter` upward above `FPSCounter` whenever `FPSCounter` is also visible (`ShowFpsDisplay`), and dock it flush in the bottom-right corner when `FPSCounter` is hidden.

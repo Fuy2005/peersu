@@ -127,6 +127,12 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public double SmoothedRttMs { get; private set; }
 
+        /// <summary>
+        /// Most recent valid ping/pong probe round-trip time in milliseconds (unsmoothed). 0 until
+        /// the first probe completes or after <see cref="resetRttState"/>. Read by the co-op ping HUD.
+        /// </summary>
+        public double LatestPingSampleMs { get; private set; }
+
         private long lastPingSentTimeMs;
 
         /// <summary>Interval between RTT probes while a peer is connected.</summary>
@@ -786,6 +792,7 @@ namespace osu.Game.Online.Steam
             if (rtt < 0 || rtt > 10000)
                 return;
 
+            LatestPingSampleMs = rtt;
             SmoothedRttMs = SmoothedRttMs <= 0 ? rtt : SmoothedRttMs * 0.8 + rtt * 0.2;
         }
 
@@ -793,6 +800,7 @@ namespace osu.Game.Online.Steam
         private void resetRttState()
         {
             SmoothedRttMs = 0;
+            LatestPingSampleMs = 0;
             lastPingSentTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         }
 
