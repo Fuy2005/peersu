@@ -9,28 +9,28 @@ using osu.Framework.Graphics.Containers;
 using osu.Framework.Graphics.UserInterface;
 using osu.Framework.Input.Events;
 using osu.Framework.Localisation;
-using osu.Game.Graphics;
-using osu.Game.Graphics.Sprites;
 using osu.Game.Graphics.UserInterface;
 using osu.Game.Online.Steam;
 
 namespace osu.Game.Overlays.Toolbar
 {
     /// <summary>
-    /// Peersu!'s top-bar "Bias:" quick-access dropdown (GOALS.md Part 4).
-    /// A plain <c>Bias:</c> label followed by a rounded pill button showing the currently selected
-    /// latency bias mode with a ChevronDown icon. While a co-op session is active the host can click
-    /// the pill to pick Balanced / Aim-Biased / Tap-Biased; the choice goes through
-    /// <see cref="SteamP2PSession.SetSyncBias"/> (MSG_SYNC_BIAS broadcast to the peer) and stays in
-    /// sync with the Settings → Peersu dropdown, which binds the same
+    /// Peersu!'s top-bar quick-access latency-bias pill (GOALS.md Part 4).
+    /// A single rounded pill button showing the currently selected latency bias mode with a ChevronDown
+    /// icon — no separate "Bias:" label, so it reads cleanly as [ (selected option) ▾ ]. While a co-op
+    /// session is active the host can click the pill to pick Balanced / Aim-Biased / Tap-Biased; the
+    /// choice goes through <see cref="SteamP2PSession.SetSyncBias"/> (MSG_SYNC_BIAS broadcast to the
+    /// peer) and stays in sync with the Settings → Peersu dropdown, which binds the same
     /// <see cref="SteamP2PSession.SyncBias"/> value. Clients see a read-only mirror of the host's
     /// mode and cannot open the menu.
     /// </summary>
     public partial class CoopBiasPill : Container
     {
         private const float pill_height = 24;
-        private const float total_width = 150;
-        private const float dropdown_x = 42;
+
+        // The pill is now the capsule itself (the standalone "Bias:" label was removed), so this is the
+        // capsule width only — the same 108px that fit "Aim-Biased" + chevron + padding in run 4.
+        private const float total_width = 108;
 
         [Resolved(canBeNull: true)]
         private SteamP2PSession session { get; set; }
@@ -51,15 +51,6 @@ namespace osu.Game.Overlays.Toolbar
 
             Children = new Drawable[]
             {
-                new OsuSpriteText
-                {
-                    Text = "Bias:",
-                    Anchor = Anchor.CentreLeft,
-                    Origin = Anchor.Centre,
-                    X = 2,
-                    Font = OsuFont.GetFont(size: 11, weight: FontWeight.Bold),
-                    Colour = OsuColour.Gray(0.8f),
-                },
                 biasDropdown = new CoopBiasDropdown
                 {
                     // Top-left anchored on purpose: the dropdown's height includes the (invisible but
@@ -67,8 +58,7 @@ namespace osu.Game.Overlays.Toolbar
                     // toolbar. Header fills the 24px pill row; the menu drops below when opened.
                     Anchor = Anchor.TopLeft,
                     Origin = Anchor.TopLeft,
-                    X = dropdown_x,
-                    Width = total_width - dropdown_x,
+                    Width = total_width,
                 },
             };
         }
@@ -83,8 +73,13 @@ namespace osu.Game.Overlays.Toolbar
             // pick via Current, or MSG_SYNC_BIAS from the peer via SyncBias) so the pill header,
             // menu selection and the Settings dropdown all agree — same wiring as the
             // PeersuConnectionSettings SyncBias dropdown.
+            // Current must stay enabled on the client too: the mirror subscriber below writes the host's
+            // value into it on every received MSG_SYNC_BIAS. An earlier revision disabled it to "lock" the
+            // peer's pill, which made that mirror write throw "Can not set value ... as bindable is
+            // disabled" inside the session's receive pump — the host's bias never landed. Client-side
+            // read-only is enforced via SetHeaderClickable(false) (menu never opens) + the IsHost guard in
+            // onBiasChanged (mirrored writes never echo back).
             biasDropdown.Current.Value = session.SyncBias.Value;
-            biasDropdown.Current.Disabled = !session.IsHost;
             biasDropdown.SetHeaderClickable(session.IsHost);
 
             biasDropdown.Current.ValueChanged += value => onBiasChanged(value.NewValue);
@@ -126,11 +121,9 @@ namespace osu.Game.Overlays.Toolbar
             if (biasDropdown == null || session == null)
                 return;
 
-            // Read-only for clients: Current.Disabled makes the framework reject selections and close
-            // an open menu; the pill header additionally refuses clicks outright (see below).
-            bool isHost = session.IsHost;
-            biasDropdown.Current.Disabled = !isHost;
-            biasDropdown.SetHeaderClickable(isHost);
+            // Read-only for clients: the pill header refuses clicks outright, so the menu never opens
+            // (Current stays enabled on purpose — see the mirror-subscriber note in load()).
+            biasDropdown.SetHeaderClickable(session.IsHost);
         }
 
         private void updateVisibility()
