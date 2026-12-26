@@ -28,7 +28,6 @@ using osu.Game.Graphics.Containers;
 using osu.Game.Input.Bindings;
 using osu.Game.IO;
 using osu.Game.Localisation;
-using osu.Game.Online.API;
 using osu.Game.Online.Matchmaking;
 using osu.Game.Online.Steam;
 using osu.Game.Overlays;
@@ -77,13 +76,7 @@ namespace osu.Game.Screens.Menu
         private MusicController musicController { get; set; }
 
         [Resolved]
-        private IAPIProvider api { get; set; }
-
-        [Resolved]
         private Storage storage { get; set; }
-
-        [Resolved(canBeNull: true)]
-        private LoginOverlay login { get; set; }
 
         [Resolved(canBeNull: true)]
         private IDialogOverlay dialogOverlay { get; set; }
@@ -100,7 +93,6 @@ namespace osu.Game.Screens.Menu
         protected override bool PlayExitSound => false;
 
         private Bindable<double> holdDelay;
-        private Bindable<bool> loginDisplayed;
         private Bindable<bool> showMobileDisclaimer;
         private Bindable<bool> festiveTheming;
 
@@ -129,7 +121,6 @@ namespace osu.Game.Screens.Menu
         private void load(BeatmapListingOverlay beatmapListing, SettingsOverlay settings, OsuConfigManager config, SessionStatics statics, AudioManager audio)
         {
             holdDelay = config.GetBindable<double>(OsuSetting.UIHoldActivationDelay);
-            loginDisplayed = statics.GetBindable<bool>(Static.LoginOverlayDisplayed);
             showMobileDisclaimer = config.GetBindable<bool>(OsuSetting.ShowMobileDisclaimer);
             festiveTheming = config.GetBindable<bool>(OsuSetting.FestiveTheming);
 
@@ -346,6 +337,10 @@ namespace osu.Game.Screens.Menu
 
         private bool onLogoClick(Func<bool> originalAction)
         {
+            // Note: the vanilla login-prompt auto-show (displayLoginIfApplicable) was removed —
+            // Peersu is offline-first and the login prompt no longer exists; auto-showing it here
+            // only dimmed the screen via OverlayContainer on startup / menu entry.
+
             if (showMobileDisclaimer.Value)
             {
                 mobileDisclaimerSchedule?.Cancel();
@@ -354,25 +349,11 @@ namespace osu.Game.Screens.Menu
                     dialogOverlay.Push(new MobileDisclaimerDialog(() =>
                     {
                         showMobileDisclaimer.Value = false;
-                        displayLoginIfApplicable();
                     }));
                 }, 500);
             }
-            else
-                displayLoginIfApplicable();
 
             return originalAction.Invoke();
-        }
-
-        private void displayLoginIfApplicable()
-        {
-            if (loginDisplayed.Value) return;
-
-            if (!api.IsLoggedIn || api.State.Value == APIState.RequiresSecondFactorAuth)
-            {
-                Scheduler.AddDelayed(() => login?.Show(), 500);
-                loginDisplayed.Value = true;
-            }
         }
 
         protected override void LogoSuspending(OsuLogo logo)
