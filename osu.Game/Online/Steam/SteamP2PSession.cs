@@ -114,11 +114,26 @@ namespace osu.Game.Online.Steam
         private bool rolesExplicitlySet;
 
         /// <summary>
-        /// The active sync bias mode (GOALS.md Part 5). Host-authoritative: the host changes it via
-        /// <see cref="SetSyncBias"/> (pushed reliably to the peer); clients mirror the host's value
-        /// through the built-in <see cref="CoopProtocol.MSG_SYNC_BIAS"/> message.
+        /// The active sync bias mode (GOALS.md Part 5 / Part 1). Per-session only — never persisted —
+        /// defaulting to <see cref="CoopSyncBias.Balanced"/> (raw 0 ms offset) so every room starts
+        /// fresh. Synced live to the peer and editable by either player via <see cref="SetSyncBias"/>
+        /// (pushed reliably through the built-in <see cref="CoopProtocol.MSG_SYNC_BIAS"/> message);
+        /// both sides always hold the same value.
         /// </summary>
-        public readonly Bindable<CoopSyncBias> SyncBias = new Bindable<CoopSyncBias>(CoopSyncBias.AimBias);
+        public readonly Bindable<CoopSyncBias> SyncBias = new Bindable<CoopSyncBias>(CoopSyncBias.Balanced);
+
+        /// <summary>
+        /// This player's per-session song-select mode (GOALS.md Part 1). <see cref="CoopSongSelectMode.Free"/>
+        /// (default) = local solo browsing; <see cref="CoopSongSelectMode.Mirrored"/> = the peer drives this
+        /// player's carousel / mods / start. Never persisted — a fresh room always starts Free on both sides.
+        /// </summary>
+        public readonly Bindable<CoopSongSelectMode> LocalSongSelectMode = new Bindable<CoopSongSelectMode>(CoopSongSelectMode.Free);
+
+        /// <summary>
+        /// The peer's song-select mode, as reported by the last <see cref="CoopProtocol.MSG_SONG_SELECT_MODE"/>.
+        /// Mutual exclusion is enforced in the UI, so at most one side is <see cref="CoopSongSelectMode.Mirrored"/>.
+        /// </summary>
+        public readonly Bindable<CoopSongSelectMode> PeerSongSelectMode = new Bindable<CoopSongSelectMode>(CoopSongSelectMode.Free);
 
         /// <summary>
         /// Smoothed round-trip time to the peer in milliseconds (EMA of ping/pong probes), 0 until
@@ -520,7 +535,8 @@ namespace osu.Game.Online.Steam
                     RoomCode.Value = string.Empty;
                     PeerCount.Value = 0;
                     State.Value = SteamSessionState.Idle;
-                    SyncBias.Value = CoopSyncBias.AimBias;
+                    SyncBias.Value = CoopSyncBias.Balanced;
+                    resetSongSelectModes();
                     resetRttState();
                     return;
                 }
@@ -726,12 +742,38 @@ namespace osu.Game.Online.Steam
         public bool IsCoopSessionActive => State.Value == SteamSessionState.Connected;
 
         /// <summary>
-        /// Whether this is a client mirroring a connected host — i.e. a co-op session is active and we are
-        /// not the host. While true, local song-select input (carousel navigation/selection, start attempts,
-        /// mod toggles, filters, role switch) is silently ignored and the host's synced state drives the
-        /// screen instead (GOALS.md Part 4).
+        /// Whether this player's song select is currently driven by the peer — i.e. the local
+        /// <see cref="LocalSongSelectMode"/> is <see cref="CoopSongSelectMode.Mirrored"/> while a co-op
+        /// session is active. While true, local song-select input (carousel navigation/selection, start
+        /// attempts, mod toggles, filters) is ignored and the peer's streamed state drives the screen
+        /// (GOALS.md Part 1). With both sides in <see cref="CoopSongSelectMode.Free"/> nobody is locked.
         /// </summary>
-        public bool IsClientInputLocked => IsCoopSessionActive && !IsHost;
+        public bool IsSongSelectMirrored => IsCoopSessionActive && LocalSongSelectMode.Value == CoopSongSelectMode.Mirrored;
+
+        /// <summary>
+        /// Whether this player drives the peer's song select — i.e. the peer's
+        /// <see cref="PeerSongSelectMode"/> is <see cref="CoopSongSelectMode.Mirrored"/> (so the peer is
+        /// locked) while a co-op session is active. The driver streams its live carousel / viewport and
+        /// pushes its selection + mods + preview assets to the mirroring peer.
+        /// </summary>
+        public bool IsSongSelectDriver => IsCoopSessionActive && PeerSongSelectMode.Value == CoopSongSelectMode.Mirrored;
+
+        /// <summary>
+        /// Whether this player may announce the start of a co-op gameplay round. The song-select driver
+        /// (peer is <see cref="CoopSongSelectMode.Mirrored"/>) always may; when neither side is mirroring
+        /// (both <see cref="CoopSongSelectMode.Free"/>) the host retains the legacy round authority, so a
+        /// host-start still pulls the peer along. The mirroring side never announces.
+        /// </summary>
+        public bool CanBroadcastGameplayStart => IsCoopSessionActive
+                                                 && (PeerSongSelectMode.Value == CoopSongSelectMode.Mirrored
+                                                     || (LocalSongSelectMode.Value == CoopSongSelectMode.Free && PeerSongSelectMode.Value == CoopSongSelectMode.Free && isHost));
+
+        /// <summary>
+        /// Whether local song-select input is locked because this player is mirroring the peer's song
+        /// select (see <see cref="IsSongSelectMirrored"/>). Role switching and sync-bias editing remain
+        /// available to either player regardless of this flag.
+        /// </summary>
+        public bool IsClientInputLocked => IsSongSelectMirrored;
 
         /// <summary>
         /// Swaps the local Aim/Tap role and notifies the peer so both switches stay inverse mirrors.
@@ -753,17 +795,52 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
-        /// Sets the sync bias mode and pushes it reliably to the peer. Host-only: clients mirror the
-        /// host's setting through the built-in <see cref="CoopProtocol.MSG_SYNC_BIAS"/> message and
-        /// must not change it themselves. No-op while not host or not connected.
+        /// Sets the sync bias mode and pushes it reliably to the peer. Editable by either player
+        /// (GOALS.md Part 1): the receiver mirrors the value through the built-in
+        /// <see cref="CoopProtocol.MSG_SYNC_BIAS"/> message, so both sides always agree. No-op while not
+        /// connected.
         /// </summary>
         public void SetSyncBias(CoopSyncBias bias)
         {
-            if (disposed || !isHost || !IsCoopSessionActive)
+            if (disposed || !IsCoopSessionActive)
                 return;
 
             SyncBias.Value = bias;
             SendMessage(CoopProtocol.SyncBiasPayload(bias), SendType.Reliable);
+        }
+
+        /// <summary>
+        /// Flips this player's per-session song-select mode (GOALS.md Part 1) and notifies the peer so both
+        /// sides agree on who is the driver and who is mirroring. Mutual exclusion is enforced in the UI —
+        /// a player can only opt into <see cref="CoopSongSelectMode.Mirrored"/> while the peer is in
+        /// <see cref="CoopSongSelectMode.Free"/> — but the guard is re-checked here as a safety net. No-op
+        /// while not connected.
+        /// </summary>
+        public void SetSongSelectMode(CoopSongSelectMode mode)
+        {
+            if (disposed || !IsCoopSessionActive)
+                return;
+
+            // safety net: refuse to mirror while the peer is already mirroring (would leave both sides locked).
+            if (mode == CoopSongSelectMode.Mirrored && PeerSongSelectMode.Value == CoopSongSelectMode.Mirrored)
+                return;
+
+            if (LocalSongSelectMode.Value == mode)
+                return;
+
+            LocalSongSelectMode.Value = mode;
+            SendMessage(CoopProtocol.SongSelectModePayload(mode), SendType.Reliable);
+        }
+
+        /// <summary>
+        /// Resets both song-select modes to <see cref="CoopSongSelectMode.Free"/> without sending anything
+        /// (used on connect / disconnect / leave so every room starts fresh and a dropped peer never leaves
+        /// this side stuck in a mirror).
+        /// </summary>
+        private void resetSongSelectModes()
+        {
+            LocalSongSelectMode.Value = CoopSongSelectMode.Free;
+            PeerSongSelectMode.Value = CoopSongSelectMode.Free;
         }
 
         /// <summary>
@@ -925,7 +1002,12 @@ namespace osu.Game.Online.Steam
 
                     resetRttState();
 
-                    // the host pushes the current sync bias so the peer mirrors it before gameplay starts.
+                    // GOALS.md Part 1: a fresh room always starts with both sides in Free song-select mode
+                    // (and no driver/mirror routing); a reconnect must not resume a stale mirror.
+                    resetSongSelectModes();
+
+                    // the host pushes its current sync bias so both sides agree before gameplay starts
+                    // (bias is editable by either player — GOALS.md Part 1 — this just re-syncs on connect).
                     if (isHost)
                         SendMessage(CoopProtocol.SyncBiasPayload(SyncBias.Value), SendType.Reliable);
 
@@ -942,6 +1024,9 @@ namespace osu.Game.Online.Steam
                         activeConnection = default;
                         // GOALS.md Run 7 Part 1: the peer is gone — drop any paced fragment frames.
                         clearPendingFragmentSends();
+                        // GOALS.md Part 1: the peer is gone — drop back to Free song-select mode so this
+                        // side is never left stuck mirroring a peer that no longer exists.
+                        resetSongSelectModes();
                         State.Value = hasLobby ? SteamSessionState.Hosting : SteamSessionState.Idle;
                         PeerDisconnected?.Invoke();
                     }
@@ -1074,19 +1159,29 @@ namespace osu.Game.Online.Steam
             }
 
             // built-in Part 5 protocol messages (handled here, not dispatched to consumers):
-            if (CoopProtocol.TryParseSyncBias(buffer, out CoopSyncBias receivedBias) && !isHost)
+            if (CoopProtocol.TryParseSyncBias(buffer, out CoopSyncBias receivedBias))
             {
-                // Part 4 (Run 2): a locked/disabled UI subscriber on SyncBias.ValueChanged used to
-                // throw here and kill the relay receive pump; never let the mirror fail the pump.
+                // Editable by either player (GOALS.md Part 1): both sides mirror the incoming value so they
+                // always agree. A locked/disabled UI subscriber on SyncBias.ValueChanged used to throw here
+                // and kill the relay receive pump; never let the mirror fail the pump.
                 try
                 {
                     SyncBias.Value = receivedBias;
                 }
                 catch (Exception ex)
                 {
-                    Logger.Log($"Peersu!: failed to mirror the host's sync bias ({ex.Message}).");
+                    Logger.Log($"Peersu!: failed to mirror the peer's sync bias ({ex.Message}).");
                 }
 
+                return;
+            }
+
+            if (CoopProtocol.TryParseSongSelectMode(buffer, out CoopSongSelectMode peerSongSelectMode))
+            {
+                // GOALS.md Part 1: track the peer's mode so both sides agree on who drives and who mirrors.
+                // Mutual exclusion is enforced by the UI + SetSongSelectMode, so a Mirrored peer never races
+                // a local Mirrored; this just records the peer's state.
+                PeerSongSelectMode.Value = peerSongSelectMode;
                 return;
             }
 
@@ -1170,7 +1265,10 @@ namespace osu.Game.Online.Steam
             assignDeterministicRoles();
             resetRttState();
 
-            // the host pushes the current sync bias so the peer mirrors it before gameplay starts.
+            // GOALS.md Part 1: a fresh room starts with both sides in Free song-select mode.
+            resetSongSelectModes();
+
+            // the host pushes its current sync bias so both sides agree (editable by either player).
             if (isHost)
                 SendMessage(CoopProtocol.SyncBiasPayload(SyncBias.Value), SendType.Reliable);
 
@@ -1192,6 +1290,8 @@ namespace osu.Game.Online.Steam
 
             loopbackConnected = false;
             PeerCount.Value = 0;
+            // GOALS.md Part 1: the peer is gone — drop back to Free song-select mode.
+            resetSongSelectModes();
             State.Value = isHost ? SteamSessionState.Hosting : SteamSessionState.Idle;
             PeerDisconnected?.Invoke();
 
@@ -1221,8 +1321,10 @@ namespace osu.Game.Online.Steam
             expectingJoin = false;
             setIsHost(false);
 
-            // a fresh session starts from the default bias with no stale RTT sample.
-            SyncBias.Value = CoopSyncBias.AimBias;
+            // a fresh session starts from the default bias (Balanced) with no stale RTT sample, and both
+            // sides back in Free song-select mode (GOALS.md Part 1).
+            SyncBias.Value = CoopSyncBias.Balanced;
+            resetSongSelectModes();
             resetRttState();
 
             if (hasLobby)

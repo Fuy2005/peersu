@@ -560,13 +560,18 @@ namespace osu.Game
             peersuAssetRelay.ClipReceived += onPeersuPreviewClipReceived;
             dependencies.Cache(peersuAssetRelay);
 
-            // host authority: broadcast selection changes whenever beatmap or mods change.
+            // Driver authority: broadcast selection changes whenever beatmap or mods change.
             Beatmap.BindValueChanged(_ => onPeersuLocalSelectionChanged());
             SelectedMods.BindValueChanged(_ => onPeersuLocalSelectionChanged());
 
-            // host authority: when a peer connects, push the current selection immediately so the client
-            // mirrors the host right away instead of waiting for the first local change.
+            // Driver authority: when a peer connects, push the current selection immediately so the
+            // follower mirrors the driver right away instead of waiting for the first local change.
             peersuSession.PeerConnected += onPeersuPeerConnected;
+
+            // Driver authority: when the peer flips to Mirrored, this peer becomes the song-select
+            // driver — flush the current selection immediately so the follower's mirror is never left
+            // stale until the first local change.
+            peersuSession.PeerSongSelectMode.BindValueChanged(_ => onPeersuPeerSongSelectModeChanged());
 
             // keep the manifest of locally installed maps fresh (re-sent to the peer on every connect).
             BeatmapManager.PostNotification += _ => updatePeersuInstalledManifest();
@@ -625,7 +630,7 @@ namespace osu.Game
             if (peersuApplyingRemoteState || peersuSongSelectSync == null)
                 return;
 
-            if (peersuSession.State.Value != SteamSessionState.Connected || !peersuSession.IsHost)
+            if (peersuSession.State.Value != SteamSessionState.Connected || !peersuSession.IsSongSelectDriver)
                 return;
 
             peersuSelectionPushHandle?.Cancel();
@@ -643,7 +648,7 @@ namespace osu.Game
             if (peersuApplyingRemoteState || peersuSongSelectSync == null)
                 return;
 
-            if (peersuSession.State.Value != SteamSessionState.Connected || !peersuSession.IsHost)
+            if (peersuSession.State.Value != SteamSessionState.Connected || !peersuSession.IsSongSelectDriver)
                 return;
 
             peersuSongSelectSync.PushLocalState(buildPeersuSelectionState());
@@ -672,10 +677,23 @@ namespace osu.Game
             if (peersuApplyingRemoteState || peersuSongSelectSync == null)
                 return;
 
-            if (peersuSession.State.Value != SteamSessionState.Connected || !peersuSession.IsHost)
+            if (peersuSession.State.Value != SteamSessionState.Connected || !peersuSession.IsSongSelectDriver)
                 return;
 
             peersuSongSelectSync.PushLocalStateWithRetry(buildPeersuSelectionState());
+        }
+
+        /// <summary>
+        /// Driver authority: the peer's song-select mode changed. When the peer becomes Mirrored this
+        /// peer is now the driver, so flush the current selection immediately (pushPeersuSelectionState
+        /// re-checks driver authority, so every other case is a no-op).
+        /// </summary>
+        private void onPeersuPeerSongSelectModeChanged()
+        {
+            if (peersuSession == null || peersuSession.PeerSongSelectMode.Value != CoopSongSelectMode.Mirrored)
+                return;
+
+            flushPeersuSelectionPush();
         }
 
         private CoopSongSelectState buildPeersuSelectionState()
@@ -866,7 +884,7 @@ namespace osu.Game
                         if (currentBeatmap != null && currentMods != null && currentMods.Count > 0
                             && (currentBeatmap.MD5Hash ?? string.Empty) + "|" + getPeersuModsSignature(currentMods) == key
                             && peersuSession != null && peersuSession.State.Value == SteamSessionState.Connected
-                            && peersuSession.IsHost && !peersuApplyingRemoteState)
+                            && peersuSession.IsSongSelectDriver && !peersuApplyingRemoteState)
                         {
                             onPeersuLocalSelectionChanged();
                         }
@@ -954,7 +972,7 @@ namespace osu.Game
 
                     if (currentBeatmap != null && (currentBeatmap.MD5Hash ?? string.Empty) == md5
                         && peersuSession != null && peersuSession.State.Value == SteamSessionState.Connected
-                        && peersuSession.IsHost && !peersuApplyingRemoteState)
+                        && peersuSession.IsSongSelectDriver && !peersuApplyingRemoteState)
                         onPeersuLocalSelectionChanged();
                 });
             });
@@ -969,7 +987,7 @@ namespace osu.Game
             if (state == null || peersuApplyingRemoteState)
                 return;
 
-            if (peersuSession == null || peersuSession.State.Value != SteamSessionState.Connected || peersuSession.IsHost)
+            if (peersuSession == null || peersuSession.State.Value != SteamSessionState.Connected || !peersuSession.IsSongSelectMirrored)
                 return;
 
             applyPeersuRemoteSelection(state);
@@ -987,7 +1005,7 @@ namespace osu.Game
             if (peersuSongSelectSync == null || peersuSession == null || peersuApplyingRemoteState)
                 return;
 
-            if (peersuSession.State.Value != SteamSessionState.Connected || peersuSession.IsHost)
+            if (peersuSession.State.Value != SteamSessionState.Connected || !peersuSession.IsSongSelectMirrored)
                 return;
 
             var state = peersuSongSelectSync.State.Value;

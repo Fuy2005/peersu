@@ -140,7 +140,7 @@ namespace osu.Game.Online.Steam
             if (data == null || data.Length == 0)
                 return;
 
-            if (session.IsHost)
+            if (session.IsSongSelectDriver)
             {
                 if (CoopProtocol.TryParseBeatmapThumbRequest(data, out string thumbRequestHash))
                     onThumbRequest(thumbRequestHash);
@@ -388,7 +388,7 @@ namespace osu.Game.Online.Steam
             }
 
             // aborted: superseded by a newer request, or the session is no longer hosting.
-            if (generation != audioGeneration || !session.IsHost)
+            if (generation != audioGeneration || !session.IsSongSelectDriver)
                 return;
 
             if (!sendAudioChunk(md5Hash, resumeOffsetMs, 0, 1, true, clip, generation))
@@ -418,7 +418,7 @@ namespace osu.Game.Online.Steam
                 // host could not build/serve the thumbnail (set not in library, file missing, or the
                 // send failed) — retry a bounded number of times so a transient hiccup does not leave
                 // the client on the (over-zoomed) CDN cover for the whole session.
-                if (!session.IsHost)
+                if (session.IsSongSelectMirrored)
                     scheduleThumbRequestRetry(md5Hash);
 
                 return;
@@ -441,7 +441,7 @@ namespace osu.Game.Online.Steam
                 // preview — a transient relay hiccup must not silence the preview for the whole
                 // session. Bounded by ClipRequestMaxRetries; the host echoes the original preview
                 // time in the failure payload, so the retry re-requests the same cut point.
-                if (!session.IsHost)
+                if (session.IsSongSelectMirrored)
                     scheduleClipRequestRetry(md5Hash, resumeOffsetMs);
 
                 return;
@@ -515,7 +515,7 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public void RequestThumbnail(string md5Hash)
         {
-            if (string.IsNullOrEmpty(md5Hash) || session.IsHost || !session.IsCoopSessionActive)
+            if (string.IsNullOrEmpty(md5Hash) || !session.IsSongSelectMirrored || !session.IsCoopSessionActive)
                 return;
 
             if (thumbnailCache.ContainsKey(ThumbnailKey(md5Hash)))
@@ -541,7 +541,7 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public void RequestPreviewClip(string md5Hash, int previewTimeMs)
         {
-            if (string.IsNullOrEmpty(md5Hash) || session.IsHost || !session.IsCoopSessionActive)
+            if (string.IsNullOrEmpty(md5Hash) || !session.IsSongSelectMirrored || !session.IsCoopSessionActive)
                 return;
 
             string key = ClipKey(md5Hash);
@@ -621,7 +621,7 @@ namespace osu.Game.Online.Steam
 
             session.ScheduleDelayed(() =>
             {
-                if (session.IsHost || !session.IsCoopSessionActive)
+                if (!session.IsSongSelectMirrored || !session.IsCoopSessionActive)
                     return;
 
                 // the selection moved on — a fresh request will be scheduled for the new map
@@ -659,7 +659,7 @@ namespace osu.Game.Online.Steam
 
             session.ScheduleDelayed(() =>
             {
-                if (session.IsHost || !session.IsCoopSessionActive)
+                if (!session.IsSongSelectMirrored || !session.IsCoopSessionActive)
                     return;
 
                 if (thumbnailCache.ContainsKey(ThumbnailKey(md5Hash)))

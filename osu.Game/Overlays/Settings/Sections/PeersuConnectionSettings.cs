@@ -168,7 +168,7 @@ namespace osu.Game.Overlays.Settings.Sections
                     hostButton = new RoundedButton
                     {
                         RelativeSizeAxes = Axes.X,
-                        Text = "Host Game",
+                        Text = "Create Room",
                         Action = () => session.Host()
                     },
                     joinButton = new RoundedButton
@@ -226,25 +226,20 @@ namespace osu.Game.Overlays.Settings.Sections
             codeRow.Add(eyeToggle);
             AddInternal(codeRow);
 
-            // sync bias mode (GOALS.md Part 5): host-only control — clients mirror the host's value
-            // through the built-in MSG_SYNC_BIAS packet and see the dropdown disabled.
+            // sync bias mode (GOALS.md Part 1): symmetric control — either player can set the bias, and it
+            // is mirrored live to the peer through the built-in MSG_SYNC_BIAS packet. No host-only gating.
             syncBiasDropdown = new SettingsEnumDropdown<CoopSyncBias>
             {
-                LabelText = "Sync bias mode (host controls)",
+                LabelText = "Sync bias mode",
             };
             syncBiasDropdown.Current.Value = session.SyncBias.Value;
-            syncBiasDropdown.Current.Disabled = !session.IsHost;
 
             syncBiasDropdown.Current.ValueChanged += value =>
             {
-                if (!session.IsHost)
-                {
-                    // clients mirror the host's bias; reject local edits. (Part 4, Run 2: the dropdown's
-                    // bindable is disabled for clients — writing to it would throw.)
-                    if (!syncBiasDropdown.Current.Disabled)
-                        syncBiasDropdown.Current.Value = session.SyncBias.Value;
+                // Either player may set the bias. Skip when the value already matches the session (e.g. a
+                // mirrored update arriving from the peer) so we never echo a packet back.
+                if (value.NewValue == session.SyncBias.Value)
                     return;
-                }
 
                 session.SetSyncBias(value.NewValue);
             };
@@ -254,29 +249,8 @@ namespace osu.Game.Overlays.Settings.Sections
                 if (syncBiasDropdown == null)
                     return;
 
-                // Part 4 (Run 2): while the dropdown is disabled (client — host-only control) it must
-                // not be written to; a disabled-bindable write here threw inside the relay receive pump
-                // and killed it mid-gameplay. The value re-syncs when the dropdown becomes enabled again
-                // (see the IsHostBindable handler below).
-                if (syncBiasDropdown.Current.Disabled)
-                    return;
-
                 if (value.NewValue != syncBiasDropdown.Current.Value)
                     syncBiasDropdown.Current.Value = value.NewValue;
-            };
-
-            session.IsHostBindable.ValueChanged += _ =>
-            {
-                if (syncBiasDropdown == null)
-                    return;
-
-                bool isHost = session.IsHost;
-                syncBiasDropdown.Current.Disabled = !isHost;
-
-                // Part 4 (Run 2): while disabled the incoming host bias was ignored, so re-sync the
-                // dropdown once it becomes editable again to avoid showing a stale value.
-                if (isHost && session.SyncBias.Value != syncBiasDropdown.Current.Value)
-                    syncBiasDropdown.Current.Value = session.SyncBias.Value;
             };
 
             AddInternal(syncBiasDropdown);
@@ -305,7 +279,7 @@ namespace osu.Game.Overlays.Settings.Sections
             statusText.Text = state switch
             {
                 SteamSessionState.Unavailable => "Steam is unavailable — peer-to-peer co-op is disabled.",
-                SteamSessionState.Idle => "Not in a session. Host a game to create a room code, or join one below.",
+                SteamSessionState.Idle => "Not in a session. Create a room to get a room code, or join one below.",
                 SteamSessionState.Connecting => "Connecting…",
                 SteamSessionState.Hosting => "Hosting — waiting for player 2… (share the code via Copy Room Code)",
                 SteamSessionState.Connected => $"Connected — peers: {session.PeerCount.Value}",

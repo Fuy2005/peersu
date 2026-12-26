@@ -168,6 +168,7 @@ namespace osu.Game.Overlays.Toolbar
                                             new ToolbarBeatmapListingButton(),
                                             new ToolbarChatButton(),
                                             new CoopBiasPill(),
+                                            new CoopSongSelectModePill(),
                                             new CoopRoleSwitch(),
                                             new ToolbarDashboardButton(),
                                             new ToolbarMusicButton(),

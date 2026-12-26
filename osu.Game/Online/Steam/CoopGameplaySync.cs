@@ -476,7 +476,9 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public bool BroadcastGameplayStart(int beatmapOnlineId, string beatmapHash)
         {
-            if (disposed || !session.IsHost || !session.IsCoopSessionActive)
+            // GOALS.md Part 1: the song-select driver (peer is Mirrored) may announce, or — with neither side
+            // mirroring (both Free) — the host retains the legacy round-start authority.
+            if (disposed || !session.CanBroadcastGameplayStart)
                 return false;
 
             resetRoundState();

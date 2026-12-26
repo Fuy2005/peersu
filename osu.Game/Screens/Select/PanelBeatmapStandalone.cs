@@ -286,12 +286,12 @@ namespace osu.Game.Screens.Select
 
         /// <summary>
         /// Peersu! background source for carousel panels: locally owned maps use the standard working-beatmap
-        /// factory; host-streamed cards the client does not own resolve through <see cref="RemoteCoopWorkingBeatmap"/>
+        /// factory; driver-streamed cards the follower does not own resolve through <see cref="RemoteCoopWorkingBeatmap"/>
         /// (CDN cover first, relayed thumbnail fallback) so scrolling the viewport never blocks on a missing file.
         /// </summary>
         private WorkingBeatmap createPanelBackground(BeatmapInfo beatmap)
         {
-            if (session != null && session.IsCoopSessionActive && !session.IsHost
+            if (session != null && session.IsCoopSessionActive && session.IsSongSelectMirrored
                 && assetRelay != null && beatmaps.QueryBeatmap(b => b.MD5Hash == beatmap.MD5Hash) == null)
             {
                 return new RemoteCoopWorkingBeatmap(beatmap, audio, textures, assetRelay);

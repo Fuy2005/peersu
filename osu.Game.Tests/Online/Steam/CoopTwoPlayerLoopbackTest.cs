@@ -122,6 +122,58 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
+        /// GOALS.md Part 1: the song-select mode round-trips over the wire and enforces mutual
+        /// exclusion — at most one side is <see cref="CoopSongSelectMode.Mirrored"/> at a time, the
+        /// driver/follower roles flip cleanly when the mirror is released, and gameplay-start authority
+        /// tracks the driver (peer mirroring) with the host retaining the legacy both-Free case.
+        /// </summary>
+        [Test]
+        public void Test_SongSelectModeRoundTripAndMutualExclusion()
+        {
+            // both sides start in Free mode; nobody drives or mirrors yet, and the host keeps the
+            // legacy round authority while the non-host client cannot announce a round.
+            Assert.That(hostSession.LocalSongSelectMode.Value, Is.EqualTo(CoopSongSelectMode.Free));
+            Assert.That(clientSession.LocalSongSelectMode.Value, Is.EqualTo(CoopSongSelectMode.Free));
+            Assert.That(hostSession.IsSongSelectMirrored, Is.False);
+            Assert.That(clientSession.IsSongSelectMirrored, Is.False);
+            Assert.That(hostSession.IsSongSelectDriver, Is.False);
+            Assert.That(clientSession.IsSongSelectDriver, Is.False);
+            Assert.That(hostSession.CanBroadcastGameplayStart, Is.True, "host retains legacy authority when both are Free");
+            Assert.That(clientSession.CanBroadcastGameplayStart, Is.False);
+
+            // the client opts into mirroring → the host becomes the driver.
+            clientSession.SetSongSelectMode(CoopSongSelectMode.Mirrored);
+            PumpUntil(() => hostSession.PeerSongSelectMode.Value == CoopSongSelectMode.Mirrored);
+
+            Assert.That(clientSession.IsSongSelectMirrored, Is.True);
+            Assert.That(hostSession.PeerSongSelectMode.Value, Is.EqualTo(CoopSongSelectMode.Mirrored));
+            Assert.That(hostSession.IsSongSelectDriver, Is.True);
+            Assert.That(hostSession.IsSongSelectMirrored, Is.False);
+            Assert.That(hostSession.CanBroadcastGameplayStart, Is.True, "driver always may announce a round");
+            Assert.That(clientSession.CanBroadcastGameplayStart, Is.False, "mirroring side never announces");
+
+            // mutual exclusion: the host refuses to mirror while the peer is already mirroring.
+            hostSession.SetSongSelectMode(CoopSongSelectMode.Mirrored);
+            Assert.That(hostSession.LocalSongSelectMode.Value, Is.EqualTo(CoopSongSelectMode.Free));
+
+            // releasing the mirror drops driver status on both sides.
+            clientSession.SetSongSelectMode(CoopSongSelectMode.Free);
+            PumpUntil(() => hostSession.PeerSongSelectMode.Value == CoopSongSelectMode.Free);
+
+            Assert.That(clientSession.IsSongSelectMirrored, Is.False);
+            Assert.That(hostSession.IsSongSelectDriver, Is.False);
+
+            // the roles can flip: now the host mirrors and the client drives.
+            hostSession.SetSongSelectMode(CoopSongSelectMode.Mirrored);
+            PumpUntil(() => clientSession.PeerSongSelectMode.Value == CoopSongSelectMode.Mirrored);
+
+            Assert.That(hostSession.IsSongSelectMirrored, Is.True);
+            Assert.That(clientSession.IsSongSelectDriver, Is.True);
+            Assert.That(clientSession.CanBroadcastGameplayStart, Is.True);
+            Assert.That(hostSession.CanBroadcastGameplayStart, Is.False);
+        }
+
+        /// <summary>
         /// GOALS.md Run 7 Part 3 bug 1 regression: a bulk preview clip (≤ 160 KB) is split into
         /// fragment frames that each respect the Steamworks P2P limits, and the receiver reassembles
         /// them into exactly one whole message — the fragment frames themselves are never dispatched

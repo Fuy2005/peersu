@@ -597,12 +597,12 @@ namespace osu.Game.Screens.Select
         #region Peersu! client song select mirror
 
         /// <summary>
-        /// True when this instance is a Peersu! client mirroring a connected host's song select
-        /// (connected but not hosting). The carousel is then driven by the host's streamed viewport
-        /// snapshots rather than the local beatmap database.
+        /// True when this instance is the Peersu! follower mirroring the driver's song select (local
+        /// mode is Mirrored). The carousel is then driven by the driver's streamed viewport snapshots
+        /// rather than the local beatmap database.
         /// </summary>
         protected override bool PeersuIsCoopClient
-            => peersuSession?.State.Value == SteamSessionState.Connected && !peersuSession.IsHost;
+            => peersuSession?.State.Value == SteamSessionState.Connected && peersuSession.IsSongSelectMirrored;
 
         private CoopClientCarouselSource? peersuClientSource;
 
@@ -802,7 +802,7 @@ namespace osu.Game.Screens.Select
         }
 
         private bool canStreamPeersuViewport()
-            => peersuSession?.State.Value == SteamSessionState.Connected && peersuSession.IsHost;
+            => peersuSession?.State.Value == SteamSessionState.Connected && peersuSession.IsSongSelectDriver;
 
         private void onPeersuFilterCriteriaChanged(FilterCriteria criteria)
             => peersuViewportDirty = true;

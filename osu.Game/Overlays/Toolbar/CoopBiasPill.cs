@@ -15,14 +15,13 @@ using osu.Game.Online.Steam;
 namespace osu.Game.Overlays.Toolbar
 {
     /// <summary>
-    /// Peersu!'s top-bar quick-access latency-bias pill (GOALS.md Part 4).
+    /// Peersu!'s top-bar quick-access latency-bias pill (GOALS.md Part 1).
     /// A single rounded pill button showing the currently selected latency bias mode with a ChevronDown
     /// icon — no separate "Bias:" label, so it reads cleanly as [ (selected option) ▾ ]. While a co-op
-    /// session is active the host can click the pill to pick Balanced / Aim-Biased / Tap-Biased; the
+    /// session is active either player can click the pill to pick Balanced / Aim-Biased / Tap-Biased; the
     /// choice goes through <see cref="SteamP2PSession.SetSyncBias"/> (MSG_SYNC_BIAS broadcast to the
     /// peer) and stays in sync with the Settings → Peersu dropdown, which binds the same
-    /// <see cref="SteamP2PSession.SyncBias"/> value. Clients see a read-only mirror of the host's
-    /// mode and cannot open the menu.
+    /// <see cref="SteamP2PSession.SyncBias"/> value. The bias defaults to Balanced for a fresh session.
     /// </summary>
     public partial class CoopBiasPill : Container
     {
@@ -68,27 +67,21 @@ namespace osu.Game.Overlays.Toolbar
             if (session == null)
                 return;
 
-            // Seed the pill with the session's current mode, then mirror every later change (host
-            // pick via Current, or MSG_SYNC_BIAS from the peer via SyncBias) so the pill header,
-            // menu selection and the Settings dropdown all agree — same wiring as the
-            // PeersuConnectionSettings SyncBias dropdown.
-            // Current must stay enabled on the client too: the mirror subscriber below writes the host's
-            // value into it on every received MSG_SYNC_BIAS. An earlier revision disabled it to "lock" the
-            // peer's pill, which made that mirror write throw "Can not set value ... as bindable is
-            // disabled" inside the session's receive pump — the host's bias never landed. Client-side
-            // read-only is enforced via SetHeaderClickable(false) (menu never opens) + the IsHost guard in
-            // onBiasChanged (mirrored writes never echo back).
+            // Seed the pill with the session's current mode, then mirror every later change (a local pick
+            // via Current, or MSG_SYNC_BIAS from the peer via SyncBias) so the pill header, menu selection
+            // and the Settings dropdown all agree — same wiring as the PeersuConnectionSettings SyncBias
+            // dropdown. GOALS.md Part 1: the bias is editable by EITHER player, so the header is always
+            // clickable while the pill is visible; mirrored writes are echoed safely by the equality guard
+            // in onBiasChanged (the incoming value already equals SyncBias.Value when the mirror fires).
             biasDropdown.Current.Value = session.SyncBias.Value;
-            biasDropdown.SetHeaderClickable(session.IsHost);
+            biasDropdown.SetHeaderClickable(true);
 
             biasDropdown.Current.ValueChanged += value => onBiasChanged(value.NewValue);
             session.SyncBias.ValueChanged += value => biasDropdown.Current.Value = value.NewValue;
 
             session.State.BindValueChanged(_ => updateVisibility(), false);
-            session.IsHostBindable.BindValueChanged(_ => updateHostState(), false);
 
             updateVisibility();
-            updateHostState();
         }
 
         protected override void Update()
@@ -102,10 +95,11 @@ namespace osu.Game.Overlays.Toolbar
 
         private void onBiasChanged(CoopSyncBias newBias)
         {
-            // Only the host's choice propagates: SetSyncBias stores the value and broadcasts
-            // MSG_SYNC_BIAS to the peer. Client-side Current changes come from the mirror handler
-            // above and must never echo back.
-            if (session == null || !session.IsCoopSessionActive || !session.IsHost)
+            // Editable by either player (GOALS.md Part 1): a local pick stores the value and broadcasts
+            // MSG_SYNC_BIAS to the peer. Incoming peer picks arrive via the SyncBias mirror handler above
+            // and must never echo back — the equality guard below catches those (SyncBias.Value already
+            // equals the incoming value by the time the mirror fires).
+            if (session == null || !session.IsCoopSessionActive)
                 return;
 
             // Already in sync (initial seeding or a mirrored update) — nothing to send.
@@ -113,16 +107,6 @@ namespace osu.Game.Overlays.Toolbar
                 return;
 
             session.SetSyncBias(newBias);
-        }
-
-        private void updateHostState()
-        {
-            if (biasDropdown == null || session == null)
-                return;
-
-            // Read-only for clients: the pill header refuses clicks outright, so the menu never opens
-            // (Current stays enabled on purpose — see the mirror-subscriber note in load()).
-            biasDropdown.SetHeaderClickable(session.IsHost);
         }
 
         private void updateVisibility()

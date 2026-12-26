@@ -26,11 +26,11 @@ using osu.Game.Online.Steam;
 namespace osu.Game.Overlays
 {
     /// <summary>
-    /// Client-side 1:1 mirror of the host's Song Select selection: cover, metadata, installed badge
+    /// Client-side 1:1 mirror of the driver's Song Select selection: cover, metadata, installed badge
     /// and an on-demand download button. Preview audio is intentionally not played here — the global
-    /// beatmap sync already streams the host's selection (including a P2P relayed preview clip for
-    /// maps the client does not own), which works without any API/OAuth login.
-    /// Automatically visible while a co-op session is active and the local player is not the host.
+    /// beatmap sync already streams the driver's selection (including a P2P relayed preview clip for
+    /// maps the follower does not own), which works without any API/OAuth login.
+    /// Automatically visible while this player is mirroring the driver (local mode is Mirrored).
     /// </summary>
     public partial class CoopSongSelectMirror : Container
     {
@@ -111,7 +111,7 @@ namespace osu.Game.Overlays
                                 {
                                     Font = new FontUsage("trebuchetms", 18, "Bold"),
                                     MaxWidth = panel_width - cover_size - 40,
-                                    Text = "Waiting for host…",
+                                    Text = "Waiting for driver…",
                                 },
                                 artistText = new OsuSpriteText
                                 {
@@ -155,10 +155,10 @@ namespace osu.Game.Overlays
             session.State.BindValueChanged(_ => Schedule(UpdateVisibility), true);
             songSelectSync.State.BindValueChanged(onSyncStateChanged, true);
 
-            // IsHost can change without State changing during session setup/teardown — re-evaluate
-            // visibility so the mirror shows up once this peer is a connected client and hides
-            // again if it ever becomes the host.
-            session.IsHostBindable.BindValueChanged(_ => Schedule(UpdateVisibility), true);
+            // The local song-select mode can flip (Free <-> Mirrored) without State changing — re-evaluate
+            // visibility so the mirror shows up once this peer opts into Mirrored and hides again when it
+            // returns to Free (or becomes the driver).
+            session.LocalSongSelectMode.BindValueChanged(_ => Schedule(UpdateVisibility), true);
         }
 
         protected override void Dispose(bool isDisposing)
@@ -170,8 +170,8 @@ namespace osu.Game.Overlays
 
         private void UpdateVisibility()
         {
-            // the mirror is a client-side view of the host's selection; the host already sees it natively.
-            bool visible = session.State.Value is SteamSessionState.Hosting or SteamSessionState.Connected && !session.IsHost;
+            // the mirror is the follower's view of the driver's selection; the driver already sees it natively.
+            bool visible = session.IsSongSelectMirrored;
 
             if (visible == (Alpha > 0))
                 return;
@@ -212,7 +212,7 @@ namespace osu.Game.Overlays
 
             if (currentState.BeatmapSetOnlineID <= 0 && currentState.BeatmapOnlineID <= 0)
             {
-                titleText.Text = "Waiting for host…";
+                titleText.Text = "Waiting for driver…";
                 artistText.Text = string.Empty;
                 metaText.Text = string.Empty;
                 badgeText.Text = string.Empty;
