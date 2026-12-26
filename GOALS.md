@@ -13,7 +13,7 @@
   - **Bias Dropdown Polish (`23:27:01`):** Remove the `"Bias:"` text label outside the toolbar dropdown pill so it displays cleanly as `[ (Selected Option) ▾ ]`. Ensure two-way sync between the toolbar dropdown and `OsuSetting.PeersuLatencyBias` in Settings works on both peers—fixing the peer error `Peersu!: failed to mirror the host's sync bias (Can not set value to "AimBias" as bindable is disabled.)` by updating the peer's local setting cleanly without throwing on a disabled bindable while keeping the toolbar dropdown non-clickable for the peer.
   - **Restore `Transfer Host` Toolbar Button:** Inspect `Toolbar.cs` (`rightToolbar` children) and ensure `CoopTransferHostButton` is actually mounted in the visible right-hand toolbar container with valid non-zero dimensions (`ToolbarButton.WIDTH`) next to the `Aim / Tap` switch whenever `State == Connected && IsHost && !CoopGameplaySync.IsActive`.
 
-- [ ] **Part 4 — Fix `Relax` (`RX`) Aim-Client Ownership & `Autopilot` (`AP`) Tap-Client Single-Cursor Ownership (`CoopInputBridge.cs`, `OsuModRelax.cs`, `OsuModAutopilot.cs`):**
+- [x] **Part 4 — Fix `Relax` (`RX`) Aim-Client Ownership & `Autopilot` (`AP`) Tap-Client Single-Cursor Ownership (`CoopInputBridge.cs`, `OsuModRelax.cs`, `OsuModAutopilot.cs`):**
   - **Relax (`RX`):** Drive `OsuModRelax` auto-tapping from the **Aim** player's client (streaming those taps to the Tap player) and suppress local `OsuModRelax` auto-tapping on the Tap player's client.
   - **Autopilot (`AP`):** Drive `OsuModAutopilot` cursor movement from the **Tap** player's client (streaming that single cursor to the Aim player with latency bias correction) and suppress local `OsuModAutopilot` cursor movement on the Aim player's client so only **one** cursor ever appears.
 

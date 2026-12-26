@@ -44,7 +44,7 @@ namespace osu.Game.Rulesets.Osu.UI
         private void load(ReplayPlayer? replayPlayer, CoopInputSync? peersuInputSync, CoopGameplaySync? peersuGameplaySync)
         {
             if (peersuInputSync != null)
-                KeyBindingInputManager.Add(new CoopInputBridge(KeyBindingInputManager, Playfield, peersuInputSync, peersuGameplaySync, FrameStableClock));
+                KeyBindingInputManager.Add(new CoopInputBridge(KeyBindingInputManager, Playfield, peersuInputSync, peersuGameplaySync, FrameStableClock, Mods));
 
             if (replayPlayer != null)
             {

@@ -43,15 +43,19 @@ namespace osu.Game.Rulesets.Osu.Mods
 
         public void Update(Playfield playfield)
         {
-            // Peersu!: in an active co-op session the cursor belongs to the Aim player. On the Tap
-            // player the automation must not run (it would drive a second local cursor) — instead the
-            // user's own cursor movement is re-enabled there so the tap player stays in control.
+            // Peersu!: in an active co-op session the Tap player generates the Autopilot cursor and
+            // streams it to the Aim player. On the Aim player the automation must not run — the peer's
+            // injected cursor is the only cursor there.
             bool suppressed = CoopRoleGating.SuppressAutopilot;
 
             if (inputManager == null)
                 return;
 
-            inputManager.AllowUserCursorMovement = !suppressed;
+            // Peersu!: the automation owns the cursor while it runs — keep the local raw mouse gated off
+            // so it cannot fight the injected positions (upstream does the same in ApplyToDrawableRuleset).
+            // On the suppressed side the input bridge owns the gate; this mod must not re-enable it.
+            if (!suppressed)
+                inputManager.AllowUserCursorMovement = false;
 
             if (suppressed)
                 return;

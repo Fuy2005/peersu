@@ -82,10 +82,10 @@ namespace osu.Game.Rulesets.Osu.Mods
             if (hasReplay && !legacyReplay)
                 return;
 
-            // Peersu!: in an active co-op session taps belong to the Tap player. On the Aim player the
-            // auto-tapping must not run (hits would be doubled once both sides generate them) — the Aim
-            // player's local gameplay input is already blocked in ApplyToPlayer, so nothing is auto-hit
-            // there and the peer's taps arrive over the wire instead.
+            // Peersu!: in an active co-op session the Aim player generates Relax's auto-tap and streams
+            // them to the Tap player. On the Tap player the auto-tapping must not run (hits would be
+            // doubled once both sides generate them); the Tap player's raw clicks are gated off by the
+            // input bridge while Relax is active, so only the Aim peer's auto-tap hits objects there.
             if (CoopRoleGating.SuppressRelax)
                 return;
 
