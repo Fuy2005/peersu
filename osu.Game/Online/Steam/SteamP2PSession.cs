@@ -133,6 +133,15 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public double LatestPingSampleMs { get; private set; }
 
+        /// <summary>
+        /// Rolling history of recent RTT probe samples (in milliseconds) for jitter calculation and sparkline display.
+        /// Maintains the last 30 samples. Read by the co-op ping HUD on the update thread.
+        /// </summary>
+        public IReadOnlyList<double> RecentRttSamples => recentRttSamples;
+
+        private readonly List<double> recentRttSamples = new List<double>(30);
+        private const int maxRttSamples = 30;
+
         private long lastPingSentTimeMs;
 
         /// <summary>Interval between RTT probes while a peer is connected.</summary>
@@ -794,6 +803,10 @@ namespace osu.Game.Online.Steam
 
             LatestPingSampleMs = rtt;
             SmoothedRttMs = SmoothedRttMs <= 0 ? rtt : SmoothedRttMs * 0.8 + rtt * 0.2;
+
+            recentRttSamples.Add(rtt);
+            if (recentRttSamples.Count > maxRttSamples)
+                recentRttSamples.RemoveAt(0);
         }
 
         /// <summary>Resets the RTT probe state (called whenever a peer connection becomes active).</summary>
@@ -801,6 +814,7 @@ namespace osu.Game.Online.Steam
         {
             SmoothedRttMs = 0;
             LatestPingSampleMs = 0;
+            recentRttSamples.Clear();
             lastPingSentTimeMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         }
 

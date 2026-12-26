@@ -1,9 +1,11 @@
 # PROGRESS.md — Peersu!
 
 ## Current Status
-- `GOALS.md` Run 7 **complete** — all 6 parts done, release packaged.
+- `GOALS.md` Run 7 **complete** — all 6 parts done, release packaged. Post-Run 7 ping HUD rework (compact + hover-expand) also implemented, built, and packaged.
 
 ## Recent Log Entries
+
+- **[DONE] Ping HUD rework — FPSCounter-style compact + hover-expanded UX (post-Run 7).** `CoopPingCounter` rebuilt: collapsed it shows the latest one-way ping `RTT/2` (e.g. `30ms`, tabular SemiBold 13) over the rolling jitter (e.g. `±3ms`, 10 px — mean absolute difference between consecutive one-way samples over the session's history); hovering smoothly expands the pill (`ResizeTo` 72×26 → 208×52, 200 ms OutQuint) while `RTT/2` / `Jitter` labels fade in beside the values and a 32-bar rolling sparkline (new nested `PingSparkline`, right-anchored one-way samples scaled to the window max, Lime0/Orange2/Red latency-threshold colours) fades into the right dock. `SteamP2PSession` now keeps a 30-sample rolling RTT probe history (`RecentRttSamples`, recorded in `updateRttFromPong`, cleared in `resetRttState`). FPS-counter docking offset and `PeersuShowPingCounter` gating unchanged. `dotnet build osu.Desktop`: 0 warnings, 0 errors; `package-release.ps1` succeeded — `dist\peersu!\` reassembled.
 
 - **[DONE] GOALS.md Run 7 Part 6 — Build & Package Verification.** `dotnet build osu.Desktop`: 0 warnings, 0 errors; `package-release.ps1` succeeded end-to-end (osu.Desktop Release build + single-file win-x64 launcher publish, both 0 warnings / 0 errors, Realm Fody weaving cache present), reassembling `dist\peersu!\` — `peersu!.exe` (327,209 bytes), 342 files under `bin\`, fresh `logs\`. The packaged `bin\osu.Game.dll` postdates every Run 7 source edit and contains both new `CoopPingCounter` and `PeersuShowPingCounter` symbols, confirming the release carries the Part 1–5 changes. Run 7 is complete.
 
