@@ -580,6 +580,7 @@ namespace osu.Game
             // not own (1:1 mirror without downloading the .osz).
             peersuAssetRelay = new PeersuAssetRelay(peersuSession, BeatmapManager, Audio, dependencies.Get<LargeTextureStore>());
             peersuAssetRelay.ClipReceived += onPeersuPreviewClipReceived;
+            peersuAssetRelay.ClipExtended += onPeersuPreviewClipExtended;
             dependencies.Cache(peersuAssetRelay);
 
             // Driver authority: broadcast selection changes whenever beatmap or mods change.
@@ -1406,18 +1407,20 @@ namespace osu.Game
         }
 
         /// <summary>
-        /// Peersu!: request the host's preview clip for a selected map. No debounce — the request fires
-        /// immediately when a selection is applied so audio starts as soon as the relay allows. The relay
-        /// side is already safe to call this way: <see cref="PeersuAssetRelay.RequestPreviewClip"/> is a
-        /// no-op when the clip is cached or already in flight, and a request for a different map supersedes
-        /// the older transfer, so rapid scrolling can't stack transfers.
+        /// Peersu!: request the host's preview stream for a selected map. The request fires immediately
+        /// when a selection is applied so audio starts as soon as the relay allows: slice 0 arrives first
+        /// (instant playback), and subsequent slices stream in the background until the full track window
+        /// is buffered. The relay side is safe to call repeatedly:
+        /// <see cref="PeersuAssetRelay.RequestPreviewStream"/> is a no-op for the map/window already
+        /// streaming or fully buffered, and a request for a different map cancels the previous stream,
+        /// so rapid scrolling can't stack transfers.
         /// </summary>
         private void requestPeersuPreviewClip(string md5Hash, int previewTimeMs)
         {
             if (string.IsNullOrEmpty(md5Hash))
                 return;
 
-            peersuAssetRelay.RequestPreviewClip(md5Hash, previewTimeMs);
+            peersuAssetRelay.RequestPreviewStream(md5Hash, previewTimeMs);
         }
 
         /// <summary>
@@ -1448,6 +1451,45 @@ namespace osu.Game
             MusicController.Play(restart: true, requestedByUser: false);
 
             Logger.Log($"Peersu!: hot-swapped preview track for {md5Hash}; restarting playback from {resumeOffsetMs} ms.");
+        }
+
+        /// <summary>
+        /// Client side: the relayed preview clip for <paramref name="md5Hash"/> grew by one more slice
+        /// (sliding-window streaming). Swap in the extended track — the relay keys tracks by clip
+        /// revision, so the reload resolves to a fresh track over the larger buffer — and carry the
+        /// playback position over, so the window extension is seamless instead of a restart.
+        /// </summary>
+        private void onPeersuPreviewClipExtended(string md5Hash)
+        {
+            var preview = peersuRemotePreviewBeatmaps.Values.FirstOrDefault(p => p.Md5Hash == md5Hash);
+
+            if (preview == null || Beatmap.Value != preview)
+                return;
+
+            // carry the position across the swap: the extended clip's timeline is identical up to the
+            // old buffer end, so the same position is valid on the new track.
+            double currentTime = preview.TrackLoaded ? preview.Track.CurrentTime : 0;
+            bool wasPlaying = MusicController.IsPlaying;
+
+            // reload resolves the clip's latest revision (fresh track over the extended buffer)…
+            MusicController.ReloadCurrentTrack();
+
+            if (!preview.TrackLoaded)
+                return;
+
+            var track = preview.Track;
+
+            // …force the extended track to load and jump back to the carried position…
+            if (!track.IsLoaded)
+                track.Seek(currentTime);
+            else if (currentTime > 0)
+                track.Seek(currentTime);
+
+            // …and resume if the old track was playing (the swap itself is a crossfade, not a stop).
+            if (wasPlaying)
+                MusicController.Play(restart: false, requestedByUser: false);
+
+            Logger.Log($"Peersu!: extended preview clip for {md5Hash} to {track.Length / 1000:F1}s; playback carried over at {currentTime / 1000:F1}s.");
         }
 
         /// <summary>

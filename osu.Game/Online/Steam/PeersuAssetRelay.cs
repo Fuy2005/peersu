@@ -49,6 +49,13 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public event Action<string, int> ClipReceived;
 
+        /// <summary>
+        /// Raised (update thread) when a cached preview clip for <c>md5Hash</c> was extended by a subsequent
+        /// slice of an in-progress stream (the whole window is not buffered yet). The track is rebuilt over
+        /// the enlarged clip and playback continues without a restart.
+        /// </summary>
+        public event Action<string> ClipExtended;
+
         private const string ThumbnailKeyPrefix = "peersu-thumb:";
         private const string ClipKeyPrefix = "peersu-clip:";
 
@@ -59,6 +66,14 @@ namespace osu.Game.Online.Steam
 
         private const int ClipCacheSize = 8;
         private const int PreviewClipLengthMs = 18000;
+
+        /// <summary>
+        /// Duration of one sliding-window preview slice (~10 s of audio). Slices are cut frame-aligned,
+        /// each ≤ <see cref="PreviewMaxBytes"/> bytes, and streamed sequentially (slice N+1 requested when
+        /// playback is ~5 s from the end of the buffered audio) so the full track plays seamlessly while
+        /// later slices prefetch in the background. Internal so the loopback tests can assert slice timing.
+        /// </summary>
+        internal const int PreviewSliceLengthMs = 10000;
 
         /// <summary>
         /// Hard cap for a relayed preview-audio transfer (160 KB). The extractor bounds every clip to
@@ -116,6 +131,26 @@ namespace osu.Game.Online.Steam
         /// </summary>
         private string currentPreviewMd5;
 
+        /// <summary>
+        /// The md5 of the beatmap whose preview slice request is currently the target (host side). Results for
+        /// superseded maps are discarded instead of sent.
+        /// </summary>
+        private string currentSliceMd5;
+
+        /// <summary>
+        /// Monotonic revision counter: every cached clip state gets a unique revision, and the track store keys
+        /// tracks by revision, so an enlarged clip (or a restarted stream) never resolves to a stale track object.
+        /// </summary>
+        private int nextClipRevision;
+
+        /// <summary>Full audio files + parsed MP3 frame tables of the maps being served (host side), LRU 2.</summary>
+        private readonly LruDictionary<string, HostAudioSource> hostAudioCache = new LruDictionary<string, HostAudioSource>(2);
+
+        private readonly object hostAudioCacheLock = new object();
+
+        /// <summary>Streams the full preview window (slice 0 + background prefetch) of the client's selected map.</summary>
+        private readonly PeersuPreviewStreamer previewStreamer;
+
         public PeersuAssetRelay(SteamP2PSession session, BeatmapManager beatmaps, AudioManager audio, TextureStore textures)
         {
             this.session = session;
@@ -126,6 +161,8 @@ namespace osu.Game.Online.Steam
             textures.AddTextureSource(new ThumbnailTextureSource(thumbnailCache));
 
             clipTrackStore = audio.GetTrackStore(new ClipByteStore(clipCache));
+
+            previewStreamer = new PeersuPreviewStreamer(session, onPreviewSliceReceived);
 
             session.MessageReceived += onMessageReceived;
         }
@@ -146,6 +183,8 @@ namespace osu.Game.Online.Steam
                     onThumbRequest(thumbRequestHash);
                 else if (CoopProtocol.TryParseBeatmapAudioRequest(data, out string audioRequestHash, out int audioRequestPreviewTime))
                     onAudioRequest(audioRequestHash, audioRequestPreviewTime);
+                else if (CoopProtocol.TryParsePreviewSliceRequest(data, out string sliceRequestHash, out int sliceRequestPreviewTime, out int sliceRequestIndex))
+                    onPreviewSliceRequest(sliceRequestHash, sliceRequestPreviewTime, sliceRequestIndex);
             }
             else
             {
@@ -407,6 +446,136 @@ namespace osu.Game.Online.Steam
 
         #endregion
 
+        #region host: preview slices
+
+        /// <summary>
+        /// Serves slice <paramref name="sliceIndex"/> of the preview window of <paramref name="md5Hash"/> that
+        /// starts at <paramref name="previewTimeMs"/>: the slice is cut frame-aligned from the map's full audio
+        /// (≤ <see cref="PreviewMaxBytes"/> bytes, ≤ <see cref="PreviewSliceLengthMs"/> of audio) and sent as a
+        /// single 0x23 message. Results for superseded maps are discarded instead of sent.
+        /// </summary>
+        private void onPreviewSliceRequest(string md5Hash, int previewTimeMs, int sliceIndex)
+        {
+            if (!string.Equals(md5Hash, currentSliceMd5, StringComparison.Ordinal))
+            {
+                currentSliceMd5 = md5Hash;
+
+                // stop stale slice frames of a superseded map from occupying the paced send queue.
+                session.DiscardPendingFragmentSends(CoopProtocol.MSG_PREVIEW_SLICE_DATA);
+            }
+
+            var beatmap = beatmaps.QueryBeatmap(b => b.MD5Hash == md5Hash);
+            var set = beatmap?.BeatmapSet;
+
+            if (set == null || set.DeletePending)
+            {
+                Logger.Log($"Peersu!: cannot serve preview slice {sliceIndex} for {md5Hash} — the beatmap set is not in the local library.", LoggingTarget.Network);
+                sendSliceFailure(md5Hash, sliceIndex);
+                return;
+            }
+
+            // GetPathForFile returns a path relative to the game's hashed file store, so it must be resolved
+            // through the beatmap manager's storage rather than File.Exists.
+            string storagePath = set.GetPathForFile(set.Metadata.AudioFile);
+
+            if (string.IsNullOrEmpty(storagePath))
+            {
+                Logger.Log($"Peersu!: cannot serve preview slice {sliceIndex} for {md5Hash} — no file record exists for {set.Metadata.AudioFile}.", LoggingTarget.Network);
+                sendSliceFailure(md5Hash, sliceIndex);
+                return;
+            }
+
+            Task.Run(() =>
+            {
+                PreviewSlice slice = null;
+
+                try
+                {
+                    var source = getHostAudioSource(md5Hash, beatmap, storagePath);
+
+                    if (source != null)
+                    {
+                        if (source.FrameCount > 0)
+                            slice = extractSlice(source, previewTimeMs, sliceIndex);
+                        else if (sliceIndex == 0)
+                        {
+                            // Not frame-splittable (e.g. OGG): fall back to a single legacy-style clip that
+                            // ends the stream (isLast) — playback resumes at the preview offset inside it.
+                            byte[] clip = extractPreviewClip(source.Data, set.Metadata.AudioFile, previewTimeMs, out int resumeOffsetMs);
+
+                            if (clip != null && clip.Length > 0)
+                                slice = new PreviewSlice(sliceIndex, clip, 0, 0, resumeOffsetMs, true);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"Peersu!: failed to extract preview slice {sliceIndex} for {md5Hash}: {ex}", LoggingTarget.Network);
+                }
+
+                // superseded by a newer slice request, or the session stopped hosting — discard the result.
+                if (!string.Equals(md5Hash, currentSliceMd5, StringComparison.Ordinal) || !session.IsSongSelectDriver)
+                    return;
+
+                if (slice == null)
+                {
+                    Logger.Log($"Peersu!: cannot serve preview slice {sliceIndex} for {md5Hash} — the window ends before this slice, or the audio is not splittable.", LoggingTarget.Network);
+                    sendSliceFailure(md5Hash, sliceIndex);
+                    return;
+                }
+
+                Logger.Log($"Peersu!: serving preview slice {sliceIndex} for {md5Hash} ({slice.Data.Length / 1024} KB, {slice.DurationMs / 1000}s{(slice.IsLast ? ", last" : "")}).", LoggingTarget.Network);
+                session.ScheduleDelayed(() => sendSliceData(md5Hash, slice), 0);
+            });
+        }
+
+        /// <summary>
+        /// Resolves (and caches, LRU 2) the full audio file of <paramref name="md5Hash"/> together with its
+        /// parsed MP3 frame table. The frame table makes slice boundaries deterministic: the same map + preview
+        /// time always produces identical slices, so retries and concurrent requests stay consistent.
+        /// </summary>
+        private HostAudioSource getHostAudioSource(string md5Hash, BeatmapInfo beatmap, string storagePath)
+        {
+            lock (hostAudioCacheLock)
+            {
+                if (hostAudioCache.TryGetValue(md5Hash, out HostAudioSource cached))
+                    return cached;
+            }
+
+            byte[] data;
+
+            using (var stream = beatmaps.GetWorkingBeatmap(beatmap)?.GetStream(storagePath))
+            {
+                if (stream == null)
+                {
+                    Logger.Log($"Peersu!: cannot serve preview slices for {md5Hash} — the audio file is missing from storage ({storagePath}).", LoggingTarget.Network);
+                    return null;
+                }
+
+                data = readFully(stream);
+            }
+
+            var source = new HostAudioSource(data);
+
+            lock (hostAudioCacheLock)
+            {
+                hostAudioCache.Set(md5Hash, source);
+            }
+
+            return source;
+        }
+
+        private void sendSliceData(string md5Hash, PreviewSlice slice)
+        {
+            if (!session.SendMessage(CoopProtocol.PreviewSliceDataPayload(md5Hash, slice.Index, slice.StartMs, slice.DurationMs, slice.ResumeOffsetMs, slice.IsLast, true, slice.Data), SendType.Reliable))
+                Logger.Log($"Peersu!: preview slice {slice.Index} for {md5Hash} could not be sent.", LoggingTarget.Network);
+        }
+
+        private void sendSliceFailure(string md5Hash, int sliceIndex)
+            => session.ScheduleDelayed(() => session.SendMessage(CoopProtocol.PreviewSliceDataPayload(md5Hash, sliceIndex, 0, 0, 0, false, false, Array.Empty<byte>()), SendType.Reliable), 0);
+
+        #endregion
+
         #region client: receive + cache
 
         private void onThumbData(string md5Hash, bool success, byte[] jpegData)
@@ -475,7 +644,7 @@ namespace osu.Game.Online.Steam
             pendingClips.Remove(key);
             clipRequestRetryCounts.Remove(md5Hash);
 
-            var cached = new CachedClip(assembleClip(pending), pending.ResumeOffsetMs);
+            var cached = new CachedClip(assembleClip(pending), pending.ResumeOffsetMs, ++nextClipRevision, true);
             clipCache.Set(key, cached);
 
             Logger.Log($"Peersu!: preview clip for {md5Hash} received ({cached.Data.Length / 1024} KB, resume offset {pending.ResumeOffsetMs} ms).", LoggingTarget.Network);
@@ -502,6 +671,44 @@ namespace osu.Game.Online.Steam
             }
 
             return clip;
+        }
+
+        /// <summary>
+        /// Handles a slice delivered by <see cref="PeersuPreviewStreamer"/> for the currently streamed map.
+        /// Slice 0 starts a fresh window (superseding any earlier clip) and starts playback; later slices
+        /// extend the buffered clip. Every state gets a unique revision, and the current revision is mirrored
+        /// into the clip cache under a versioned key, so the track store always resolves to a track built
+        /// over the current clip data — an enlarged clip never reuses a stale track.
+        /// </summary>
+        private void onPreviewSliceReceived(string md5Hash, int sliceIndex, int sliceStartMs, int sliceDurationMs, int sliceResumeOffsetMs, bool isLast, byte[] sliceData)
+        {
+            string key = ClipKey(md5Hash);
+
+            if (sliceIndex == 0)
+            {
+                var first = new CachedClip(sliceData, sliceResumeOffsetMs, ++nextClipRevision, isLast);
+                clipCache.Set(key, first);
+                clipCache.Set(VersionedClipKey(md5Hash, first.Revision), first);
+
+                Logger.Log($"Peersu!: preview slice 0 received for {md5Hash} ({sliceData.Length / 1024} KB{(isLast ? ", full window" : "")}).", LoggingTarget.Network);
+                ClipReceived?.Invoke(md5Hash, sliceResumeOffsetMs);
+                return;
+            }
+
+            if (!clipCache.TryGetValue(key, out CachedClip existing) || existing.IsComplete)
+                return; // slice 0 never arrived (or the window is already complete) — this slice is stale.
+
+            var data = new byte[existing.Data.Length + sliceData.Length];
+
+            Buffer.BlockCopy(existing.Data, 0, data, 0, existing.Data.Length);
+            Buffer.BlockCopy(sliceData, 0, data, existing.Data.Length, sliceData.Length);
+
+            var extended = new CachedClip(data, existing.ResumeOffsetMs, ++nextClipRevision, isLast);
+            clipCache.Set(key, extended);
+            clipCache.Set(VersionedClipKey(md5Hash, extended.Revision), extended);
+
+            Logger.Log($"Peersu!: preview clip for {md5Hash} extended with slice {sliceIndex} (buffered {data.Length / 1024} KB{(isLast ? ", full window" : "")}).", LoggingTarget.Network);
+            ClipExtended?.Invoke(md5Hash);
         }
 
         #endregion
@@ -595,6 +802,38 @@ namespace osu.Game.Online.Steam
                     Logger.Log($"Peersu!: requested preview clip for {md5Hash} from the host (preview time {previewTimeMs} ms).", LoggingTarget.Network);
                 }
             }, 0);
+        }
+
+        /// <summary>
+        /// Starts (or keeps) sliding-window preview streaming of <paramref name="md5Hash"/>: slice 0 is
+        /// requested immediately and the streamer keeps requesting subsequent slices while playback approaches
+        /// the end of the buffered audio, until the full track window is buffered. Requesting a different map
+        /// cancels the previous stream and discards its queued/partial fragment frames, so the host only
+        /// serves (and this peer only accepts) slices of the current map. Re-requesting the same map and cut
+        /// point while its stream is running is a no-op.
+        /// </summary>
+        public void RequestPreviewStream(string md5Hash, int previewTimeMs)
+        {
+            if (string.IsNullOrEmpty(md5Hash) || !session.IsSongSelectMirrored || !session.IsCoopSessionActive)
+                return;
+
+            // the full window is already buffered — no re-transfer needed (and re-requesting would
+            // restart playback from slice 0 on every subsequent selection push).
+            if (clipCache.TryGetValue(ClipKey(md5Hash), out CachedClip cached) && cached.IsComplete)
+                return;
+
+            // beatmap change: cancel the previous stream and purge its queued/partial fragment frames.
+            if (!string.Equals(md5Hash, currentPreviewMd5, StringComparison.Ordinal))
+            {
+                currentPreviewMd5 = md5Hash;
+
+                previewStreamer.Cancel();
+
+                session.DiscardPendingFragmentSends(CoopProtocol.MSG_PREVIEW_SLICE_DATA);
+                session.DiscardPartialFragmentReassemblies(CoopProtocol.MSG_PREVIEW_SLICE_DATA);
+            }
+
+            previewStreamer.RequestStream(md5Hash, previewTimeMs);
         }
 
         /// <summary>
@@ -709,7 +948,19 @@ namespace osu.Game.Online.Steam
 
             try
             {
-                return clipTrackStore.Get(ClipKey(md5Hash));
+                if (!clipCache.TryGetValue(ClipKey(md5Hash), out CachedClip clip))
+                    return null;
+
+                // The track store caches Track objects permanently by name; to make sure an enlarged clip
+                // (or a restarted stream) never resolves to a stale track, the store is keyed by the clip's
+                // revision: every clip state gets a unique revision, mirrored into the cache under a
+                // versioned key so the byte store can resolve it.
+                string trackKey = VersionedClipKey(md5Hash, clip.Revision);
+
+                if (!clipCache.ContainsKey(trackKey))
+                    clipCache.Set(trackKey, clip);
+
+                return clipTrackStore.Get(trackKey);
             }
             catch (Exception ex)
             {
@@ -750,6 +1001,13 @@ namespace osu.Game.Online.Steam
         private static string ThumbnailKey(string md5Hash) => ThumbnailKeyPrefix + md5Hash;
 
         private static string ClipKey(string md5Hash) => ClipKeyPrefix + md5Hash;
+
+        /// <summary>
+        /// Cache key of a specific clip state (revision): the track store keys tracks by this so an enlarged
+        /// clip always resolves to a fresh track. The key is mirrored into <see cref="clipCache"/> whenever a
+        /// track is requested, so <see cref="ClipByteStore"/> can resolve the bytes.
+        /// </summary>
+        private static string VersionedClipKey(string md5Hash, int revision) => ClipKey(md5Hash) + $":rev{revision}";
 
         #endregion
 
@@ -811,7 +1069,7 @@ namespace osu.Game.Online.Steam
                 int samplesPerFrame = versionBits == 3 ? 1152 : 576;
                 int padding = (data[offset + 2] >> 1) & 0x01;
 
-                int frameLength = (samplesPerFrame * bitrate * 1000) / sampleRate + padding;
+                int frameLength = (samplesPerFrame * bitrate * 1000) / (sampleRate * 8) + padding;
 
                 if (frameLength < 4 || offset + frameLength > data.Length)
                     return null;
@@ -891,18 +1149,196 @@ namespace osu.Game.Online.Steam
             return -1;
         }
 
+        /// <summary>
+        /// Cuts slice <paramref name="sliceIndex"/> of the preview window of <paramref name="source"/>: the
+        /// frame-aligned audio window <c>[previewTimeMs + sliceIndex * PreviewSliceLengthMs,
+        /// previewTimeMs + (sliceIndex + 1) * PreviewSliceLengthMs)</c>, never exceeding
+        /// <see cref="PreviewMaxBytes"/> bytes (whole trailing frames are dropped until it fits). The same
+        /// (file, preview time, slice index) always yields the same slice, so retries and duplicate requests
+        /// stay consistent. Returns null when the slice index is past the end of the audio, or the file
+        /// cannot be frame-parsed — the caller then serves the whole-file fallback slice instead.
+        /// </summary>
+        internal static PreviewSlice extractSlice(HostAudioSource source, int previewTimeMs, int sliceIndex)
+        {
+            if (source.FrameCount == 0 || sliceIndex < 0)
+                return null;
+
+            double windowStartMs = Math.Max(0, previewTimeMs) + (double)sliceIndex * PreviewSliceLengthMs;
+            double windowEndMs = windowStartMs + PreviewSliceLengthMs;
+
+            int startFrame = -1;
+            int endFrameExclusive = -1;
+            double frameStartMs = 0;
+
+            for (int i = 0; i < source.FrameCount; i++)
+            {
+                double frameEndMs = frameStartMs + source.FrameDurationsMs[i];
+
+                // the window starts inside this frame — cut at its boundary so slices never overlap.
+                if (startFrame < 0 && frameEndMs > windowStartMs)
+                    startFrame = i;
+
+                if (startFrame >= 0)
+                {
+                    endFrameExclusive = i + 1;
+
+                    if (frameEndMs >= windowEndMs)
+                        break;
+                }
+
+                frameStartMs = frameEndMs;
+            }
+
+            if (startFrame < 0 || endFrameExclusive <= startFrame)
+                return null; // slice window is past the end of the audio.
+
+            // cap the slice at the single-message transfer budget: drop whole trailing frames until it fits.
+            int sliceEnd = source.FrameEnds[endFrameExclusive - 1];
+
+            while (sliceEnd - source.FrameOffsets[startFrame] > PreviewMaxBytes && endFrameExclusive > startFrame + 1)
+            {
+                endFrameExclusive--;
+                sliceEnd = source.FrameEnds[endFrameExclusive - 1];
+            }
+
+            double sliceDurationMs = 0;
+
+            for (int i = startFrame; i < endFrameExclusive; i++)
+                sliceDurationMs += source.FrameDurationsMs[i];
+
+            var data = new byte[sliceEnd - source.FrameOffsets[startFrame]];
+            Buffer.BlockCopy(source.Data, source.FrameOffsets[startFrame], data, 0, data.Length);
+
+            // window-cut slices start at the window start (clip sample 0 == original preview time for slice 0);
+            // resume offset is 0 because the streamer concatenates slices from the window start.
+            return new PreviewSlice(sliceIndex, data, (int)windowStartMs - Math.Max(0, previewTimeMs), (int)sliceDurationMs, 0, endFrameExclusive >= source.FrameCount);
+        }
+
         #endregion
 
-        /// <summary>A fully assembled preview clip plus the offset (ms) at which playback should resume within it.</summary>
+        /// <summary>
+        /// A fully assembled preview clip state: the clip data, the offset (ms) playback should resume from
+        /// inside it, a unique revision (the track store keys tracks by revision, so an enlarged clip never
+        /// resolves to a stale track), and whether the whole preview window is buffered (no further slices
+        /// will extend this clip).
+        /// </summary>
         private class CachedClip
         {
             public readonly byte[] Data;
             public readonly int ResumeOffsetMs;
+            public readonly int Revision;
+            public readonly bool IsComplete;
 
-            public CachedClip(byte[] data, int resumeOffsetMs)
+            public CachedClip(byte[] data, int resumeOffsetMs, int revision, bool isComplete)
             {
                 Data = data;
                 ResumeOffsetMs = resumeOffsetMs;
+                Revision = revision;
+                IsComplete = isComplete;
+            }
+        }
+
+        /// <summary>One deterministic, frame-aligned slice of a map's preview window (host side).</summary>
+        internal class PreviewSlice
+        {
+            public readonly int Index;
+            public readonly byte[] Data;
+
+            /// <summary>Offset (ms) of the slice inside the preview window (slice 0 starts at 0).</summary>
+            public readonly int StartMs;
+
+            /// <summary>Duration (ms) of the audio contained in the slice.</summary>
+            public readonly int DurationMs;
+
+            /// <summary>Offset (ms) playback should resume from inside the slice data.</summary>
+            public readonly int ResumeOffsetMs;
+
+            /// <summary>True when this slice reaches the end of the track (no further slices exist).</summary>
+            public readonly bool IsLast;
+
+            public PreviewSlice(int index, byte[] data, int startMs, int durationMs, int resumeOffsetMs, bool isLast)
+            {
+                Index = index;
+                Data = data;
+                StartMs = startMs;
+                DurationMs = durationMs;
+                ResumeOffsetMs = resumeOffsetMs;
+                IsLast = isLast;
+            }
+        }
+
+        /// <summary>
+        /// Full audio file of a served map (host side) plus a precomputed MP3 frame table (byte offsets and
+        /// durations), which makes slice boundaries deterministic and cheap to resolve. FrameCount == 0 marks
+        /// a file that cannot be frame-parsed (e.g. OGG) — the caller then serves whole-file fallback slices.
+        /// </summary>
+        internal class HostAudioSource
+        {
+            public readonly byte[] Data;
+
+            /// <summary>Byte offsets of every parseable MP3 frame, in playback order.</summary>
+            public readonly int[] FrameOffsets;
+
+            /// <summary>Byte offsets just past each frame (FrameOffsets[i] .. FrameEnds[i]).</summary>
+            public readonly int[] FrameEnds;
+
+            /// <summary>Duration (ms) of each frame.</summary>
+            public readonly double[] FrameDurationsMs;
+
+            public int FrameCount => FrameOffsets.Length;
+
+            public HostAudioSource(byte[] data)
+            {
+                Data = data;
+
+                var offsets = new List<int>();
+                var ends = new List<int>();
+                var durations = new List<double>();
+
+                int offset = skipId3v2(data);
+
+                while (offset + 4 <= data.Length)
+                {
+                    if (data[offset] != 0xFF || (data[offset + 1] & 0xE0) != 0xE0)
+                        break; // not a frame sync — stop (trailing tags, corruption).
+
+                    int versionBits = (data[offset + 1] >> 3) & 0x03;
+                    int layerBits = (data[offset + 1] >> 1) & 0x03;
+                    int bitrateIndex = (data[offset + 2] >> 4) & 0x0F;
+                    int sampleRateIndex = (data[offset + 2] >> 2) & 0x03;
+
+                    // only MPEG-1/2/2.5 Layer III is supported; anything else is not reliably sliceable.
+                    if (versionBits == 1 || layerBits != 1 || bitrateIndex == 0 || bitrateIndex == 15 || sampleRateIndex == 3)
+                        break;
+
+                    int bitrate = versionBits == 3
+                        ? mpeg1Layer3Bitrates[bitrateIndex - 1]
+                        : mpeg2Layer3Bitrates[bitrateIndex - 1];
+
+                    int sampleRate = versionBits == 3 ? mpeg1SampleRates[sampleRateIndex]
+                        : versionBits == 2 ? mpeg2SampleRates[sampleRateIndex]
+                        : mpeg25SampleRates[sampleRateIndex];
+
+                    int samplesPerFrame = versionBits == 3 ? 1152 : 576;
+                    int padding = (data[offset + 2] >> 1) & 0x01;
+
+                    // bytes per frame = samples × bitrate / sample rate (+ padding bit); the /8 is the
+                    // kilobit → byte conversion.
+                    int frameLength = (samplesPerFrame * bitrate * 1000) / (sampleRate * 8) + padding;
+
+                    if (frameLength < 4 || offset + frameLength > data.Length)
+                        break; // truncated/corrupt frame — stop here.
+
+                    offsets.Add(offset);
+                    ends.Add(offset + frameLength);
+                    durations.Add(samplesPerFrame * 1000.0 / sampleRate);
+
+                    offset += frameLength;
+                }
+
+                FrameOffsets = offsets.ToArray();
+                FrameEnds = ends.ToArray();
+                FrameDurationsMs = durations.ToArray();
             }
         }
 

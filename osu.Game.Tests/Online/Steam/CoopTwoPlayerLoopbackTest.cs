@@ -1012,6 +1012,222 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
+        /// GOALS.md preview streaming wire contract: slice requests (0x22) and slice data (0x23)
+        /// round-trip over the loopback channel — the request carries md5 + cut point + slice index,
+        /// the data payload carries window offset / duration / resume offset / isLast / success and
+        /// the slice bytes, and a full-budget (160 KB) slice survives transport fragmentation intact.
+        /// </summary>
+        [Test]
+        public void Test_PreviewSliceRequestAndDataPayloadsRoundTripOverTheWire()
+        {
+            var hostReceived = new List<byte[]>();
+            var clientReceived = new List<byte[]>();
+            hostSession.MessageReceived += hostReceived.Add;
+            clientSession.MessageReceived += clientReceived.Add;
+
+            // request payload: client → host.
+            string md5Hash = "slicemd5slicemd5slicemd5slicem";
+            byte[] request = CoopProtocol.PreviewSliceRequestPayload(md5Hash, 45000, 2);
+
+            Assert.That(clientSession.SendMessage(request), Is.True);
+            PumpUntil(() => hostReceived.Any(m => CoopProtocol.TryParsePreviewSliceRequest(m, out string rMd5, out int rPreview, out int rIndex)
+                                                  && rMd5 == md5Hash && rPreview == 45000 && rIndex == 2));
+
+            Assert.That(hostReceived.Any(m => CoopProtocol.TryParsePreviewSliceRequest(m, out string rMd5, out int rPreview, out int rIndex)
+                                              && rMd5 == md5Hash && rPreview == 45000 && rIndex == 2), Is.True,
+                "the slice request never reached the host");
+
+            // small data payload: host → client (single message).
+            byte[] smallSlice = MakeDeterministicData(4096);
+            byte[] smallResponse = CoopProtocol.PreviewSliceDataPayload(md5Hash, 1, 10000, 6000, 0, false, true, smallSlice);
+
+            Assert.That(hostSession.SendMessage(smallResponse), Is.True);
+            PumpUntil(() => clientReceived.Any(m => CoopProtocol.TryParsePreviewSliceData(m, out string dMd5, out int dIndex, out int dStart, out int dDuration, out int dResume, out bool dIsLast, out bool dSuccess, out byte[] dData)
+                                                    && dMd5 == md5Hash && dIndex == 1 && dStart == 10000 && dDuration == 6000 && dResume == 0
+                                                    && !dIsLast && dSuccess && dData.SequenceEqual(smallSlice)));
+
+            Assert.That(clientReceived.Any(m => CoopProtocol.TryParsePreviewSliceData(m, out string dMd5, out int dIndex, out _, out _, out _, out _, out bool dSuccess, out _)
+                                                && dMd5 == md5Hash && dIndex == 1 && dSuccess), Is.True,
+                "the slice data payload never reached the client");
+
+            // full-budget slice (160 KB): the production relay sends it as one SendMessage (the Steam
+            // path fragments it at the transport level); it must arrive byte-exact.
+            byte[] fullSlice = MakeDeterministicData(PeersuAssetRelay.PreviewMaxBytes);
+            byte[] fullResponse = CoopProtocol.PreviewSliceDataPayload(md5Hash, 2, 20000, 4000, 0, true, true, fullSlice);
+
+            Assert.That(hostSession.SendMessage(fullResponse), Is.True);
+            PumpUntil(() => clientReceived.Any(m => m.SequenceEqual(fullResponse)));
+
+            Assert.That(clientReceived.Any(m => m.SequenceEqual(fullResponse)), Is.True,
+                "the full-budget slice never reassembled from fragments");
+
+            // failure marker: success=false reaches the client so the streamer retries instead of hanging.
+            byte[] failure = CoopProtocol.PreviewSliceDataPayload(md5Hash, 3, 30000, 0, 0, false, false, Array.Empty<byte>());
+
+            Assert.That(hostSession.SendMessage(failure), Is.True);
+            PumpUntil(() => clientReceived.Any(m => CoopProtocol.TryParsePreviewSliceData(m, out string fMd5, out int fIndex, out _, out _, out _, out _, out bool fSuccess, out _)
+                                                    && fMd5 == md5Hash && fIndex == 3 && !fSuccess));
+
+            Assert.That(clientReceived.Any(m => CoopProtocol.TryParsePreviewSliceData(m, out string fMd5, out int fIndex, out _, out _, out _, out _, out bool fSuccess, out _)
+                                                && fMd5 == md5Hash && fIndex == 3 && !fSuccess), Is.True,
+                "the slice failure marker never reached the client");
+        }
+
+        /// <summary>
+        /// GOALS.md preview streaming client lifecycle: the streamer requests slice 0 immediately, slices
+        /// arrive sequentially (0 → 1 → 2) with the next request scheduled ~5 s before the buffered audio
+        /// runs out, a completed stream (isLast) stops requesting, and a song change cancels the previous
+        /// map's pending slice requests — the superseded map never receives a further slice.
+        /// </summary>
+        [Test]
+        public void Test_PreviewStreamerStreamsSequentiallyAndCancelsOnSongChange()
+        {
+            // the client mirrors → it drives preview streaming.
+            clientSession.SetSongSelectMode(CoopSongSelectMode.Mirrored);
+            PumpUntil(() => clientSession.IsSongSelectMirrored && hostSession.IsSongSelectDriver);
+
+            var received = new List<(string Md5, int Index, bool IsLast)>();
+            var streamer = new PeersuPreviewStreamer(clientSession, (md5, index, startMs, durationMs, resumeOffsetMs, isLast, data) =>
+                received.Add((md5, index, isLast)));
+
+            // fake host: answers every slice request with a deterministic 4 KB slice. The 6000 ms duration
+            // means the next request is scheduled 1000 ms before the buffered audio runs out.
+            var hostRequested = new List<(string Md5, int Index)>();
+            hostSession.MessageReceived += data =>
+            {
+                if (!CoopProtocol.TryParsePreviewSliceRequest(data, out string md5, out _, out int sliceIndex))
+                    return;
+
+                hostRequested.Add((md5, sliceIndex));
+
+                byte[] sliceData = MakeDeterministicData(4096);
+                byte[] response = CoopProtocol.PreviewSliceDataPayload(md5, sliceIndex, sliceIndex * 10000, 6000, 0, sliceIndex == 2, true, sliceData);
+                hostSession.SendMessage(response);
+            };
+
+            string mapA = "streammapa";
+            string mapB = "streammapb";
+
+            // --- sequential streaming to completion ---
+            streamer.RequestStream(mapA, 30000);
+            PumpUntil(() => received.Count == 3);
+
+            Assert.That(received.Select(r => r.Index), Is.EqualTo(new[] { 0, 1, 2 }),
+                "slices must arrive in sequential order");
+            Assert.That(received.All(r => r.Md5 == mapA), Is.True,
+                "every slice must carry the requested map md5");
+            Assert.That(received[2].IsLast, Is.True, "the final slice must be marked isLast");
+            Assert.That(streamer.CurrentMd5, Is.Null, "a completed stream stops");
+
+            // no further slice requests after completion.
+            int requestsAtCompletion = hostRequested.Count;
+            Pump(1500);
+            Assert.That(hostRequested.Count, Is.EqualTo(requestsAtCompletion),
+                "a completed stream must not request more slices");
+
+            // --- song change cancels the pending slice of the previous map ---
+            received.Clear();
+            hostRequested.Clear();
+
+            streamer.RequestStream(mapA, 30000);
+            PumpUntil(() => received.Any(r => r.Md5 == mapA && r.Index == 0));
+
+            // switch maps while slice 1 of mapA is still pending (scheduled ~1000 ms out). The
+            // generation bump must discard that timer before it fires — no extra pump, so the pending
+            // request can only be sent if cancellation fails.
+            streamer.RequestStream(mapB, 30000);
+            PumpUntil(() => received.Any(r => r.Md5 == mapB && r.Index == 0));
+
+            Assert.That(hostRequested.Any(r => r.Md5 == mapA && r.Index >= 1), Is.False,
+                "the superseded map's pending slice request must never be sent");
+            Assert.That(received.Any(r => r.Md5 == mapA && r.Index >= 1), Is.False,
+                "the superseded map's pending slice must never be delivered");
+            Assert.That(streamer.CurrentMd5, Is.EqualTo(mapB),
+                "the newly selected map must be the active stream");
+
+            streamer.Dispose();
+        }
+
+        /// <summary>
+        /// GOALS.md preview streaming unit gate: slices are deterministic, frame-aligned, window-cut at
+        /// the preview time, capped at the single-message budget (whole trailing frames dropped), and
+        /// return null past the end of the audio (the host then serves the whole-file fallback).
+        /// </summary>
+        [Test]
+        public void Test_ExtractSliceIsDeterministicFrameAlignedAndBudgetCapped()
+        {
+            // 30 frames @ 128 kbps / 44.1 kHz: 417 bytes and ≈26.12 ms each (~0.78 s total).
+            byte[] shortMp3 = BuildFakeMp3Frames(30, 128);
+            var shortSource = new PeersuAssetRelay.HostAudioSource(shortMp3);
+
+            Assert.That(shortSource.FrameCount, Is.EqualTo(30), "the fake MP3 must parse into exactly 30 frames");
+
+            // slice 0 covers the whole (shorter-than-window) file and is the last slice.
+            var slice0 = PeersuAssetRelay.extractSlice(shortSource, 0, 0);
+
+            Assert.That(slice0, Is.Not.Null);
+            Assert.That(slice0.Index, Is.EqualTo(0));
+            Assert.That(slice0.StartMs, Is.EqualTo(0));
+            Assert.That(slice0.Data.Length, Is.EqualTo(30 * 417));
+            Assert.That(slice0.IsLast, Is.True);
+
+            // determinism: the same request yields byte-identical data (retries are safe).
+            Assert.That(PeersuAssetRelay.extractSlice(shortSource, 0, 0).Data.SequenceEqual(slice0.Data), Is.True,
+                "slice extraction must be deterministic");
+
+            // past the end of the audio → null.
+            Assert.That(PeersuAssetRelay.extractSlice(shortSource, 0, 1), Is.Null,
+                "a slice window past the end of the audio must return null");
+
+            // preview-time cut: window [500, 10500) starts at the frame containing 500 ms (frame 19).
+            var cut = PeersuAssetRelay.extractSlice(shortSource, 500, 0);
+
+            Assert.That(cut, Is.Not.Null);
+            Assert.That(cut.Data.Length, Is.EqualTo((30 - 19) * 417),
+                "the cut slice must start at the frame boundary containing the preview time");
+            Assert.That(cut.StartMs, Is.EqualTo(0), "StartMs is the offset inside the window, not the absolute cut point");
+            Assert.That(cut.IsLast, Is.True);
+
+            // budget cap: 500 frames @ 320 kbps make a full 10 s window exceed 160 KB — whole trailing
+            // frames are dropped until the slice fits the single-message budget.
+            byte[] denseMp3 = BuildFakeMp3Frames(500, 320);
+            var denseSource = new PeersuAssetRelay.HostAudioSource(denseMp3);
+            var denseSlice = PeersuAssetRelay.extractSlice(denseSource, 0, 0);
+
+            Assert.That(denseSlice, Is.Not.Null);
+            Assert.That(denseSlice.Data.Length, Is.LessThanOrEqualTo(PeersuAssetRelay.PreviewMaxBytes),
+                "a slice must never exceed the single-message budget");
+            Assert.That(denseSlice.Data.Length % 1044, Is.EqualTo(0), "a budget-capped slice stays frame-aligned");
+            Assert.That(denseSlice.IsLast, Is.False, "a budget-capped slice is not the end of the track");
+        }
+
+        /// <summary>
+        /// Builds a header-valid fake MPEG-1 Layer III file: <paramref name="frameCount"/> identical frames
+        /// at <paramref name="bitrateKbps"/> / 44.1 kHz (no ID3 tag, no trailing data). Only the frame
+        /// headers matter to the parser; the bodies are deterministic filler.
+        /// </summary>
+        private static byte[] BuildFakeMp3Frames(int frameCount, int bitrateKbps)
+        {
+            int bitrateIndex = bitrateKbps switch
+            {
+                128 => 9,
+                320 => 14,
+                _ => throw new ArgumentOutOfRangeException(nameof(bitrateKbps)),
+            };
+
+            int frameLength = 1152 * bitrateKbps * 1000 / (44100 * 8);
+            byte[] data = MakeDeterministicData(frameCount * frameLength);
+
+            // sync + MPEG-1 + Layer III + no CRC | bitrate index | 44.1 kHz | no padding | no private.
+            byte[] header = { 0xFF, 0xFB, (byte)(bitrateIndex << 4), 0x00 };
+
+            for (int i = 0; i < frameCount; i++)
+                Buffer.BlockCopy(header, 0, data, i * frameLength, header.Length);
+
+            return data;
+        }
+
+        /// <summary>
         /// Builds one full-size transport fragment frame whose original message type (header byte 13)
         /// is <paramref name="originalType"/>, for the lane-queue tests.
         /// </summary>
