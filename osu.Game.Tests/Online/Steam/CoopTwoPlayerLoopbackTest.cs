@@ -600,6 +600,37 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
+        /// Mirrored background re-request storm regression (VM live-test): the relay must not re-request
+        /// thumbnails it already received — panel repooling plus the texture store's permanent null-miss
+        /// cache were re-requesting the same hashes multiple times per second. Also asserts the cache
+        /// capacity bound (the old 32-entry per-difficulty LRU thrashed under fast carousel browsing).
+        /// </summary>
+        [Test]
+        public void Test_ThumbnailRecentCooldownSuppressesReRequests()
+        {
+            Assert.That(PeersuAssetRelay.ThumbnailCacheSize, Is.EqualTo(128),
+                "thumbnail cache must cover a full browsing session (32 entries thrashed under fast difficulty browsing)");
+
+            var receivedAt = new Dictionary<string, long>();
+            string md5Hash = "cooldownmd5cooldownmd5cooldownmd5";
+            long now = 1_000_000;
+
+            // never relayed → not suppressed (the first request must always go through).
+            Assert.That(PeersuAssetRelay.IsThumbnailRecentlyReceived(receivedAt, md5Hash, now), Is.False);
+
+            // relayed now → suppressed while the window is open.
+            receivedAt[md5Hash] = now;
+            Assert.That(PeersuAssetRelay.IsThumbnailRecentlyReceived(receivedAt, md5Hash, now), Is.True);
+            Assert.That(PeersuAssetRelay.IsThumbnailRecentlyReceived(receivedAt, md5Hash, now + 119_999), Is.True);
+
+            // allowed again once the window has expired.
+            Assert.That(PeersuAssetRelay.IsThumbnailRecentlyReceived(receivedAt, md5Hash, now + 120_000), Is.False);
+
+            // other hashes are unaffected by this hash's cooldown.
+            Assert.That(PeersuAssetRelay.IsThumbnailRecentlyReceived(receivedAt, "othermd5othermd5othermd5other", now), Is.False);
+        }
+
+        /// <summary>
         /// GOALS.md Run 7 Part 3 bug 2 regression: after both peers completed (round deactivated), a
         /// restart must reactivate the round while the session is still connected and the RESTART
         /// control must reach the peer — instead of being silently dropped ("not sent — no active

@@ -62,7 +62,24 @@ namespace osu.Game.Online.Steam
         private const int ThumbnailMaxDimension = 640;
         private const int ThumbnailJpegQuality = 75;
         private const int ThumbnailPassthroughMaxBytes = 3 * 1024 * 1024;
-        private const int ThumbnailCacheSize = 32;
+
+        /// <summary>
+        /// Relay thumbnail cache capacity. Keyed by the *difficulty* md5 the panel asked for, so a set with
+        /// many difficulties (all sharing one set background image) can push the count past a small cap —
+        /// 32 thrashed during fast carousel browsing (each eviction forced a fresh host request, producing
+        /// the observed multi-per-second thumbnail re-request storm). 128 covers a full browsing session at
+        /// ~40 KB per downscaled JPEG (~5 MB worst case). Internal so the loopback tests can assert the
+        /// regression bound.
+        /// </summary>
+        internal const int ThumbnailCacheSize = 128;
+
+        /// <summary>
+        /// After a thumbnail is successfully relayed, suppress re-requests for this long even if the cache
+        /// entry is evicted. Belt-and-braces loop breaker: the texture-store / ForceReload / panel-repool
+        /// interactions previously re-requested evicted thumbnails continuously; the cooldown caps that at
+        /// one request per hash per window regardless of caller churn.
+        /// </summary>
+        private const long ThumbnailRecentCooldownMs = 120_000;
 
         private const int ClipCacheSize = 8;
         private const int PreviewClipLengthMs = 18000;
@@ -117,6 +134,14 @@ namespace osu.Game.Online.Steam
 
         /// <summary>Per-md5 retry budget for failed background-thumbnail requests.</summary>
         private readonly Dictionary<string, int> thumbRequestRetryCounts = new Dictionary<string, int>();
+
+        /// <summary>
+        /// Per-md5 timestamp of the last successful relayed thumbnail. While within
+        /// <see cref="ThumbnailRecentCooldownMs"/> of the entry, <see cref="RequestThumbnail"/> is suppressed
+        /// even if the cache byte entry was evicted, so panel / texture-store churn can never re-trigger a
+        /// request storm for a hash whose image we already have.
+        /// </summary>
+        private readonly Dictionary<string, long> thumbnailReceivedAt = new Dictionary<string, long>();
 
         /// <summary>
         /// Incremented on every incoming audio request; in-flight transfers check it and abort when
@@ -595,6 +620,7 @@ namespace osu.Game.Online.Steam
 
             thumbRequestRetryCounts.Remove(md5Hash);
             thumbnailCache.Set(ThumbnailKey(md5Hash), jpegData);
+            thumbnailReceivedAt[md5Hash] = Environment.TickCount64;
             ThumbnailReceived?.Invoke(md5Hash);
         }
 
@@ -726,6 +752,12 @@ namespace osu.Game.Online.Steam
                 return;
 
             if (thumbnailCache.ContainsKey(ThumbnailKey(md5Hash)))
+                return;
+
+            // Loop breaker: if we already received this thumbnail recently, don't re-request it even if the
+            // byte entry was evicted from the LRU. Without this, panel repooling + texture-store churn can
+            // re-request the same hash repeatedly (the observed mirrored-background re-request storm).
+            if (IsThumbnailRecentlyReceived(thumbnailReceivedAt, md5Hash, Environment.TickCount64))
                 return;
 
             if (!tryBeginTrackedRequest(inFlightThumbnails, md5Hash))
@@ -929,6 +961,14 @@ namespace osu.Game.Online.Steam
             if (string.IsNullOrEmpty(md5Hash))
                 return null;
 
+            // The framework TextureStore permanently caches null misses (a queried key resolves to null on
+            // every later lookup, even once the underlying store can serve data). Querying before the relay
+            // bytes arrive therefore poisons the key for the whole session — the exact "background never
+            // appears after the thumbnail is relayed" bug. The relay LRU is the source of truth for whether
+            // ThumbnailTextureSource can serve: only touch the texture store when the bytes are present.
+            if (!thumbnailCache.ContainsKey(ThumbnailKey(md5Hash)))
+                return null;
+
             try
             {
                 return textures.Get(ThumbnailKey(md5Hash));
@@ -939,6 +979,16 @@ namespace osu.Game.Online.Steam
                 return null;
             }
         }
+
+        /// <summary>
+        /// True when <paramref name="md5Hash"/>'s thumbnail was relayed within the
+        /// <see cref="ThumbnailRecentCooldownMs"/> window (per the supplied receive-time table). Used by
+        /// <see cref="RequestThumbnail"/> as a loop breaker so evicted-but-known thumbnails are not
+        /// re-requested under panel/texture-store churn. Internal so the loopback tests can assert the
+        /// suppression semantics without a full relay instance.
+        /// </summary>
+        internal static bool IsThumbnailRecentlyReceived(Dictionary<string, long> receivedAt, string md5Hash, long nowMs)
+            => receivedAt.TryGetValue(md5Hash, out long received) && nowMs - received < ThumbnailRecentCooldownMs;
 
         /// <summary>Returns a fresh loopable track for the cached relayed clip of <paramref name="md5Hash"/>, or null when not cached.</summary>
         public Track GetCachedClipTrack(string md5Hash)
