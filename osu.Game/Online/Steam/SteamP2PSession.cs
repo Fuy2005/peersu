@@ -859,13 +859,13 @@ namespace osu.Game.Online.Steam
         /// <summary>
         /// Whether this player may announce the start of a co-op gameplay round. The song-select driver
         /// (peer is <see cref="CoopSongSelectMode.Mirrored"/>) always may; when neither side is mirroring
-        /// (both <see cref="CoopSongSelectMode.Free"/>) the host retains the legacy round authority, so a
-        /// host-start still pulls the peer along. The mirroring side never announces.
+        /// (both <see cref="CoopSongSelectMode.Free"/>) the side that sent the map request holds the
+        /// round-start authority — no host privilege. The mirroring side never announces.
         /// </summary>
         public bool CanBroadcastGameplayStart => IsCoopSessionActive
                                                  && (PeerSongSelectMode.Value == CoopSongSelectMode.Mirrored
                                                      || (LocalSongSelectMode.Value == CoopSongSelectMode.Free && PeerSongSelectMode.Value == CoopSongSelectMode.Free
-                                                         && (isHost || mapRequestStartAuthority)));
+                                                         && mapRequestStartAuthority));
 
         /// <summary>
         /// Whether local song-select input is locked because this player is mirroring the peer's song
@@ -1174,20 +1174,14 @@ namespace osu.Game.Online.Steam
                     hasActiveConnection = true;
                     relayFirstMessageLogged = false;
 
-                    // Part 4 (Run 2): never reset explicitly chosen roles on connect. The host keeps
-                    // its current role and re-broadcasts it (reliable) so the client mirrors it; the
-                    // client keeps its mirrored role — the host's broadcast corrects it — and only the
-                    // very first connect (no role ever exchanged) falls back to the deterministic
-                    // defaults (host = Aim, client = Tap).
-                    if (isHost)
-                    {
-                        if (rolesExplicitlySet)
-                            SendMessage(CoopProtocol.RoleChangePayload(LocalRole.Value), SendType.Reliable);
-                    }
-                    else if (!rolesExplicitlySet)
-                    {
+                    // No host privilege: both sides re-broadcast their explicit role (if any) on connect
+                    // so roles converge after a reconnect — role messages are inverse mappings, so a
+                    // simultaneous exchange converges on the same mapping on both sides. When no side has
+                    // an explicit role, fall back to the deterministic defaults (creator = Aim, joiner = Tap).
+                    if (rolesExplicitlySet)
+                        SendMessage(CoopProtocol.RoleChangePayload(LocalRole.Value), SendType.Reliable);
+                    else
                         assignDeterministicRoles();
-                    }
 
                     resetRttState();
 
@@ -1195,10 +1189,8 @@ namespace osu.Game.Online.Steam
                     // (and no driver/mirror routing); a reconnect must not resume a stale mirror.
                     resetSongSelectModes();
 
-                    // the host pushes its current sync bias so both sides agree before gameplay starts
-                    // (bias is editable by either player — GOALS.md Part 1 — this just re-syncs on connect).
-                    if (isHost)
-                        SendMessage(CoopProtocol.SyncBiasPayload(SyncBias.Value), SendType.Reliable);
+                    // No bias re-sync push on connect: both sides reset to Balanced on disconnect, so
+                    // there is nothing to converge (and no host-only push).
 
                     State.Value = SteamSessionState.Connected;
                     PeerConnected?.Invoke();
@@ -1508,10 +1500,6 @@ namespace osu.Game.Online.Steam
 
             // GOALS.md Part 1: a fresh room starts with both sides in Free song-select mode.
             resetSongSelectModes();
-
-            // the host pushes its current sync bias so both sides agree (editable by either player).
-            if (isHost)
-                SendMessage(CoopProtocol.SyncBiasPayload(SyncBias.Value), SendType.Reliable);
 
             State.Value = SteamSessionState.Connected;
             PeerCount.Value = 1;

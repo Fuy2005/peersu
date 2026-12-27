@@ -358,9 +358,6 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public readonly BindableBool IsPaused = new BindableBool();
 
-        /// <summary>Whether the local player is the host of the current co-op session.</summary>
-        public bool IsHost => session.IsHost;
-
         /// <summary>Whether a co-op session (peer connection) is currently active.</summary>
         public bool IsCoopSessionActive => session.IsCoopSessionActive;
 
@@ -386,8 +383,8 @@ namespace osu.Game.Online.Steam
         public double PeerHealth { get; private set; }
 
         /// <summary>
-        /// The active sync bias mode, mirrored from the session's bindable (host-authoritative;
-        /// defaults to <see cref="CoopSyncBias.AimBias"/>).
+        /// The active sync bias mode, mirrored from the session's bindable. Every session starts
+        /// from <see cref="CoopSyncBias.Balanced"/> — no host authority.
         /// </summary>
         public CoopSyncBias SyncBias => session.SyncBias.Value;
 
@@ -405,12 +402,12 @@ namespace osu.Game.Online.Steam
 
         /// <summary>
         /// Whether the local player broadcasts authoritative HUD snapshots (MSG_HUD_SYNC): the
-        /// simulation authority in AimBias / TapBias, the host in Balanced (nobody receives one
-        /// in Balanced — both sides run their own raw simulation).
+        /// simulation authority in AimBias / TapBias. Nobody in Balanced — both sides run their own
+        /// raw simulation (no host privilege).
         /// </summary>
         public bool IsHudAuthority => SyncBias switch
         {
-            CoopSyncBias.Balanced => session.IsHost,
+            CoopSyncBias.Balanced => false,
             _ => IsSimulationAuthority,
         };
 

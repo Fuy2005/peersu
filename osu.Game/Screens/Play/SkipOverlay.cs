@@ -24,7 +24,6 @@ using osu.Game.Graphics.Backgrounds;
 using osu.Game.Graphics.Containers;
 using osu.Game.Graphics.Sprites;
 using osu.Game.Input.Bindings;
-using osu.Game.Online.Steam;
 using osu.Game.Screens.Ranking;
 using osuTK;
 using osuTK.Graphics;
@@ -61,21 +60,11 @@ namespace osu.Game.Screens.Play
         [Resolved]
         private IGameplayClock gameplayClock { get; set; }
 
-        /// <summary>
-        /// Peersu! Part 3: co-op sync service — used to hide the skip UI from the non-host peer, since
-        /// only the host may trigger intro/break skips (the client seeks to the host's broadcast target).
-        /// </summary>
-        [Resolved(canBeNull: true)]
-        private CoopGameplaySync peersuGameplaySync { get; set; }
-
         internal bool IsButtonVisible => FadingContent.State == Visibility.Visible && buttonContainer.State.Value == Visibility.Visible;
 
-        /// <summary>
-        /// Peersu! Part 3: true when the local player must not trigger skips — in a co-op session only
-        /// the host may skip, and the client follows the host's broadcast skip target instead (applied
-        /// in <see cref="Player"/>). Hides the button and ignores the skip keybind for the client.
-        /// </summary>
-        private bool IsLocalSkipBlocked => peersuGameplaySync != null && peersuGameplaySync.IsCoopSessionActive && !peersuGameplaySync.IsHost;
+        // Peersu! QoL: the former host-only skip gate (IsLocalSkipBlocked) was removed — host state is
+        // gone from gameplay, so either player sees the skip UI and either player's skip is broadcast
+        // (MSG_PLAYBACK_CONTROL / PLAYBACK_SKIP) for the peer to mirror.
         public override bool ReceivePositionalInputAt(Vector2 screenSpacePos) => true;
 
         /// <summary>
@@ -155,11 +144,6 @@ namespace osu.Game.Screens.Play
 
             button.Action = () =>
             {
-                // Peersu! Part 3: co-op clients never trigger the skip (their button is hidden); this
-                // guard also covers any click that slips through while hidden.
-                if (IsLocalSkipBlocked)
-                    return;
-
                 SkipCount++;
                 RequestSkip?.Invoke();
             };
@@ -219,14 +203,6 @@ namespace osu.Game.Screens.Play
         {
             base.Update();
 
-            // Peersu! Part 3: co-op clients never see the skip UI — only the host may skip, and the
-            // client seeks to the host's broadcast target instead (applied in Player).
-            if (IsLocalSkipBlocked)
-            {
-                buttonContainer.State.Value = Visibility.Hidden;
-                return;
-            }
-
             // Peersu!: while the gameplay clock is held paused pre-start (co-op ready handshake), there is
             // nothing to evaluate yet. Once it starts running, re-anchor the skip window to the clock's
             // actual start position — the position captured at load time may predate the handshake's seek.
@@ -269,11 +245,6 @@ namespace osu.Game.Screens.Play
         public bool OnPressed(KeyBindingPressEvent<GlobalAction> e)
         {
             if (e.Repeat)
-                return false;
-
-            // Peersu! Part 3: co-op clients never trigger the local skip — the host's broadcast is the
-            // single source of truth. Let the keypress fall through to the rest of the game.
-            if (IsLocalSkipBlocked)
                 return false;
 
             switch (e.Action)

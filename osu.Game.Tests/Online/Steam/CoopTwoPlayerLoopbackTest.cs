@@ -127,20 +127,21 @@ namespace osu.Game.Tests.Online.Steam
         /// GOALS.md Part 1: the song-select mode round-trips over the wire and enforces mutual
         /// exclusion — at most one side is <see cref="CoopSongSelectMode.Mirrored"/> at a time, the
         /// driver/follower roles flip cleanly when the mirror is released, and gameplay-start authority
-        /// tracks the driver (peer mirroring) with the host retaining the legacy both-Free case.
+        /// tracks the driver (peer mirroring); with both Free, only a live map requester may announce
+        /// (no host privilege).
         /// </summary>
         [Test]
         public void Test_SongSelectModeRoundTripAndMutualExclusion()
         {
-            // both sides start in Free mode; nobody drives or mirrors yet, and the host keeps the
-            // legacy round authority while the non-host client cannot announce a round.
+            // both sides start in Free mode; nobody drives or mirrors yet, and with no live map request
+            // neither side may announce a round — no host privilege.
             Assert.That(hostSession.LocalSongSelectMode.Value, Is.EqualTo(CoopSongSelectMode.Free));
             Assert.That(clientSession.LocalSongSelectMode.Value, Is.EqualTo(CoopSongSelectMode.Free));
             Assert.That(hostSession.IsSongSelectMirrored, Is.False);
             Assert.That(clientSession.IsSongSelectMirrored, Is.False);
             Assert.That(hostSession.IsSongSelectDriver, Is.False);
             Assert.That(clientSession.IsSongSelectDriver, Is.False);
-            Assert.That(hostSession.CanBroadcastGameplayStart, Is.True, "host retains legacy authority when both are Free");
+            Assert.That(hostSession.CanBroadcastGameplayStart, Is.False, "no live map request — neither side may announce");
             Assert.That(clientSession.CanBroadcastGameplayStart, Is.False);
 
             // the client opts into mirroring → the host becomes the driver.
@@ -332,6 +333,52 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
+        /// QoL regression (skip hidden for the joiner / skip keybind dead on the client): intro skip
+        /// rides the playback-control channel in both directions with no host privilege — either side
+        /// may broadcast <see cref="CoopProtocol.PLAYBACK_SKIP"/>, and the peer receives the post-skip
+        /// clock target verbatim. Also locks in that Balanced bias grants nobody HUD authority.
+        /// </summary>
+        [Test]
+        public void Test_PlaybackSkipRoundTripsInBothDirections()
+        {
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            bool clientStartReceived = false;
+            clientSync.GameplayStartReceived += (_, __) => clientStartReceived = true;
+
+            // activate a round — BroadcastPlaybackControl requires IsActive.
+            // the host may only announce while the client mirrors (no host privilege).
+            MakeClientMirrorTheHost();
+            Assert.That(hostSync.BroadcastGameplayStart(12345, "loopbackmap"), Is.True);
+            PumpUntil(() => clientStartReceived);
+
+            // Balanced is the default bias: neither side holds HUD authority (no host tie-break).
+            Assert.That(hostSync.IsHudAuthority, Is.False);
+            Assert.That(clientSync.IsHudAuthority, Is.False);
+
+            var hostReceived = new List<(byte control, double targetMs)>();
+            var clientReceived = new List<(byte control, double targetMs)>();
+            hostSync.PlaybackControlReceived += (control, target) => hostReceived.Add((control, target));
+            clientSync.PlaybackControlReceived += (control, target) => clientReceived.Add((control, target));
+
+            // host → joiner: the host's skip reaches the client with the exact post-skip target.
+            Assert.That(hostSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_SKIP, 42000.25), Is.True);
+            PumpUntil(() => clientReceived.Count > 0);
+            Assert.That(clientReceived[0].control, Is.EqualTo(CoopProtocol.PLAYBACK_SKIP));
+            Assert.That(clientReceived[0].targetMs, Is.EqualTo(42000.25), "the skip target must round-trip verbatim");
+
+            // joiner → host: the client's skip reaches the host just the same — no host-only gate.
+            Assert.That(clientSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_SKIP, 99000.75), Is.True);
+            PumpUntil(() => hostReceived.Count > 0);
+            Assert.That(hostReceived[0].control, Is.EqualTo(CoopProtocol.PLAYBACK_SKIP));
+            Assert.That(hostReceived[0].targetMs, Is.EqualTo(99000.75));
+
+            hostSync.Dispose();
+            clientSync.Dispose();
+        }
+
+        /// <summary>
         /// GOALS.md Part 2: a non-host requester gains gameplay-start authority while its Free-mode map
         /// request is live (so it can announce the round once the peer accepts); deny and cancel drop it
         /// again. The responder side observes <see cref="SteamP2PSession.MapRequestResponded"/> for its
@@ -346,7 +393,7 @@ namespace osu.Game.Tests.Online.Steam
                 Title = "Client Map",
             };
 
-            // both sides start Free: only the host may announce a round.
+            // both sides start Free with no live request: nobody may announce a round (no host privilege).
             Assert.That(clientSession.CanBroadcastGameplayStart, Is.False);
 
             CoopMapRequestInfo? receivedInfo = null;
@@ -567,6 +614,9 @@ namespace osu.Game.Tests.Online.Steam
             bool clientStartReceived = false;
             clientSync.GameplayStartReceived += (_, __) => clientStartReceived = true;
 
+            // the host may only announce while the client mirrors (no host privilege).
+            MakeClientMirrorTheHost();
+
             // host locks in a map → the round activates on both sides.
             Assert.That(hostSync.BroadcastGameplayStart(12345, "loopbackmap"), Is.True);
             PumpUntil(() => clientStartReceived);
@@ -617,6 +667,7 @@ namespace osu.Game.Tests.Online.Steam
             var hostSync = new CoopGameplaySync(hostSession);
             var clientSync = new CoopGameplaySync(clientSession);
 
+            MakeClientMirrorTheHost();
             Assert.That(hostSync.BroadcastGameplayStart(777, "abort-notify"), Is.True);
             PumpUntil(() => clientSync.IsActive);
 
@@ -643,6 +694,7 @@ namespace osu.Game.Tests.Online.Steam
             hostSync.CompletionWatchdogGraceMs = 200;
             clientSync.CompletionWatchdogGraceMs = 200;
 
+            MakeClientMirrorTheHost();
             Assert.That(hostSync.BroadcastGameplayStart(888, "watchdog"), Is.True);
             PumpUntil(() => clientSync.IsActive);
 
@@ -898,14 +950,14 @@ namespace osu.Game.Tests.Online.Steam
 
             try
             {
-                // defaults: Balanced, host = Aim, client = Tap; the host owns the HUD in Balanced.
+                // defaults: Balanced, host = Aim, client = Tap; Balanced hands the HUD to nobody.
                 Assert.That(hostSession.SyncBias.Value, Is.EqualTo(CoopSyncBias.Balanced));
                 Assert.That(clientSession.SyncBias.Value, Is.EqualTo(CoopSyncBias.Balanced));
                 Assert.That(hostSession.LocalRole.Value, Is.EqualTo(CoopRole.Aim));
                 Assert.That(clientSession.LocalRole.Value, Is.EqualTo(CoopRole.Tap));
                 Assert.That(hostSync.IsSimulationAuthority, Is.False, "Balanced: nobody holds hit authority");
                 Assert.That(clientSync.IsSimulationAuthority, Is.False);
-                Assert.That(hostSync.IsHudAuthority, Is.True);
+                Assert.That(hostSync.IsHudAuthority, Is.False, "Balanced: nobody owns the HUD");
                 Assert.That(clientSync.IsHudAuthority, Is.False);
                 Assert.That(hostSync.ClockStartStaggerMs, Is.EqualTo(0));
                 Assert.That(clientSync.ClockStartStaggerMs, Is.EqualTo(0));
@@ -1279,6 +1331,18 @@ namespace osu.Game.Tests.Online.Steam
             }
 
             return data;
+        }
+
+        /// <summary>
+        /// Grants the host gameplay-start authority the way a live session does: there is no host
+        /// privilege, so the host may only announce a round while the peer is
+        /// <see cref="CoopSongSelectMode.Mirrored"/> (driver/mirror split). Pumps until the host
+        /// observes the peer's mode.
+        /// </summary>
+        private void MakeClientMirrorTheHost()
+        {
+            clientSession.SetSongSelectMode(CoopSongSelectMode.Mirrored);
+            PumpUntil(() => hostSession.PeerSongSelectMode.Value == CoopSongSelectMode.Mirrored);
         }
 
         /// <summary>Pumps both schedulers until <paramref name="condition"/> holds or the timeout expires.</summary>

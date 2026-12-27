@@ -793,12 +793,9 @@ namespace osu.Game.Screens.Play
 
         protected virtual void RequestIntroSkip()
         {
-            // Peersu! Part 3: in a co-op session only the host may trigger the intro skip — the client's
-            // skip input is hidden/disabled (see SkipOverlay) and the host's broadcast is the single
-            // source of truth. This guard also covers any non-overlay caller.
-            if (peersuGameplaySync != null && peersuGameplaySync.IsCoopSessionActive && !peersuGameplaySync.IsHost)
-                return;
-
+            // Peersu! QoL: host state was removed from gameplay — either player may trigger the intro
+            // skip. The post-skip clock position is broadcast below regardless of which side pressed,
+            // so the peer always seeks to the exact same time (stale targets are ignored on receipt).
             PerformIntroSkip();
 
             // Peersu! Part 3: broadcast the post-skip clock position (MSG_PLAYBACK_CONTROL / SKIP) so the

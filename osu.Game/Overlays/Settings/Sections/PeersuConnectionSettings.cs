@@ -50,7 +50,6 @@ namespace osu.Game.Overlays.Settings.Sections
         private MaskedRoomCodeBox roomCodeBox;
         private ClickableContainer eyeToggle;
         private SpriteIcon eyeIcon;
-        private SettingsEnumDropdown<CoopSyncBias> syncBiasDropdown;
 
         public PeersuConnectionSettings()
         {
@@ -226,34 +225,8 @@ namespace osu.Game.Overlays.Settings.Sections
             codeRow.Add(eyeToggle);
             AddInternal(codeRow);
 
-            // sync bias mode (GOALS.md Part 1): symmetric control — either player can set the bias, and it
-            // is mirrored live to the peer through the built-in MSG_SYNC_BIAS packet. No host-only gating.
-            syncBiasDropdown = new SettingsEnumDropdown<CoopSyncBias>
-            {
-                LabelText = "Sync bias mode",
-            };
-            syncBiasDropdown.Current.Value = session.SyncBias.Value;
-
-            syncBiasDropdown.Current.ValueChanged += value =>
-            {
-                // Either player may set the bias. Skip when the value already matches the session (e.g. a
-                // mirrored update arriving from the peer) so we never echo a packet back.
-                if (value.NewValue == session.SyncBias.Value)
-                    return;
-
-                session.SetSyncBias(value.NewValue);
-            };
-
-            session.SyncBias.ValueChanged += value =>
-            {
-                if (syncBiasDropdown == null)
-                    return;
-
-                if (value.NewValue != syncBiasDropdown.Current.Value)
-                    syncBiasDropdown.Current.Value = value.NewValue;
-            };
-
-            AddInternal(syncBiasDropdown);
+            // No sync-bias setting here: every session starts from Balanced (the in-game toolbar pill
+            // is the only bias control). No host-only gating anywhere.
 
             // State/RoomCode fire from Steam callback threads — marshal UI updates to the update thread.
             session.State.BindValueChanged(_ => Schedule(updateVisibility), true);
