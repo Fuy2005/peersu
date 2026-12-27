@@ -3,13 +3,17 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using NUnit.Framework;
 using Steamworks;
 using Steamworks.Data;
 using osu.Framework.Threading;
+using osu.Game.Online.API;
 using osu.Game.Online.Steam;
+using osu.Game.Rulesets.Scoring;
+using osuTK;
 
 namespace osu.Game.Tests.Online.Steam
 {
@@ -1502,6 +1506,1129 @@ namespace osu.Game.Tests.Online.Steam
                 "a slice must never exceed the single-message budget");
             Assert.That(denseSlice.Data.Length % 1044, Is.EqualTo(0), "a budget-capped slice stays frame-aligned");
             Assert.That(denseSlice.IsLast, Is.False, "a budget-capped slice is not the end of the track");
+        }
+
+        // ================================================================================
+        // Exhaustive protocol coverage (input streaming, playback controls, completion
+        // outcomes, score/break/judgment/HUD sync, carousel mirroring and both free/mirrored
+        // load chains) — every wire message family the co-op layer can emit.
+        // ================================================================================
+
+        /// <summary>
+        /// Cursor/tap streaming obeys role gating: the Aim peer streams cursor moves only, the Tap
+        /// peer taps only, gated sends return false and never reach the wire, and Autopilot/Relax
+        /// shift stream ownership to the automation owner on both peers.
+        /// </summary>
+        [Test]
+        public void Test_GameplayInputStreamsRespectRoleGatingAndRoundTrip()
+        {
+            var hostInput = new CoopInputSync(hostSession);
+            var clientInput = new CoopInputSync(clientSession);
+
+            try
+            {
+                // default role assignment: host=Aim (cursor owner), client=Tap (tap owner)
+                Assert.That(hostInput.IsCursorSender, Is.True);
+                Assert.That(hostInput.IsTapSender, Is.False);
+                Assert.That(clientInput.IsCursorSender, Is.False);
+                Assert.That(clientInput.IsTapSender, Is.True);
+
+                var receivedPositions = new List<Vector2>();
+                hostInput.PeerCursorMoved += _ => { }; // keep host subscribed symmetrically
+                clientInput.PeerCursorMoved += position => receivedPositions.Add(position);
+
+                var receivedTaps = new List<(int code, bool pressed)>();
+                hostInput.PeerTap += (code, pressed) => receivedTaps.Add((code, pressed));
+                clientInput.PeerTap += (_, __) => { };
+
+                // aim streams ordered cursor positions; taps stream press/release edges reliably.
+                Assert.That(hostInput.SendCursorMove(new Vector2(100.5f, 200.25f)), Is.True);
+                Assert.That(hostInput.SendCursorMove(new Vector2(-33.75f, 481.125f)), Is.True);
+                Assert.That(clientInput.SendTap(CoopProtocol.ACTION_LEFT_BUTTON, pressed: true), Is.True);
+                Assert.That(clientInput.SendTap(CoopProtocol.ACTION_RIGHT_BUTTON, pressed: false), Is.True);
+                Assert.That(clientInput.SendTap(CoopProtocol.ACTION_SMOKE, pressed: true), Is.True);
+
+                PumpUntil(() => receivedPositions.Count == 2 && receivedTaps.Count == 3);
+
+                Assert.That(receivedPositions[0].X, Is.EqualTo(100.5f));
+                Assert.That(receivedPositions[0].Y, Is.EqualTo(200.25f));
+                Assert.That(receivedPositions[1].X, Is.EqualTo(-33.75f), "cursor moves arrive in send order");
+                Assert.That(receivedPositions[1].Y, Is.EqualTo(481.125f));
+                Assert.That(receivedTaps, Is.EqualTo(new[]
+                {
+                    (CoopProtocol.ACTION_LEFT_BUTTON, true),
+                    (CoopProtocol.ACTION_RIGHT_BUTTON, false),
+                    (CoopProtocol.ACTION_SMOKE, true),
+                }));
+
+                // role-gated sends are refused locally and never hit the wire.
+                Assert.That(clientInput.SendCursorMove(new Vector2(1f, 2f)), Is.False);
+                Assert.That(hostInput.SendTap(CoopProtocol.ACTION_LEFT_BUTTON, pressed: true), Is.False);
+
+                Pump(300);
+                Assert.That(receivedPositions.Count, Is.EqualTo(2), "gated cursor sends must not reach the peer");
+                Assert.That(receivedTaps.Count, Is.EqualTo(3), "gated tap sends must not reach the peer");
+
+                // Autopilot shifts cursor ownership to the Tap peer; Relax shifts taps to Aim.
+                hostInput.AutopilotActive = true;
+                clientInput.AutopilotActive = true;
+                Assert.That(hostInput.IsCursorSender, Is.False);
+                Assert.That(clientInput.IsCursorSender, Is.True);
+
+                hostInput.RelaxActive = true;
+                clientInput.RelaxActive = true;
+                Assert.That(hostInput.IsTapSender, Is.True, "Relax: the Aim peer owns the tap stream");
+                Assert.That(clientInput.IsTapSender, Is.False);
+
+                // after the role flip the Tap peer streams its cursor to the Aim peer (loopback has no
+                // self-echo, so listen on the receiving side).
+                var flippedPositions = new List<Vector2>();
+                hostInput.PeerCursorMoved += position => flippedPositions.Add(position);
+
+                Assert.That(clientInput.SendCursorMove(new Vector2(9.5f, 8.25f)), Is.True);
+                PumpUntil(() => flippedPositions.Count == 1);
+                Assert.That(flippedPositions[0].X, Is.EqualTo(9.5f));
+            }
+            finally
+            {
+                hostInput.Dispose();
+                clientInput.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Input-state resync snapshots round-trip (cursor + held codes), oversized held sets are
+        /// truncated to the wire cap at send time, and malformed frames are rejected by the parser.
+        /// </summary>
+        [Test]
+        public void Test_InputStateSnapshotRoundTripTruncationAndMalformedRejection()
+        {
+            var hostInput = new CoopInputSync(hostSession);
+            var clientInput = new CoopInputSync(clientSession);
+
+            try
+            {
+                var snapshots = new List<(Vector2? cursor, List<int> codes)>();
+                clientInput.PeerInputState += (cursor, codes) => snapshots.Add((cursor, codes.ToList()));
+
+                Assert.That(hostInput.SendInputState(new Vector2(64.5f, 72.25f), new[] { 0, 1, 2 }), Is.True);
+                Assert.That(hostInput.SendInputState(null, Array.Empty<int>()), Is.True);
+
+                var tenCodes = Enumerable.Range(0, 10).ToList();
+                Assert.That(hostInput.SendInputState(new Vector2(1.5f, 2.5f), tenCodes), Is.True);
+
+                PumpUntil(() => snapshots.Count == 3);
+
+                Assert.That(snapshots[0].cursor.HasValue, Is.True);
+                Assert.That(snapshots[0].cursor!.Value.X, Is.EqualTo(64.5f));
+                Assert.That(snapshots[0].cursor!.Value.Y, Is.EqualTo(72.25f));
+                Assert.That(snapshots[0].codes, Is.EqualTo(new[] { 0, 1, 2 }), "held codes arrive in order");
+
+                Assert.That(snapshots[1].cursor, Is.Null, "the cursor-less resync variant round-trips");
+                Assert.That(snapshots[1].codes, Is.Empty);
+
+                Assert.That(snapshots[2].codes, Has.Count.EqualTo(CoopProtocol.MAX_TRACKED_PRESSED_ACTIONS),
+                    "held sets beyond the wire cap are truncated at send time");
+                Assert.That(snapshots[2].codes, Is.EqualTo(tenCodes.Take(CoopProtocol.MAX_TRACKED_PRESSED_ACTIONS)));
+
+                // handcrafted malformed frames: bad hasCursor tag, NaN coordinates, oversized count.
+                int beforeMalformed = snapshots.Count;
+                foreach (byte[] frame in BuildMalformedInputStateFrames())
+                    clientInput.ProcessIncomingMessage(frame);
+
+                Pump(300);
+                Assert.That(snapshots.Count, Is.EqualTo(beforeMalformed), "malformed input-state frames must be dropped");
+            }
+            finally
+            {
+                hostInput.Dispose();
+                clientInput.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// The menu ghost cursor is role-agnostic (both peers stream and render it), out-of-range
+        /// coordinates clamp into the normalized window rectangle, and legacy 9-byte frames parse
+        /// as not-pressed.
+        /// </summary>
+        [Test]
+        public void Test_MenuCursorGhostRoundTripBothDirectionsClampingAndLegacyFrames()
+        {
+            var hostInput = new CoopInputSync(hostSession);
+            var clientInput = new CoopInputSync(clientSession);
+
+            try
+            {
+                var clientGhosts = new List<(float x, float y, bool pressed)>();
+                var hostGhosts = new List<(float x, float y, bool pressed)>();
+                clientInput.PeerMenuCursorMoved += (x, y, p) => clientGhosts.Add((x, y, p));
+                hostInput.PeerMenuCursorMoved += (x, y, p) => hostGhosts.Add((x, y, p));
+
+                // both directions work regardless of Aim/Tap role.
+                Assert.That(hostInput.SendMenuCursor(0.25f, 0.75f, isPressed: true), Is.True);
+                Assert.That(clientInput.SendMenuCursor(0.125f, 0.875f, isPressed: false), Is.True);
+
+                PumpUntil(() => clientGhosts.Count == 1 && hostGhosts.Count == 1);
+
+                Assert.That(clientGhosts[0].x, Is.EqualTo(0.25f));
+                Assert.That(clientGhosts[0].y, Is.EqualTo(0.75f));
+                Assert.That(clientGhosts[0].pressed, Is.True);
+                Assert.That(hostGhosts[0].x, Is.EqualTo(0.125f));
+                Assert.That(hostGhosts[0].y, Is.EqualTo(0.875f));
+                Assert.That(hostGhosts[0].pressed, Is.False);
+
+                // out-of-range coordinates clamp into [0, 1] on parse.
+                Assert.That(hostInput.SendMenuCursor(1.5f, -0.2f, isPressed: true), Is.True);
+                PumpUntil(() => clientGhosts.Count == 2);
+                Assert.That(clientGhosts[1].x, Is.EqualTo(1f));
+                Assert.That(clientGhosts[1].y, Is.EqualTo(0f));
+
+                // legacy 9-byte frames (no press byte) parse as not-pressed on the receiving side.
+                hostInput.ProcessIncomingMessage(BuildLegacyMenuCursorFrame(0.5f, 0.5f));
+                PumpUntil(() => hostGhosts.Count == 2);
+                Assert.That(hostGhosts[1].x, Is.EqualTo(0.5f));
+                Assert.That(hostGhosts[1].pressed, Is.False, "legacy frames carry no press flag");
+            }
+            finally
+            {
+                hostInput.Dispose();
+                clientInput.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// The latency probe folds peer pong replies into the smoothed RTT via an EMA: a stale pong
+        /// (~80 ms) registers as a plausible sample, while garbage pongs (future timestamps or ages
+        /// beyond the plausibility window) are rejected and never leak into the average.
+        /// </summary>
+        [Test]
+        public void Test_PingPongProbeFoldsSamplesIntoSmoothedRtt()
+        {
+            // loopback has no self-echo: pongs must originate from the peer side so the host folds them.
+            // a pong sent ~80 ms ago must register as an RTT sample on the receiver.
+            long staleSentMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 80;
+            Assert.That(clientSession.SendMessage(CoopProtocol.PongPayload(staleSentMs)), Is.True);
+
+            PumpUntil(() => hostSession.SmoothedRttMs > 0);
+            Assert.That(hostSession.SmoothedRttMs, Is.LessThanOrEqualTo(600),
+                "a stale-pong sample lands in the plausible RTT window");
+
+            // garbage pongs are rejected outright: future timestamps yield negative RTT and 60-second-old
+            // ones exceed the plausibility window. neither may leak into the EMA (a leaked sample would
+            // land at ≥ 12,000 ms even through decay).
+            clientSession.SendMessage(CoopProtocol.PongPayload(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 5000));
+            clientSession.SendMessage(CoopProtocol.PongPayload(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 60_000));
+            Pump(300);
+            Assert.That(hostSession.SmoothedRttMs, Is.LessThanOrEqualTo(1000),
+                "rejected pong samples must not raise the smoothed RTT");
+        }
+
+        /// <summary>
+        /// All five playback controls (pause/resume/restart/exit/skip) round-trip in both directions
+        /// with exact timestamps; unknown control codes are refused at the sender and negative song
+        /// times are dropped by the receiver's parser.
+        /// </summary>
+        [Test]
+        public void Test_PlaybackControlRoundTripBothDirectionsAndInvalidCodeRejection()
+        {
+            MakeClientMirrorTheHost();
+
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            try
+            {
+                Assert.That(hostSync.BroadcastGameplayStart(4242, "controls"), Is.True);
+                PumpUntil(() => hostSync.IsActive && clientSync.IsActive);
+
+                var hostControls = new List<(byte control, double timestampMs)>();
+                var clientControls = new List<(byte control, double timestampMs)>();
+                hostSync.PlaybackControlReceived += (control, ts) => hostControls.Add((control, ts));
+                clientSync.PlaybackControlReceived += (control, ts) => clientControls.Add((control, ts));
+
+                Assert.That(hostSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_PAUSE, 1234.5), Is.True);
+                Assert.That(clientSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_RESUME, 0), Is.True);
+                Assert.That(hostSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_RESTART, 99999.25), Is.True);
+                Assert.That(clientSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_EXIT, 4321.75), Is.True);
+                Assert.That(hostSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_SKIP, 1000000), Is.True);
+
+                PumpUntil(() => hostControls.Count == 2 && clientControls.Count == 3);
+
+                Assert.That(clientControls[0], Is.EqualTo((CoopProtocol.PLAYBACK_PAUSE, 1234.5)),
+                    "pause carries its exact song timestamp");
+                Assert.That(hostControls[0], Is.EqualTo((CoopProtocol.PLAYBACK_RESUME, 0)));
+                Assert.That(clientControls[1], Is.EqualTo((CoopProtocol.PLAYBACK_RESTART, 99999.25)));
+                Assert.That(hostControls[1], Is.EqualTo((CoopProtocol.PLAYBACK_EXIT, 4321.75)),
+                    "exit carries its exact song timestamp");
+                Assert.That(clientControls[2], Is.EqualTo((CoopProtocol.PLAYBACK_SKIP, 1000000)));
+
+                // unknown control codes never reach the wire…
+                Assert.That(hostSync.BroadcastPlaybackControl(99, 0), Is.False);
+
+                // …and negative song times are dropped by the receiving parser even though the sender
+                // happily encodes them (song time can never be negative in practice).
+                clientSession.SendMessage(CoopProtocol.PlaybackControlPayload(CoopProtocol.PLAYBACK_PAUSE, -5));
+                Pump(300);
+                Assert.That(hostControls.Count, Is.EqualTo(2), "invalid frames never reach PlaybackControlReceived");
+                Assert.That(clientControls.Count, Is.EqualTo(3));
+            }
+            finally
+            {
+                hostSync.Dispose();
+                clientSync.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// A load-cancel notification fires exactly once on the mirroring peer and deactivates its
+        /// round while the sender stays active (it keeps serving the next request).
+        /// </summary>
+        [Test]
+        public void Test_LoadCancelDeactivatesReceiverRoundWhileSenderStaysActive()
+        {
+            MakeClientMirrorTheHost();
+
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            try
+            {
+                Assert.That(hostSync.BroadcastGameplayStart(777, "cancel-target"), Is.True);
+                PumpUntil(() => hostSync.IsActive && clientSync.IsActive);
+
+                int cancelCount = 0;
+                clientSync.LoadCancelReceived += () => cancelCount++;
+
+                Assert.That(hostSync.BroadcastLoadCancel(), Is.True);
+                PumpUntil(() => cancelCount == 1 && !clientSync.IsActive);
+
+                Assert.That(cancelCount, Is.EqualTo(1), "the cancel notification fires exactly once");
+                Assert.That(clientSync.IsActive, Is.False, "the mirroring peer's round is torn down");
+                Assert.That(hostSync.IsActive, Is.True, "the sender keeps its own session state intact");
+
+                // BroadcastLoadCancel is deliberately not gated on IsActive (a duplicate-start abort can
+                // cancel after teardown), and the notice is fire-and-forget: a redundant cancel re-fires
+                // but has nothing left to tear down.
+                hostSync.BroadcastLoadCancel();
+                Pump(300);
+                Assert.That(cancelCount, Is.EqualTo(2));
+                Assert.That(clientSync.IsActive, Is.False, "a redundant cancel never resurrects the round");
+            }
+            finally
+            {
+                hostSync.Dispose();
+                clientSync.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Completion outcomes (completed/failed/exited) round-trip per side, duplicate sends are
+        /// guarded at the sender, invalid outcome bytes are refused, and both sides deactivate once
+        /// each has seen the peer's completion.
+        /// </summary>
+        [Test]
+        public void Test_GameplayCompletionOutcomesRoundTripWithGuards()
+        {
+            MakeClientMirrorTheHost();
+
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            try
+            {
+                Assert.That(hostSync.BroadcastGameplayStart(888, "outcomes"), Is.True);
+                PumpUntil(() => hostSync.IsActive && clientSync.IsActive);
+
+                byte? hostOutcome = null;
+                byte? clientOutcome = null;
+                int hostCompleteCount = 0;
+                int clientCompleteCount = 0;
+                hostSync.GameplayCompleteReceived += outcome => { hostOutcome = outcome; hostCompleteCount++; };
+                clientSync.GameplayCompleteReceived += outcome => { clientOutcome = outcome; clientCompleteCount++; };
+
+                // invalid outcomes are refused locally.
+                hostSync.SendGameplayComplete(9);
+                clientSync.SendGameplayComplete(255);
+                Pump(300);
+                Assert.That(hostCompleteCount + clientCompleteCount, Is.EqualTo(0), "invalid outcomes never hit the wire");
+
+                // host fails, client completes — each side sees the peer's outcome byte.
+                hostSync.SendGameplayComplete(CoopProtocol.GAMEPLAY_OUTCOME_FAILED);
+                clientSync.SendGameplayComplete(CoopProtocol.GAMEPLAY_OUTCOME_COMPLETED);
+
+                PumpUntil(() => hostOutcome.HasValue && clientOutcome.HasValue);
+                Assert.That(hostOutcome, Is.EqualTo(CoopProtocol.GAMEPLAY_OUTCOME_COMPLETED));
+                Assert.That(clientOutcome, Is.EqualTo(CoopProtocol.GAMEPLAY_OUTCOME_FAILED));
+
+                // both sides saw local + peer completion → rounds deactivate, and deactivation
+                // clears the completion flags so a fresh round can never inherit stale state.
+                PumpUntil(() => !hostSync.IsActive && !clientSync.IsActive);
+                Assert.That(hostSync.LocalPlayerCompleted, Is.False);
+                Assert.That(hostSync.PeerPlayerCompleted, Is.False);
+                Assert.That(clientSync.LocalPlayerCompleted, Is.False);
+
+                // duplicate completion sends after deactivation are refused.
+                hostSync.SendGameplayComplete(CoopProtocol.GAMEPLAY_OUTCOME_EXITED);
+                Pump(300);
+                Assert.That(hostCompleteCount, Is.EqualTo(1));
+                Assert.That(clientCompleteCount, Is.EqualTo(1));
+
+                // a fresh round delivers the exited outcome cleanly.
+                Assert.That(hostSync.BroadcastGameplayStart(888, "outcomes-round-2"), Is.True);
+                PumpUntil(() => hostSync.IsActive && clientSync.IsActive);
+                hostSync.SendGameplayComplete(CoopProtocol.GAMEPLAY_OUTCOME_EXITED);
+                clientSync.SendGameplayComplete(CoopProtocol.GAMEPLAY_OUTCOME_EXITED);
+                PumpUntil(() => hostCompleteCount == 2 && clientCompleteCount == 2);
+                Assert.That(hostOutcome, Is.EqualTo(CoopProtocol.GAMEPLAY_OUTCOME_EXITED));
+            }
+            finally
+            {
+                hostSync.Dispose();
+                clientSync.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Score snapshots round-trip exactly (score + health), invalid payloads (NaN / negative
+        /// health) are dropped at the sender leaving peer state untouched, and zero health is valid.
+        /// </summary>
+        [Test]
+        public void Test_ScoreSnapshotRoundTripAndHealthValidation()
+        {
+            MakeClientMirrorTheHost();
+
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            try
+            {
+                Assert.That(hostSync.BroadcastGameplayStart(999, "score-sync"), Is.True);
+                PumpUntil(() => hostSync.IsActive && clientSync.IsActive);
+
+                var snapshots = new List<(long score, double health)>();
+                clientSync.ScoreSnapshotReceived += (score, health) => snapshots.Add((score, health));
+
+                hostSync.SendScoreSnapshot(1234567, 0.75);
+                PumpUntil(() => snapshots.Count == 1);
+                Assert.That(snapshots[0], Is.EqualTo((1234567L, 0.75)));
+                Assert.That(clientSync.PeerTotalScore, Is.EqualTo(1234567));
+                Assert.That(clientSync.PeerHealth, Is.EqualTo(0.75));
+
+                // NaN and negative health are refused at the sender; peer state must not move.
+                hostSync.SendScoreSnapshot(999, double.NaN);
+                hostSync.SendScoreSnapshot(888, -0.5);
+                Pump(300);
+                Assert.That(snapshots.Count, Is.EqualTo(1), "invalid snapshots never reach the wire");
+                Assert.That(clientSync.PeerTotalScore, Is.EqualTo(1234567));
+                Assert.That(clientSync.PeerHealth, Is.EqualTo(0.75));
+
+                // zero health is a valid (dead-but-sending) state and round-trips.
+                hostSync.SendScoreSnapshot(42, 0);
+                PumpUntil(() => snapshots.Count == 2);
+                Assert.That(snapshots[1], Is.EqualTo((42L, 0)));
+                Assert.That(clientSync.PeerHealth, Is.EqualTo(0));
+
+                // the receiver side mirrors back independently.
+                clientSync.SendScoreSnapshot(7, 1);
+                PumpUntil(() => hostSync.PeerTotalScore == 7 && hostSync.PeerHealth == 1);
+            }
+            finally
+            {
+                hostSync.Dispose();
+                clientSync.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Break skips round-trip with exact song-time targets; negative and NaN targets are refused
+        /// at the sender. Works without an active round (connection-level broadcast).
+        /// </summary>
+        [Test]
+        public void Test_BreakSkipRoundTripAndInvalidTargetRejection()
+        {
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            try
+            {
+                var skips = new List<double>();
+                clientSync.BreakSkipReceived += target => skips.Add(target);
+
+                Assert.That(hostSync.BroadcastBreakSkip(45678.9), Is.True);
+                PumpUntil(() => skips.Count == 1);
+                Assert.That(skips[0], Is.EqualTo(45678.9), "the break-skip target round-trips exactly");
+
+                Assert.That(hostSync.BroadcastBreakSkip(-1), Is.False, "negative targets are refused");
+                Assert.That(hostSync.BroadcastBreakSkip(double.NaN), Is.False, "NaN targets are refused");
+                Pump(300);
+                Assert.That(skips.Count, Is.EqualTo(1));
+
+                // zero is a valid target (skip to the very next break).
+                Assert.That(hostSync.BroadcastBreakSkip(0), Is.True);
+                PumpUntil(() => skips.Count == 2);
+                Assert.That(skips[1], Is.EqualTo(0));
+            }
+            finally
+            {
+                hostSync.Dispose();
+                clientSync.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Judgment sync follows the simulation-authority bias: nobody sends in Balanced, the Aim
+        /// peer sends in AimBias and the Tap peer in TapBias; None judgments are refused and a
+        /// negative hit index is rejected by the receiver's parser.
+        /// </summary>
+        [Test]
+        public void Test_JudgmentSyncFollowsBiasAuthorityGating()
+        {
+            MakeClientMirrorTheHost();
+
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            try
+            {
+                Assert.That(hostSync.BroadcastGameplayStart(1111, "judgment-sync"), Is.True);
+                PumpUntil(() => hostSync.IsActive && clientSync.IsActive);
+
+                var hostJudgments = new List<(int index, HitResult result)>();
+                var clientJudgments = new List<(int index, HitResult result)>();
+                hostSync.JudgmentSyncReceived += (index, result) => hostJudgments.Add((index, result));
+                clientSync.JudgmentSyncReceived += (index, result) => clientJudgments.Add((index, result));
+
+                // Balanced: neither side holds simulation authority → no judgment traffic.
+                hostSession.SetSyncBias(CoopSyncBias.Balanced);
+                PumpUntil(() => !hostSync.IsSimulationAuthority && !clientSync.IsSimulationAuthority);
+
+                hostSync.SendJudgmentSync(42, HitResult.Great);
+                clientSync.SendJudgmentSync(7, HitResult.Ok);
+                Pump(300);
+                Assert.That(hostJudgments.Count + clientJudgments.Count, Is.EqualTo(0),
+                    "Balanced mode has no judgment authority on either side");
+
+                // AimBias: the Aim peer (host) is authoritative.
+                hostSession.SetSyncBias(CoopSyncBias.AimBias);
+                PumpUntil(() => hostSync.IsSimulationAuthority && !clientSync.IsSimulationAuthority);
+
+                hostSync.SendJudgmentSync(42, HitResult.Great);
+                hostSync.SendJudgmentSync(0, HitResult.None);
+                PumpUntil(() => clientJudgments.Count == 1);
+                Assert.That(clientJudgments[0], Is.EqualTo((42, HitResult.Great)));
+
+                // TapBias: authority flips to the Tap peer (client).
+                hostSession.SetSyncBias(CoopSyncBias.TapBias);
+                PumpUntil(() => clientSync.IsSimulationAuthority && !hostSync.IsSimulationAuthority);
+
+                clientSync.SendJudgmentSync(7, HitResult.Ok);
+                hostSync.SendJudgmentSync(9, HitResult.Good);
+                PumpUntil(() => hostJudgments.Count == 1);
+                Assert.That(hostJudgments[0], Is.EqualTo((7, HitResult.Ok)));
+
+                // a negative hit index is rejected by the receiver even if it reached the wire.
+                clientSync.ProcessIncomingMessage(CoopProtocol.JudgmentSyncPayload(-1, HitResult.Great));
+                Pump(300);
+                Assert.That(hostJudgments.Count, Is.EqualTo(1), "negative judgment indices are dropped on parse");
+            }
+            finally
+            {
+                hostSync.Dispose();
+                clientSync.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// HUD snapshots round-trip all ten fields exactly under the authority bias, are blocked for
+        /// the non-authority side, and out-of-range accuracy/health values are rejected on parse.
+        /// </summary>
+        [Test]
+        public void Test_HudSnapshotRoundTripAndAuthorityGating()
+        {
+            MakeClientMirrorTheHost();
+
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            try
+            {
+                Assert.That(hostSync.BroadcastGameplayStart(2222, "hud-sync"), Is.True);
+                PumpUntil(() => hostSync.IsActive && clientSync.IsActive);
+
+                var received = new List<CoopHudSnapshot>();
+                clientSync.HudSyncReceived += snapshot => received.Add(snapshot);
+
+                var snapshot = new CoopHudSnapshot
+                {
+                    TotalScore = 987654321,
+                    Accuracy = 0.987654321,
+                    Combo = 432,
+                    MaxCombo = 876,
+                    Health = 0.65,
+                    Count300 = 300,
+                    Count100 = 40,
+                    Count50 = 5,
+                    CountMiss = 2,
+                    HasFailed = true,
+                };
+
+                // Balanced: no HUD authority → blocked on both sides.
+                hostSession.SetSyncBias(CoopSyncBias.Balanced);
+                PumpUntil(() => !hostSync.IsHudAuthority && !clientSync.IsHudAuthority);
+                hostSync.SendHudSnapshot(snapshot);
+                Pump(300);
+                Assert.That(received.Count, Is.EqualTo(0));
+
+                // AimBias: the host (Aim) is HUD authority; every field must survive the wire.
+                hostSession.SetSyncBias(CoopSyncBias.AimBias);
+                PumpUntil(() => hostSync.IsHudAuthority && !clientSync.IsHudAuthority);
+
+                hostSync.SendHudSnapshot(snapshot);
+                PumpUntil(() => received.Count == 1);
+
+                CoopHudSnapshot got = received[0];
+                Assert.That(got.TotalScore, Is.EqualTo(987654321));
+                Assert.That(got.Accuracy, Is.EqualTo(0.987654321));
+                Assert.That(got.Combo, Is.EqualTo(432));
+                Assert.That(got.MaxCombo, Is.EqualTo(876));
+                Assert.That(got.Health, Is.EqualTo(0.65));
+                Assert.That(got.Count300, Is.EqualTo(300));
+                Assert.That(got.Count100, Is.EqualTo(40));
+                Assert.That(got.Count50, Is.EqualTo(5));
+                Assert.That(got.CountMiss, Is.EqualTo(2));
+                Assert.That(got.HasFailed, Is.True);
+
+                // the non-authority side cannot spoof HUD state.
+                clientSync.SendHudSnapshot(snapshot);
+
+                // corrupted accuracy (1.5 > 1) is rejected by the parser without an event.
+                byte[] corrupted = CoopProtocol.HudSyncPayload(snapshot);
+                Array.Copy(BitConverter.GetBytes(1.5), 0, corrupted, 9, 8);
+                clientSync.ProcessIncomingMessage(corrupted);
+                Pump(300);
+                Assert.That(received.Count, Is.EqualTo(1), "out-of-range accuracy must be dropped on parse");
+            }
+            finally
+            {
+                hostSync.Dispose();
+                clientSync.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Carousel selection mirroring: a rich state (including mod configurations) round-trips in
+        /// both directions, successive pushes are last-writer-wins, and null states are refused.
+        /// </summary>
+        [Test]
+        public void Test_CarouselSelectionMirrorRoundTripLastWriterWins()
+        {
+            var hostSelect = new CoopSongSelectSync(hostSession);
+            var clientSelect = new CoopSongSelectSync(clientSession);
+
+            try
+            {
+                var receivedStates = new List<CoopSongSelectState>();
+                clientSelect.PeerStateChanged += state => receivedStates.Add(state);
+
+                Assert.That(hostSelect.PushLocalState(BuildRichCarouselState(555123, 666456)), Is.True);
+                PumpUntil(() => receivedStates.Count == 1);
+
+                CoopSongSelectState got = receivedStates[0];
+                Assert.That(got.BeatmapSetOnlineID, Is.EqualTo(555123));
+                Assert.That(got.BeatmapOnlineID, Is.EqualTo(666456));
+                Assert.That(got.Title, Is.EqualTo("Mirrored Map"));
+                Assert.That(got.Artist, Is.EqualTo("Mirror Artist"));
+                Assert.That(got.Creator, Is.EqualTo("Mapper X"));
+                Assert.That(got.DifficultyName, Is.EqualTo("Co-op Insane"));
+                Assert.That(got.StarRating, Is.EqualTo(6.25));
+                Assert.That(got.CircleSize, Is.EqualTo(4f));
+                Assert.That(got.ApproachRate, Is.EqualTo(9.5f));
+                Assert.That(got.OverallDifficulty, Is.EqualTo(8.75f));
+                Assert.That(got.DrainRate, Is.EqualTo(6.5f));
+                Assert.That(got.BPM, Is.EqualTo(180.5));
+                Assert.That(got.Length, Is.EqualTo(123456.75));
+                Assert.That(got.RankedStatus, Is.EqualTo(4));
+                Assert.That(got.CircleCount, Is.EqualTo(300));
+                Assert.That(got.SliderCount, Is.EqualTo(120));
+                Assert.That(got.SpinnerCount, Is.EqualTo(8));
+                Assert.That(got.MaxCombo, Is.EqualTo(999));
+                Assert.That(got.PreviewTime, Is.EqualTo(15000));
+                Assert.That(got.RulesetId, Is.EqualTo(0));
+                Assert.That(got.HasLocalBackground, Is.True);
+                Assert.That(got.HasLocalAudio, Is.False);
+
+                // mod configurations survive the wire (acronym + typed settings).
+                Assert.That(got.Mods, Has.Length.EqualTo(1));
+                Assert.That(got.Mods[0].Acronym, Is.EqualTo("HD"));
+                Assert.That(got.Mods[0].Settings["speed"], Is.EqualTo(1.5));
+
+                // the mirroring peer's bound state tracks the latest push.
+                Assert.That(clientSelect.State.Value.BeatmapSetOnlineID, Is.EqualTo(555123));
+
+                // last-writer-wins on successive pushes.
+                Assert.That(hostSelect.PushLocalState(BuildRichCarouselState(777001, 888002)), Is.True);
+                PumpUntil(() => receivedStates.Count == 2 && receivedStates[1].BeatmapSetOnlineID == 777001);
+                Assert.That(clientSelect.State.Value.BeatmapSetOnlineID, Is.EqualTo(777001));
+
+                // reverse direction: the client can mirror a selection back to the host.
+                var hostReceived = new List<CoopSongSelectState>();
+                hostSelect.PeerStateChanged += state => hostReceived.Add(state);
+                Assert.That(clientSelect.PushLocalState(BuildRichCarouselState(111000, 222000)), Is.True);
+                PumpUntil(() => hostReceived.Count == 1);
+                Assert.That(hostReceived[0].BeatmapSetOnlineID, Is.EqualTo(111000));
+
+                // null states are refused locally.
+                Assert.That(hostSelect.PushLocalState(null!), Is.False);
+                Pump(300);
+                Assert.That(receivedStates.Count, Is.EqualTo(2));
+            }
+            finally
+            {
+                hostSelect.Dispose();
+                clientSelect.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// The installed-library manifest exchanges set IDs in both directions: online maps appear
+        /// as peer-installed, local-only entries (-1) never surface, and an empty library clears the
+        /// peer's view.
+        /// </summary>
+        [Test]
+        public void Test_InstalledLibraryManifestExchangeAndClearing()
+        {
+            var hostSelect = new CoopSongSelectSync(hostSession);
+            var clientSelect = new CoopSongSelectSync(clientSession);
+
+            try
+            {
+                int manifestChangeCount = 0;
+                clientSelect.PeerInstalledMapsChanged += () => manifestChangeCount++;
+
+                hostSelect.SetLocalLibrary(new[]
+                {
+                    new CoopInstalledMap { OnlineID = 100, Hash = "aaa" },
+                    new CoopInstalledMap { OnlineID = 200, Hash = "bbb" },
+                    new CoopInstalledMap { OnlineID = -1, Hash = "local-only" },
+                });
+
+                PumpUntil(() => manifestChangeCount >= 1 && clientSelect.IsPeerInstalled(100) && clientSelect.IsPeerInstalled(200));
+                Assert.That(clientSelect.IsPeerInstalled(-1), Is.False, "local-only entries must never surface");
+                Assert.That(clientSelect.IsPeerInstalled(300), Is.False);
+
+                // clearing the library clears the peer's installed view.
+                hostSelect.SetLocalLibrary(Array.Empty<CoopInstalledMap>());
+                PumpUntil(() => !clientSelect.IsPeerInstalled(100));
+
+                // reverse direction: client manifests propagate to the host too.
+                bool hostChanged = false;
+                hostSelect.PeerInstalledMapsChanged += () => hostChanged = true;
+                clientSelect.SetLocalLibrary(new[] { new CoopInstalledMap { OnlineID = 900, Hash = "ccc" } });
+                PumpUntil(() => hostChanged && hostSelect.IsPeerInstalled(900));
+            }
+            finally
+            {
+                hostSelect.Dispose();
+                clientSelect.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Viewport mirroring: a small carousel snapshot round-trips with full card fidelity, stale
+        /// sequence IDs are dropped without disturbing the latest view, and oversized snapshots are
+        /// chunked on the wire and reassembled losslessly.
+        /// </summary>
+        [Test]
+        public void Test_ViewportMirrorRoundTripStaleDropAndChunkReassembly()
+        {
+            var hostSelect = new CoopSongSelectSync(hostSession);
+            var clientSelect = new CoopSongSelectSync(clientSession);
+
+            try
+            {
+                var received = new List<CoopSongSelectViewport>();
+                clientSelect.PeerViewportReceived += viewport => received.Add(viewport);
+
+                // --- small snapshot: 3 cards, full geometry + filter state ---
+                var small = new CoopSongSelectViewport
+                {
+                    SequenceId = 5,
+                    SelectedIndex = 2,
+                    ScrollOffset = 1024.5,
+                    ViewportHeight = 768,
+                    ContentHeight = 4096.25,
+                    TotalFilteredCount = 3,
+                    SearchText = "mirrored",
+                    SortMode = "Artist",
+                    GroupMode = "None",
+                    Mods = new[] { "HD", "DT" },
+                };
+                small.Cards.Add(BuildViewportCard(0));
+                small.Cards.Add(BuildViewportCard(1));
+                small.Cards.Add(BuildViewportCard(2));
+
+                Assert.That(hostSelect.PushViewport(small), Is.True);
+                PumpUntil(() => received.Count == 1);
+
+                CoopSongSelectViewport got = received[0];
+                Assert.That(got.SequenceId, Is.EqualTo(5));
+                Assert.That(got.SelectedIndex, Is.EqualTo(2));
+                Assert.That(got.ScrollOffset, Is.EqualTo(1024.5));
+                Assert.That(got.ViewportHeight, Is.EqualTo(768));
+                Assert.That(got.ContentHeight, Is.EqualTo(4096.25));
+                Assert.That(got.TotalFilteredCount, Is.EqualTo(3));
+                Assert.That(got.SearchText, Is.EqualTo("mirrored"));
+                Assert.That(got.SortMode, Is.EqualTo("Artist"));
+                Assert.That(got.GroupMode, Is.EqualTo("None"));
+                Assert.That(got.Mods, Is.EqualTo(new[] { "HD", "DT" }));
+
+                Assert.That(got.Cards, Has.Count.EqualTo(3));
+                Assert.That(got.Cards[0].CardIndex, Is.EqualTo(0));
+                Assert.That(got.Cards[0].BeatmapSetOnlineId, Is.EqualTo(555000));
+                Assert.That(got.Cards[0].Md5Hash, Is.EqualTo("card-md5-0"));
+                Assert.That(got.Cards[2].Title, Is.EqualTo("Card Title 2"));
+                Assert.That(got.Cards[2].ContentTop, Is.EqualTo(2 * 96.5));
+
+                // --- stale sequence ID is dropped without disturbing the latest view ---
+                var stale = new CoopSongSelectViewport { SequenceId = 4, SelectedIndex = 0 };
+                stale.Cards.Add(BuildViewportCard(0));
+                Assert.That(hostSelect.PushViewport(stale), Is.True);
+                Pump(300);
+                Assert.That(received.Count, Is.EqualTo(1), "stale snapshots must not fire a new event");
+                Assert.That(clientSelect.LatestViewport!.SequenceId, Is.EqualTo(5));
+
+                // --- oversized snapshot: chunked on the wire, reassembled losslessly ---
+                var big = new CoopSongSelectViewport
+                {
+                    SequenceId = 7,
+                    SelectedIndex = 30,
+                    TotalFilteredCount = 60,
+                    SearchText = string.Empty,
+                };
+                for (int i = 0; i < 60; i++)
+                    big.Cards.Add(BuildChunkedViewportCard(i));
+
+                byte[] payload = CoopProtocol.ViewportPayload(big);
+                Assert.That(payload.Length, Is.GreaterThan(CoopProtocol.VIEWPORT_CHUNK_MAX_BYTES),
+                    "the test fixture must actually exceed the single-message budget");
+                Assert.That(CoopProtocol.ViewportChunkCount(payload), Is.GreaterThanOrEqualTo(2),
+                    "oversized viewports are split into multiple chunks");
+
+                Assert.That(hostSelect.PushViewport(big), Is.True);
+                PumpUntil(() => received.Count == 2);
+
+                CoopSongSelectViewport chunked = received[1];
+                Assert.That(chunked.SequenceId, Is.EqualTo(7));
+                Assert.That(chunked.Cards, Has.Count.EqualTo(60), "chunk reassembly must be lossless");
+                Assert.That(chunked.Cards[0].CardIndex, Is.EqualTo(0));
+                Assert.That(chunked.Cards[59].CardIndex, Is.EqualTo(59));
+                Assert.That(chunked.Cards[59].Title, Does.StartWith("Chunked Card 59"));
+            }
+            finally
+            {
+                hostSelect.Dispose();
+                clientSelect.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Free-mode load chain end to end: neither side may announce before a request is accepted,
+        /// the requester gains start authority on acceptance, and the round runs ready → resend
+        /// recovery → completion with both sides deactivating.
+        /// </summary>
+        [Test]
+        public void Test_FreeModeLoadChainEndToEnd()
+        {
+            // both peers default to Free song select: no announcement rights yet.
+            Assert.That(hostSession.CanBroadcastGameplayStart, Is.False);
+            Assert.That(clientSession.CanBroadcastGameplayStart, Is.False);
+
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            try
+            {
+                int acceptCount = 0;
+                int requestReceivedCount = 0;
+                int peerReadyCount = 0;
+                byte? completedOutcome = null;
+
+                hostSession.MapRequestAccepted += () => acceptCount++;
+                clientSession.MapRequestReceived += _ => requestReceivedCount++;
+                clientSync.PeerReadyReceived += () => peerReadyCount++;
+                clientSync.GameplayCompleteReceived += outcome => completedOutcome = outcome;
+
+                var request = new CoopMapRequestInfo
+                {
+                    BeatmapId = 555000,
+                    SetOrderId = 5550000,
+                    DurationMs = 123456,
+                    StarRating = 5.43f,
+                    Title = "Free Chain Map",
+                    Artist = "Chain Artist",
+                    DifficultyName = "Hard",
+                };
+
+                // request → prompt on the peer; still no announcement rights while pending.
+                Assert.That(hostSession.SendMapRequest(request), Is.True);
+                PumpUntil(() => requestReceivedCount == 1 && clientSession.IncomingMapRequestPending);
+                Assert.That(clientSession.CanBroadcastGameplayStart, Is.False);
+
+                // acceptance locks clear and hand start authority to the requester.
+                clientSession.RespondToMapRequest(accept: true);
+                PumpUntil(() => acceptCount == 1 && !hostSession.MapRequestActive && !clientSession.IncomingMapRequestPending);
+                Assert.That(hostSession.CanBroadcastGameplayStart, Is.True, "the requester may announce once accepted");
+
+                // round start propagates the map identity to the peer.
+                int? receivedMapId = null;
+                string? receivedHash = null;
+                clientSync.GameplayStartReceived += (mapId, hash) => { receivedMapId = mapId; receivedHash = hash; };
+
+                Assert.That(hostSync.BroadcastGameplayStart(555000, "e2efreemap"), Is.True);
+                PumpUntil(() => hostSync.IsActive && clientSync.IsActive && receivedMapId.HasValue);
+                Assert.That(receivedMapId, Is.EqualTo(555000));
+                Assert.That(receivedHash, Is.EqualTo("e2efreemap"));
+
+                // ready handshake on both sides.
+                hostSync.SendPlayerReady();
+                clientSync.SendPlayerReady();
+                PumpUntil(() => hostSync.BothPlayersReady && clientSync.BothPlayersReady);
+
+                // recovery: a ready request makes the peer resend its ready state (exactly-once UI).
+                clientSync.SendReadyRequest();
+                PumpUntil(() => peerReadyCount >= 2);
+
+                // completion propagates and deactivates both rounds.
+                hostSync.SendGameplayComplete(CoopProtocol.GAMEPLAY_OUTCOME_COMPLETED);
+                clientSync.SendGameplayComplete(CoopProtocol.GAMEPLAY_OUTCOME_COMPLETED);
+                PumpUntil(() => completedOutcome == CoopProtocol.GAMEPLAY_OUTCOME_COMPLETED && !hostSync.IsActive && !clientSync.IsActive);
+            }
+            finally
+            {
+                hostSync.Dispose();
+                clientSync.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Mirrored-mode load chain end to end: the mirroring peer can never announce, ready state
+        /// survives a round reset and re-handshakes, bias switches move judgment authority live,
+        /// pause/resume carry timestamps, and mixed completion outcomes reach each side correctly.
+        /// </summary>
+        [Test]
+        public void Test_MirroredModeLoadChainEndToEnd()
+        {
+            MakeClientMirrorTheHost();
+
+            // the mirroring peer is locked out of announcements; the driver owns them.
+            Assert.That(clientSession.CanBroadcastGameplayStart, Is.False);
+            Assert.That(hostSession.CanBroadcastGameplayStart, Is.True);
+
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            try
+            {
+                Assert.That(hostSync.BroadcastGameplayStart(31415, "e2emirror"), Is.True);
+                PumpUntil(() => hostSync.IsActive && clientSync.IsActive);
+
+                // ready handshake, then a round reset must clear both sides without tearing down.
+                hostSync.SendPlayerReady();
+                clientSync.SendPlayerReady();
+                PumpUntil(() => hostSync.BothPlayersReady && clientSync.BothPlayersReady);
+
+                hostSync.ResetRoundReadyState();
+                clientSync.ResetRoundReadyState();
+                Assert.That(hostSync.IsActive && clientSync.IsActive, Is.True, "a ready reset keeps the round alive");
+                Assert.That(hostSync.BothPlayersReady, Is.False);
+                Assert.That(clientSync.BothPlayersReady, Is.False);
+
+                // re-handshake after the reset.
+                hostSync.SendPlayerReady();
+                clientSync.SendPlayerReady();
+                PumpUntil(() => hostSync.BothPlayersReady && clientSync.BothPlayersReady);
+
+                // live bias switch: judgment authority moves to the Tap peer (client).
+                var hostJudgments = new List<(int index, HitResult result)>();
+                hostSync.JudgmentSyncReceived += (index, result) => hostJudgments.Add((index, result));
+
+                hostSession.SetSyncBias(CoopSyncBias.TapBias);
+                PumpUntil(() => clientSync.IsSimulationAuthority && !hostSync.IsSimulationAuthority);
+
+                clientSync.SendJudgmentSync(5, HitResult.Ok);
+                hostSync.SendJudgmentSync(6, HitResult.Good);
+                PumpUntil(() => hostJudgments.Count == 1);
+                Assert.That(hostJudgments[0], Is.EqualTo((5, HitResult.Ok)));
+
+                // playback controls flow with exact timestamps.
+                var clientControls = new List<(byte control, double timestampMs)>();
+                clientSync.PlaybackControlReceived += (control, ts) => clientControls.Add((control, ts));
+
+                Assert.That(hostSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_PAUSE, 5000), Is.True);
+                Assert.That(hostSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_RESUME, 5200.5), Is.True);
+                PumpUntil(() => clientControls.Count == 2);
+                Assert.That(clientControls[0], Is.EqualTo((CoopProtocol.PLAYBACK_PAUSE, 5000)));
+                Assert.That(clientControls[1], Is.EqualTo((CoopProtocol.PLAYBACK_RESUME, 5200.5)));
+
+                // mixed outcomes: host fails, client completes — each side sees the peer's byte.
+                byte? hostOutcome = null;
+                byte? clientOutcome = null;
+                hostSync.GameplayCompleteReceived += outcome => hostOutcome = outcome;
+                clientSync.GameplayCompleteReceived += outcome => clientOutcome = outcome;
+
+                hostSync.SendGameplayComplete(CoopProtocol.GAMEPLAY_OUTCOME_FAILED);
+                clientSync.SendGameplayComplete(CoopProtocol.GAMEPLAY_OUTCOME_COMPLETED);
+                PumpUntil(() => hostOutcome.HasValue && clientOutcome.HasValue);
+
+                Assert.That(hostOutcome, Is.EqualTo(CoopProtocol.GAMEPLAY_OUTCOME_COMPLETED));
+                Assert.That(clientOutcome, Is.EqualTo(CoopProtocol.GAMEPLAY_OUTCOME_FAILED));
+                PumpUntil(() => !hostSync.IsActive && !clientSync.IsActive);
+            }
+            finally
+            {
+                hostSync.Dispose();
+                clientSync.Dispose();
+            }
+        }
+
+        /// <summary>Builds a fully-populated carousel state for mirror round-trip assertions.</summary>
+        private static CoopSongSelectState BuildRichCarouselState(int setOnlineId, int beatmapOnlineId)
+        {
+            return new CoopSongSelectState
+            {
+                BeatmapSetOnlineID = setOnlineId,
+                BeatmapOnlineID = beatmapOnlineId,
+                BeatmapSetHash = $"sethash{setOnlineId}",
+                BeatmapMD5Hash = $"md5{beatmapOnlineId}",
+                Title = "Mirrored Map",
+                Artist = "Mirror Artist",
+                Creator = "Mapper X",
+                DifficultyName = "Co-op Insane",
+                StarRating = 6.25,
+                CircleSize = 4f,
+                ApproachRate = 9.5f,
+                OverallDifficulty = 8.75f,
+                DrainRate = 6.5f,
+                BPM = 180.5,
+                Length = 123456.75,
+                RankedStatus = 4,
+                CircleCount = 300,
+                SliderCount = 120,
+                SpinnerCount = 8,
+                Mods = new[]
+                {
+                    new APIMod { Acronym = "HD", Settings = { ["speed"] = 1.5 } },
+                },
+                TitleUnicode = "Mirrored Map (uni)",
+                ArtistUnicode = "Mirror Artist (uni)",
+                HasLocalBackground = true,
+                HasLocalAudio = false,
+                MaxCombo = 999,
+                PreviewTime = 15000,
+                RulesetId = 0,
+            };
+        }
+
+        /// <summary>Builds a deterministic viewport card for mirror fidelity assertions.</summary>
+        private static CoopViewportCard BuildViewportCard(int index)
+        {
+            return new CoopViewportCard
+            {
+                CardIndex = index,
+                ContentTop = index * 96.5,
+                BeatmapSetOnlineId = 555000 + index,
+                BeatmapOnlineId = 666000 + index,
+                Md5Hash = $"card-md5-{index}",
+                Title = $"Card Title {index}",
+                Artist = "Card Artist",
+                Mapper = "Card Mapper",
+                DifficultyName = "Card Diff",
+                StarRating = 5.5 + index * 0.25,
+                CircleSize = 4f,
+                ApproachRate = 9f,
+                OverallDifficulty = 8f,
+                DrainRate = 6f,
+                Bpm = 170.5,
+                LengthSeconds = 120.5 + index,
+                CountCircles = 300 + index,
+                CountSliders = 100,
+                CountSpinners = 2,
+                RankedStatus = 4,
+                LocalGrade = index == 0 ? "S" : string.Empty,
+                TitleUnicode = $"Card Title {index} (uni)",
+                ArtistUnicode = "Card Artist (uni)",
+                HasLocalBackground = true,
+                HasLocalAudio = index % 2 == 0,
+                MaxCombo = -1,
+                PreviewTime = 15000 + index * 1000,
+                RulesetId = 0,
+                ModAdjustedStarRating = 6.75 + index,
+            };
+        }
+
+        /// <summary>Builds an oversized card (long strings) to force viewport chunking on the wire.</summary>
+        private static CoopViewportCard BuildChunkedViewportCard(int index)
+        {
+            var card = BuildViewportCard(index);
+            string padding = new string('x', 64);
+            card.Title = $"Chunked Card {index} {padding}";
+            card.Artist = $"{padding} artist {index}";
+            card.Mapper = $"{padding} mapper {index}";
+            card.DifficultyName = $"{padding} diff {index}";
+            return card;
+        }
+
+        /// <summary>Builds input-state frames that the parser must reject (bad tag / NaN / oversized count).</summary>
+        private static byte[][] BuildMalformedInputStateFrames()
+        {
+            var frames = new List<byte[]>();
+
+            // unknown hasCursor tag value.
+            using (var ms = new MemoryStream())
+            {
+                using var writer = new BinaryWriter(ms);
+                writer.Write(CoopProtocol.MSG_INPUT_STATE);
+                writer.Write((byte)2);
+                writer.Flush();
+                frames.Add(ms.ToArray());
+            }
+
+            // NaN cursor coordinates.
+            using (var ms = new MemoryStream())
+            {
+                using var writer = new BinaryWriter(ms);
+                writer.Write(CoopProtocol.MSG_INPUT_STATE);
+                writer.Write((byte)1);
+                writer.Write(float.NaN);
+                writer.Write(0f);
+                writer.Flush();
+                frames.Add(ms.ToArray());
+            }
+
+            // held-action count above the wire cap.
+            using (var ms = new MemoryStream())
+            {
+                using var writer = new BinaryWriter(ms);
+                writer.Write(CoopProtocol.MSG_INPUT_STATE);
+                writer.Write((byte)0);
+                writer.Write(CoopProtocol.MAX_TRACKED_PRESSED_ACTIONS + 1);
+                writer.Flush();
+                frames.Add(ms.ToArray());
+            }
+
+            return frames.ToArray();
+        }
+
+        /// <summary>Builds a legacy 9-byte menu-cursor frame (no press flag byte).</summary>
+        private static byte[] BuildLegacyMenuCursorFrame(float x, float y)
+        {
+            using var ms = new MemoryStream();
+            using var writer = new BinaryWriter(ms);
+            writer.Write(CoopProtocol.MSG_MENU_CURSOR);
+            writer.Write(x);
+            writer.Write(y);
+            writer.Flush();
+            return ms.ToArray();
         }
 
         /// <summary>
