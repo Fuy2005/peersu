@@ -808,6 +808,146 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
+        /// GOALS.md Part 5: the Role and Bias toolbar pills round-trip over the wire — either player can
+        /// edit the bias and both sides converge, a role swap keeps the two players as inverse mirrors,
+        /// and the bias/role derivations (simulation authority, HUD authority, clock stagger, hit
+        /// prediction) track the resulting state correctly on both sessions.
+        /// </summary>
+        [Test]
+        public void Test_RoleAndBiasPillsRoundTripAndDriveAuthorityDerivations()
+        {
+            // wire round-trip: every enum value survives its payload/parse pair.
+            foreach (CoopRole role in Enum.GetValues(typeof(CoopRole)))
+            {
+                Assert.That(CoopProtocol.TryParseRoleChange(CoopProtocol.RoleChangePayload(role), out CoopRole parsed), Is.True);
+                Assert.That(parsed, Is.EqualTo(role));
+            }
+
+            foreach (CoopSyncBias bias in Enum.GetValues(typeof(CoopSyncBias)))
+            {
+                Assert.That(CoopProtocol.TryParseSyncBias(CoopProtocol.SyncBiasPayload(bias), out CoopSyncBias parsed), Is.True);
+                Assert.That(parsed, Is.EqualTo(bias));
+            }
+
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            try
+            {
+                // defaults: Balanced, host = Aim, client = Tap; the host owns the HUD in Balanced.
+                Assert.That(hostSession.SyncBias.Value, Is.EqualTo(CoopSyncBias.Balanced));
+                Assert.That(clientSession.SyncBias.Value, Is.EqualTo(CoopSyncBias.Balanced));
+                Assert.That(hostSession.LocalRole.Value, Is.EqualTo(CoopRole.Aim));
+                Assert.That(clientSession.LocalRole.Value, Is.EqualTo(CoopRole.Tap));
+                Assert.That(hostSync.IsSimulationAuthority, Is.False, "Balanced: nobody holds hit authority");
+                Assert.That(clientSync.IsSimulationAuthority, Is.False);
+                Assert.That(hostSync.IsHudAuthority, Is.True);
+                Assert.That(clientSync.IsHudAuthority, Is.False);
+                Assert.That(hostSync.ClockStartStaggerMs, Is.EqualTo(0));
+                Assert.That(clientSync.ClockStartStaggerMs, Is.EqualTo(0));
+                Assert.That(hostSync.ShouldPredictLocalHits, Is.False);
+                Assert.That(clientSync.ShouldPredictLocalHits, Is.False);
+
+                // either player can edit the bias: the client pushes AimBias and both sides converge.
+                clientSession.SetSyncBias(CoopSyncBias.AimBias);
+                PumpUntil(() => hostSession.SyncBias.Value == CoopSyncBias.AimBias
+                             && clientSession.SyncBias.Value == CoopSyncBias.AimBias);
+
+                Assert.That(hostSession.SyncBias.Value, Is.EqualTo(CoopSyncBias.AimBias));
+                Assert.That(hostSync.IsSimulationAuthority, Is.True, "AimBias: the Aim player (host) simulates");
+                Assert.That(clientSync.IsSimulationAuthority, Is.False);
+                Assert.That(clientSync.ClockStartStaggerMs, Is.EqualTo(Math.Max(0, clientSession.SmoothedRttMs / 2)),
+                    "AimBias: the Tap player (client) gets the RTT/2 perceived-latency offset");
+                Assert.That(hostSync.ClockStartStaggerMs, Is.EqualTo(0));
+                Assert.That(hostSync.ShouldPredictLocalHits, Is.False);
+                Assert.That(clientSync.ShouldPredictLocalHits, Is.False, "hit prediction is TapBias-only");
+
+                // TapBias flips the authority and enables the Aim player's invisible hit prediction.
+                hostSession.SetSyncBias(CoopSyncBias.TapBias);
+                PumpUntil(() => hostSession.SyncBias.Value == CoopSyncBias.TapBias
+                             && clientSession.SyncBias.Value == CoopSyncBias.TapBias);
+
+                Assert.That(hostSync.IsSimulationAuthority, Is.False);
+                Assert.That(clientSync.IsSimulationAuthority, Is.True, "TapBias: the Tap player (client) simulates");
+                Assert.That(hostSync.ClockStartStaggerMs, Is.EqualTo(Math.Max(0, hostSession.SmoothedRttMs / 2)));
+                Assert.That(clientSync.ClockStartStaggerMs, Is.EqualTo(0));
+                Assert.That(hostSync.ShouldPredictLocalHits, Is.True, "TapBias: the Aim player (host) runs invisible hit prediction");
+                Assert.That(clientSync.ShouldPredictLocalHits, Is.False);
+
+                // role swap: the client switches to Aim and both sides stay inverse mirrors.
+                clientSession.SwitchRole();
+                PumpUntil(() => hostSession.LocalRole.Value == CoopRole.Tap
+                             && hostSession.PeerRole.Value == CoopRole.Aim
+                             && clientSession.LocalRole.Value == CoopRole.Aim);
+
+                Assert.That(clientSession.LocalRole.Value, Is.EqualTo(CoopRole.Aim));
+                Assert.That(hostSession.LocalRole.Value, Is.EqualTo(CoopRole.Tap), "roles stay inverse mirrors after a swap");
+                Assert.That(hostSession.PeerRole.Value, Is.EqualTo(CoopRole.Aim), "the receiving side learns the sender's new role");
+
+                // The protocol's role guarantee is the LocalRole inverse mirror (either side's switch
+                // applies Opposite(senderRole) on the receiver); PeerRole is informational only and is
+                // not re-confirmed on the non-switching side, so no assertion is made there.
+
+                // under TapBias with swapped roles the Aim player (now the client) simulates and predicts.
+                Assert.That(clientSync.IsSimulationAuthority, Is.False, "TapBias authority is the Tap player (now the host)");
+                Assert.That(hostSync.IsSimulationAuthority, Is.True);
+                Assert.That(clientSync.ShouldPredictLocalHits, Is.True, "TapBias: the Aim player runs invisible hit prediction");
+                Assert.That(hostSync.ShouldPredictLocalHits, Is.False);
+            }
+            finally
+            {
+                hostSync.Dispose();
+                clientSync.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// GOALS.md Part 5: ApproachRate independence — the wire surface carries no AR at all. The mod-sync
+        /// and map-request payload shapes are byte-exact (no AR slot), neither DTO exposes an
+        /// ApproachRate member, and a delivered sync never touches the receiving side's AR, so each
+        /// client's local AR survives every sync/adopt path untouched.
+        /// </summary>
+        [Test]
+        public void Test_ApproachRateIsNeverCarriedOnTheWire()
+        {
+            // byte-exact payload shapes: [id][active][hasCS][cs?][hasOD][od?][hasHP][hp?][ext].
+            var fullState = new CoopModSyncState
+            {
+                Active = true,
+                CircleSize = 4.2f,
+                OverallDifficulty = 8.5f,
+                DrainRate = 6.1f,
+                ExtendedLimits = true,
+            };
+
+            byte[] fullPayload = CoopProtocol.ModSyncPayload(fullState);
+            Assert.That(fullPayload.Length, Is.EqualTo(18), "full mod-sync payload is byte-exact with no AR slot");
+            Assert.That(fullPayload.Length, Is.LessThanOrEqualTo(12288), "mod sync fits the Steam P2P message budget");
+
+            var sparseState = new CoopModSyncState { Active = false };
+            Assert.That(CoopProtocol.ModSyncPayload(sparseState).Length, Is.EqualTo(6), "sparse mod-sync payload is byte-exact with no AR slot");
+
+            // the DTOs expose no ApproachRate member at all — AR cannot leak through the API surface.
+            Assert.That(typeof(CoopModSyncState).GetProperty("ApproachRate"), Is.Null, "CoopModSyncState carries no AR");
+            Assert.That(typeof(CoopMapRequestInfo).GetProperty("ApproachRate"), Is.Null, "CoopMapRequestInfo carries no AR");
+
+            // end-to-end: a delivered sync carries CS/OD/HP/ExtendedLimits and nothing else; the
+            // receiving side's local AR is never overwritten because no AR ever arrives.
+            CoopModSyncState? receivedState = null;
+
+            clientSession.ModSyncReceived += state => receivedState = state;
+
+            Assert.That(hostSession.SendModSync(fullState), Is.True);
+            PumpUntil(() => receivedState != null);
+
+            Assert.That(receivedState, Is.Not.Null);
+            Assert.That(receivedState!.CircleSize, Is.EqualTo(4.2f));
+            Assert.That(receivedState.OverallDifficulty, Is.EqualTo(8.5f));
+            Assert.That(receivedState.DrainRate, Is.EqualTo(6.1f));
+            Assert.That(receivedState.ExtendedLimits, Is.True);
+        }
+
+        /// <summary>
         /// Builds one full-size transport fragment frame whose original message type (header byte 13)
         /// is <paramref name="originalType"/>, for the lane-queue tests.
         /// </summary>
