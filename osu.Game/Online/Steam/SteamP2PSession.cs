@@ -168,6 +168,28 @@ namespace osu.Game.Online.Steam
         /// <summary>Raised on the update thread when this side sends a map request (GOALS.md Part 2); the sender's toast shows "sent".</summary>
         public event Action MapRequestSent;
 
+        /// <summary>
+        /// Raised on the update thread when this side's outgoing map request goes unanswered for
+        /// <see cref="MapRequestTimeoutMs"/> (bugfix: a peer that never saw / ignored the prompt would
+        /// otherwise keep the single-active-request lock stuck forever, silently swallowing every later
+        /// start attempt). The lock and round authority are cleared before the event fires.
+        /// </summary>
+        public event Action MapRequestExpired;
+
+        /// <summary>
+        /// An outgoing map request expires (releasing the single-active-request lock and firing
+        /// <see cref="MapRequestExpired"/>) when the peer has not answered within this window. Settable
+        /// so the headless loopback tests can verify the release without waiting the full window.
+        /// </summary>
+        public int MapRequestTimeoutMs { get; set; } = 20000;
+
+        /// <summary>
+        /// Bumped every time an outgoing map request is sent; pending expiry watchdogs carry the
+        /// generation they were scheduled under and no-op once it changes (a newer request supersedes
+        /// them). See <see cref="expireMapRequestIfUnanswered"/>.
+        /// </summary>
+        private int mapRequestGeneration;
+
         /// <summary>Raised on the update thread when this side answers a received map request (GOALS.md Part 2); carries the accept flag so the recipient side can apply the requester's mods on accept.</summary>
         public event Action<bool> MapRequestResponded;
 
@@ -927,7 +949,30 @@ namespace osu.Game.Online.Steam
             mapRequestStartAuthority = true;
             SendMessage(CoopProtocol.MapRequestPayload(info), SendType.Reliable);
             MapRequestSent?.Invoke();
+
+            // bugfix: arm the unanswered-request watchdog. Without it, a peer that never answers (or
+            // never sees the prompt) leaves the single-active-request lock stuck forever, and every
+            // later start attempt is silently swallowed by the lock check in SendMapRequest.
+            int generation = ++mapRequestGeneration;
+            ScheduleDelayed(() => expireMapRequestIfUnanswered(generation), MapRequestTimeoutMs);
             return true;
+        }
+
+        /// <summary>
+        /// Bugfix watchdog: frees the single-active-request lock when an outgoing map request went
+        /// unanswered for <see cref="MapRequestTimeoutMs"/>. No-ops when the request was already
+        /// answered / cancelled, a newer request superseded this generation, or the session dropped.
+        /// </summary>
+        private void expireMapRequestIfUnanswered(int generation)
+        {
+            if (disposed || generation != mapRequestGeneration || !mapRequestActive || !IsCoopSessionActive)
+                return;
+
+            mapRequestActive = false;
+            mapRequestStartAuthority = false;
+
+            Logger.Log($"Peersu!: outgoing map request expired — no answer within {MapRequestTimeoutMs} ms; request lock freed.", LoggingTarget.Network);
+            MapRequestExpired?.Invoke();
         }
 
         /// <summary>
@@ -1350,6 +1395,12 @@ namespace osu.Game.Online.Steam
                 {
                     mapRequestActive = true;
                     MapRequestReceived?.Invoke(incomingMapRequest);
+                }
+                else
+                {
+                    // bugfix: surface the drop instead of swallowing it silently — the peer is left
+                    // waiting on an answer that will never come.
+                    Logger.Log($"Peersu!: ignoring incoming map request — this side already holds a request in flight.", LoggingTarget.Network);
                 }
 
                 return;

@@ -622,15 +622,16 @@ namespace osu.Game.Online.Steam
 
         /// <summary>
         /// Broadcasts a break-skip so both peers seek to the same target beatmap time in lockstep. Sent
-        /// no-nagle for minimal latency. Returns false when disposed, the session is not connected, or
-        /// the target is invalid.
+        /// reliably — a dropped skip would desync the whole round (the peer would never seek), so the
+        /// one-way latency saving of no-nagle is not worth it for this rare, high-impact control.
+        /// Returns false when disposed, the session is not connected, or the target is invalid.
         /// </summary>
         public bool BroadcastBreakSkip(double targetSongTimeMs)
         {
             if (disposed || !session.IsCoopSessionActive || double.IsNaN(targetSongTimeMs) || double.IsInfinity(targetSongTimeMs) || targetSongTimeMs < 0)
                 return false;
 
-            return session.SendMessage(CoopProtocol.BreakSkipPayload(targetSongTimeMs), SendType.NoNagle);
+            return session.SendMessage(CoopProtocol.BreakSkipPayload(targetSongTimeMs), SendType.Reliable);
         }
 
         /// <summary>

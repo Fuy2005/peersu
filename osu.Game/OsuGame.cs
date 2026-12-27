@@ -695,6 +695,21 @@ namespace osu.Game
                 Logger.Log($"Peersu!: map request accepted but {ScreenStack.CurrentScreen?.GetType().Name ?? "no screen"} is current — deferred start dropped.", level: LogLevel.Important);
         }
 
+        /// <summary>
+        /// Peersu! bugfix: our Free-mode map request went unanswered for the expiry window (the peer
+        /// never saw it or never responded). The session already freed the request lock; surface a
+        /// notice so the player knows they can ask again.
+        /// </summary>
+        private void onPeersuMapRequestExpired()
+        {
+            peersuPendingMapRequest = null;
+
+            Notifications.Post(new SimpleNotification
+            {
+                Text = "Your map request to the other player expired — they never responded. You can ask again.",
+            });
+        }
+
         public void CopyToClipboard(string value) => waitForReady(() => onScreenDisplay, _ =>
         {
             Dependencies.Get<Clipboard>().SetText(value);
@@ -1393,6 +1408,7 @@ namespace osu.Game
             PeersuSession.MapRequestReceived += onPeersuMapRequestReceived;
             PeersuSession.MapRequestResponded += onPeersuMapRequestResponded;
             PeersuSession.MapRequestAccepted += onPeersuMapRequestAccepted;
+            PeersuSession.MapRequestExpired += onPeersuMapRequestExpired;
             PeersuSession.MapRequestCancelled += () => peersuPendingMapRequest = null;
             PeersuSession.MapRequestDenied += () => peersuPendingMapRequest = null;
 

@@ -26,6 +26,14 @@ namespace osu.Game.Graphics.Backgrounds
         private void load(LargeTextureStore textures)
         {
             var background = Beatmap?.GetBackground();
+
+            // Peersu! bugfix: a remote preview's square CDN cover crop-filled into a widescreen
+            // over-zooms heavily horizontally (the "background over-zoomed for the mirrored player"
+            // report). Skip it in favour of the neutral fallback — the correctly-framed relayed
+            // thumbnail takes priority and triggers a background reload once it arrives.
+            if (background != null && Beatmap is RemoteCoopWorkingBeatmap remoteCoop && remoteCoop.LastBackgroundIsCdnCover)
+                background = null;
+
             Sprite.Texture = background ?? textures.Get(fallbackTextureName);
 
             // Peersu!: relayed thumbnails and remote covers carry arbitrary aspect ratios, but must frame

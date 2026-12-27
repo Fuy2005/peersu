@@ -117,7 +117,14 @@ namespace osu.Game.Screens.Select
             // mirroring a host. Host-driven starts (host start packet, auto-start on entering,
             // post-import resolution) set `peersuStartBypassInputLock` for the duration of their call.
             if (peersuSession?.IsClientInputLocked == true && !peersuStartBypassInputLock)
+            {
+                // bugfix: tell the player why nothing happened instead of swallowing the attempt silently.
+                notifications?.Post(new SimpleNotification
+                {
+                    Text = @"You're mirroring the host's song selection — switch to Free mode (or wait for the host) to start a map yourself.",
+                });
                 return;
+            }
 
             if (playerLoader != null) return;
 
@@ -130,7 +137,18 @@ namespace osu.Game.Screens.Select
                 && peersuSession.PeerSongSelectMode.Value == CoopSongSelectMode.Free
                 && !peersuStartBypassInputLock)
             {
-                sendPeersuMapRequest();
+                // bugfix: surface a refused request (one is already pending with the peer) instead of
+                // swallowing the start attempt with no feedback at all.
+                if (!sendPeersuMapRequest())
+                {
+                    Logger.Log(@"Peersu!: map request refused — another request is already pending with the peer.", level: LogLevel.Important);
+
+                    notifications?.Post(new SimpleNotification
+                    {
+                        Text = @"Can't ask your peer to join yet — you already have a map request pending with them.",
+                    });
+                }
+
                 return;
             }
 
@@ -541,21 +559,22 @@ namespace osu.Game.Screens.Select
         }
 
         // Peersu! (GOALS.md Part 2): builds the Free-mode map request from the current selection + mods and
-        // sends it to the peer. Best-effort — when the single-active-request lock refuses it (one already
-        // pending) the caller still defers the start rather than launching a solo round.
-        private void sendPeersuMapRequest()
+        // sends it to the peer. Returns false when the request could not go out (no selection, not
+        // connected, or the single-active-request lock refused it) so the caller can tell the player
+        // instead of swallowing the start attempt silently.
+        private bool sendPeersuMapRequest()
         {
             var beatmap = Beatmap.Value?.BeatmapInfo;
 
             if (beatmap == null)
-                return;
+                return false;
 
             // GOALS.md Part 4: carry the requester's Difficulty Adjust parameters (CS/OD/HP/ExtendedLimits)
             // so the recipient adopts the exact same values on accept. AR is intentionally left out —
             // it stays client-local.
             var da = Mods.Value.OfType<ModDifficultyAdjust>().FirstOrDefault();
 
-            peersuSession.SendMapRequest(new CoopMapRequestInfo
+            return peersuSession.SendMapRequest(new CoopMapRequestInfo
             {
                 BeatmapId = beatmap.OnlineID,
                 SetOrderId = beatmap.BeatmapSet?.OnlineID ?? 0,
@@ -641,7 +660,15 @@ namespace osu.Game.Screens.Select
             // entered (the client was already sitting on song select when the relay handshake finished)
             // — route a connected non-host into mirror mode the same way.
             if (peersuSession != null)
+            {
                 peersuSession.State.ValueChanged += onPeersuSessionStateChanged;
+
+                // bugfix: flipping the song-select mode (locally via the pill, or by the peer's 0x1C
+                // message) used to leave the carousel in its old drive state — it only re-evaluated on
+                // session-state changes. Refresh the carousel role on either side's mode change too.
+                peersuSession.LocalSongSelectMode.ValueChanged += onPeersuSongSelectModeChanged;
+                peersuSession.PeerSongSelectMode.ValueChanged += onPeersuSongSelectModeChanged;
+            }
 
             // Peersu! (Run 5 Part 2): if the host cancels the round while this client is still
             // downloading/importing the .osz, clear the pending auto-launch so the completed import
@@ -697,7 +724,13 @@ namespace osu.Game.Screens.Select
             }
 
             if (peersuSession != null)
+            {
                 peersuSession.State.ValueChanged -= onPeersuSessionStateChanged;
+
+                // Peersu! bugfix: tear down the song-select mode-change subscriptions armed in OnEntering.
+                peersuSession.LocalSongSelectMode.ValueChanged -= onPeersuSongSelectModeChanged;
+                peersuSession.PeerSongSelectMode.ValueChanged -= onPeersuSongSelectModeChanged;
+            }
 
             if (peersuGameplaySync != null)
                 peersuGameplaySync.LoadCancelReceived -= onPeersuLoadCancelReceived;
@@ -844,6 +877,19 @@ namespace osu.Game.Screens.Select
                 return;
 
             reevaluatePeersuCarouselRole();
+        }
+
+        /// <summary>
+        /// Peersu! bugfix: the song-select mode changed on either side (local pill toggle, or the peer's
+        /// 0x1C mode message) — re-evaluate the carousel's drive role so it refreshes into its new
+        /// mirrored/streaming state immediately instead of keeping the stale one.
+        /// </summary>
+        private void onPeersuSongSelectModeChanged(ValueChangedEvent<CoopSongSelectMode> mode)
+        {
+            if (!IsLoaded)
+                return;
+
+            Schedule(reevaluatePeersuCarouselRole);
         }
 
         #endregion

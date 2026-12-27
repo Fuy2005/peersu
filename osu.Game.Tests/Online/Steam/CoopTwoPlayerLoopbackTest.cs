@@ -268,6 +268,70 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
+        /// Bugfix regression (free-mode start silently swallowed): a map request the peer never answers
+        /// must expire after the timeout window and release the single-active-request lock, so the
+        /// requester can ask again instead of every later start attempt being refused forever. An
+        /// answered request must NOT fire the expiry.
+        /// </summary>
+        [Test]
+        public void Test_MapRequestExpiryReleasesLockWhenPeerNeverResponds()
+        {
+            var request = new CoopMapRequestInfo
+            {
+                BeatmapId = 77,
+                SetOrderId = 777,
+                Title = "Unanswered Map",
+            };
+
+            // shrink the expiry window so the test verifies the release without waiting the full window
+            hostSession.MapRequestTimeoutMs = 200;
+
+            bool expiredNotified = false;
+            hostSession.MapRequestExpired += () => expiredNotified = true;
+
+            Assert.That(hostSession.SendMapRequest(request), Is.True);
+            Assert.That(hostSession.MapRequestActive, Is.True);
+
+            // the peer never responds — the watchdog must release the lock and notify the requester
+            Pump(600);
+
+            Assert.That(expiredNotified, Is.True, "unanswered request must fire MapRequestExpired");
+            Assert.That(hostSession.MapRequestActive, Is.False, "expiry must release the single-active-request lock");
+            Assert.That(clientSession.MapRequestActive, Is.True, "the peer received the request and holds its lock while undecided");
+
+            // with the lock released the requester can ask again
+            Assert.That(hostSession.SendMapRequest(request), Is.True, "expiry must unblock a follow-up request");
+
+            // an answered request must not fire the expiry (cancel clears the lock immediately)
+            expiredNotified = false;
+            hostSession.CancelMapRequest();
+            Pump(600);
+
+            Assert.That(expiredNotified, Is.False, "a cancelled/answered request must not fire MapRequestExpired");
+        }
+
+        /// <summary>
+        /// Bugfix regression (break skip not mirrored): the driver's break skip rides the reliable
+        /// channel and round-trips to the follower verbatim, so the follower can seek its clock to the
+        /// skip target instead of drifting through the skipped break.
+        /// </summary>
+        [Test]
+        public void Test_BreakSkipRoundTripsToTheFollower()
+        {
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            double? receivedTargetMs = null;
+            clientSync.BreakSkipReceived += target => receivedTargetMs = target;
+
+            Assert.That(hostSync.BroadcastBreakSkip(12345.5), Is.True);
+
+            PumpUntil(() => receivedTargetMs != null);
+
+            Assert.That(receivedTargetMs, Is.EqualTo(12345.5), "break-skip target must round-trip verbatim");
+        }
+
+        /// <summary>
         /// GOALS.md Part 2: a non-host requester gains gameplay-start authority while its Free-mode map
         /// request is live (so it can announce the round once the peer accepts); deny and cancel drop it
         /// again. The responder side observes <see cref="SteamP2PSession.MapRequestResponded"/> for its

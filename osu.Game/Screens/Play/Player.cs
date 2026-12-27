@@ -829,9 +829,11 @@ namespace osu.Game.Screens.Play
         /// skip key (<see cref="GlobalAction.SkipCutscene"/> — Space / mouse button 5) skips the break.
         /// </summary>
         /// <remarks>
-        /// In a co-op session the host broadcasts the shared post-break target (MSG_BREAK_SKIP) before
-        /// seeking its own clock so both players land on the exact same time; the co-op client never
-        /// seeks locally — it waits for the host's broadcast (see <see cref="onPeersuBreakSkipReceived"/>).
+        /// In a co-op session whichever player presses the skip broadcasts the shared post-break target
+        /// (MSG_BREAK_SKIP, reliably) before seeking its own clock, so both players land on the exact
+        /// same time regardless of who pressed. The receiver's handler ignores stale broadcasts (its
+        /// clock already reached the target), so simultaneous presses converge instead of double-seeking
+        /// (see <see cref="onPeersuBreakSkipReceived"/>).
         /// </remarks>
         public bool OnPressed(KeyBindingPressEvent<GlobalAction> e)
         {
@@ -843,14 +845,12 @@ namespace osu.Game.Screens.Play
             if (currentPeriod == null)
                 return false;
 
-            // Co-op client: never seek locally — the host's MSG_BREAK_SKIP broadcast is the single
-            // source of truth for the shared break-skip target.
-            if (peersuGameplaySync != null && peersuGameplaySync.IsCoopSessionActive && !peersuGameplaySync.IsHost)
-                return true;
-
             double targetSongTimeMs = currentPeriod.Value.End;
 
-            // Host: broadcast before seeking so the peer's clock lands on the same target time.
+            // Broadcast before seeking so the peer's clock lands on the same target time. Both sides
+            // compute the identical target from their synced break periods, so this is safe (and
+            // required) from either role — a client-only swallow left the pressing player stuck in
+            // the break until the host happened to press too.
             peersuGameplaySync?.BroadcastBreakSkip(targetSongTimeMs);
 
             Seek(targetSongTimeMs);

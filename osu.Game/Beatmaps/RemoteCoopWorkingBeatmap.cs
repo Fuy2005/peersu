@@ -72,6 +72,16 @@ namespace osu.Game.Beatmaps
         public string Md5Hash => md5Hash;
 
         /// <summary>
+        /// Set by <see cref="GetBackground"/> when the texture it returned is the square osu! CDN cover
+        /// rather than the host's relayed background file. A square cover crop-filled into a widescreen
+        /// over-zooms heavily horizontally, so consumers (e.g.
+        /// <see cref="Graphics.Backgrounds.BeatmapBackground"/>) should skip it and use a neutral
+        /// fallback instead — the correctly-framed relayed thumbnail takes priority and triggers a
+        /// background reload once it arrives.
+        /// </summary>
+        public bool LastBackgroundIsCdnCover { get; private set; }
+
+        /// <summary>
         /// Updates the md5 this preview resolves relay assets against. Difficulty switches within the same
         /// set reuse the set-level preview instance while the beatmap md5 changes.
         /// </summary>
@@ -170,7 +180,10 @@ namespace osu.Game.Beatmaps
                 var thumbnail = relay.GetCachedThumbnail(md5Hash);
 
                 if (thumbnail != null)
+                {
+                    LastBackgroundIsCdnCover = false;
                     return thumbnail;
+                }
 
                 // ask the host for one (no-op when already cached, in-flight, or not a client).
                 relay.RequestThumbnail(md5Hash);
@@ -185,10 +198,16 @@ namespace osu.Game.Beatmaps
                     var texture = tryLoadCdnCover(variant);
 
                     if (texture != null)
+                    {
+                        // flag the square cover so full-screen consumers can skip it (over-zoom) —
+                        // see LastBackgroundIsCdnCover.
+                        LastBackgroundIsCdnCover = true;
                         return texture;
+                    }
                 }
             }
 
+            LastBackgroundIsCdnCover = false;
             return null;
         }
 

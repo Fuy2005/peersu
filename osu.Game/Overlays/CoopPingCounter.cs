@@ -150,6 +150,25 @@ namespace osu.Game.Overlays
 
             showPingCounter.BindValueChanged(_ => updateVisibility());
             showFpsDisplay.BindValueChanged(_ => updateDocking());
+
+            // bugfix: the pill used to appear only after toggling the setting off/on while already
+            // connected — watch the session state so connecting with the setting already on shows it
+            // immediately (and dropping the connection hides it again).
+            if (session != null)
+                session.State.ValueChanged += onSessionStateChanged;
+
+            // the session may already be connected at load time — evaluate the initial visibility now.
+            updateVisibility();
+        }
+
+        private void onSessionStateChanged(ValueChangedEvent<SteamSessionState> state) => Schedule(updateVisibility);
+
+        protected override void Dispose(bool isDisposing)
+        {
+            if (session != null)
+                session.State.ValueChanged -= onSessionStateChanged;
+
+            base.Dispose(isDisposing);
         }
 
         protected override void PopIn() => this.FadeIn(100);
