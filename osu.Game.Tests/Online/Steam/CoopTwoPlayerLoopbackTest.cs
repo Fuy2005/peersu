@@ -688,6 +688,126 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
+        /// GOALS.md Part 4: the Difficulty Adjust sync message round-trips over the wire — CS / OD / HP /
+        /// ExtendedLimits parse back identically, nullable floats survive their absent variants, and AR
+        /// is never carried (client-local by design).
+        /// </summary>
+        [Test]
+        public void Test_ModSyncRoundTripCarriesDaParameters()
+        {
+            CoopModSyncState? receivedState = null;
+
+            clientSession.ModSyncReceived += state => receivedState = state;
+
+            var state = new CoopModSyncState
+            {
+                Active = true,
+                CircleSize = 4.2f,
+                OverallDifficulty = 8.5f,
+                DrainRate = 6.1f,
+                ExtendedLimits = true,
+            };
+
+            Assert.That(hostSession.SendModSync(state), Is.True);
+            PumpUntil(() => receivedState != null);
+
+            Assert.That(receivedState, Is.Not.Null, "host → client mod sync delivery failed");
+            Assert.That(receivedState!.Active, Is.True);
+            Assert.That(receivedState.CircleSize, Is.EqualTo(state.CircleSize));
+            Assert.That(receivedState.OverallDifficulty, Is.EqualTo(state.OverallDifficulty));
+            Assert.That(receivedState.DrainRate, Is.EqualTo(state.DrainRate));
+            Assert.That(receivedState.ExtendedLimits, Is.True);
+
+            // nullable floats: absent CS / OD / HP parse back as null without breaking the message.
+            receivedState = null;
+
+            var sparseState = new CoopModSyncState
+            {
+                Active = false,
+                CircleSize = null,
+                OverallDifficulty = null,
+                DrainRate = null,
+                ExtendedLimits = false,
+            };
+
+            Assert.That(hostSession.SendModSync(sparseState), Is.True);
+            PumpUntil(() => receivedState != null);
+
+            Assert.That(receivedState, Is.Not.Null);
+            Assert.That(receivedState!.Active, Is.False);
+            Assert.That(receivedState.CircleSize, Is.Null);
+            Assert.That(receivedState.OverallDifficulty, Is.Null);
+            Assert.That(receivedState.DrainRate, Is.Null);
+            Assert.That(receivedState.ExtendedLimits, Is.False);
+        }
+
+        /// <summary>
+        /// GOALS.md Part 4: the Free-mode map request carries the requester's DA parameters (CS / OD / HP /
+        /// ExtendedLimits — never AR) and they parse back identically; legacy payloads without the DA
+        /// tail still parse successfully with default (inactive) DA values.
+        /// </summary>
+        [Test]
+        public void Test_MapRequestCarriesDaParametersAndToleratesLegacyPayloads()
+        {
+            var request = new CoopMapRequestInfo
+            {
+                BeatmapId = 424242,
+                SetOrderId = 242424,
+                DurationMs = 99000,
+                StarRating = 4.8f,
+                ModTypes = { "DA" },
+                Title = "DA Map",
+                Artist = "DA Artist",
+                DifficultyName = "Extra",
+                DaActive = true,
+                DaCircleSize = 3.7f,
+                DaOverallDifficulty = 9.3f,
+                DaDrainRate = 5.5f,
+                DaExtendedLimits = true,
+            };
+
+            CoopMapRequestInfo? receivedInfo = null;
+
+            clientSession.MapRequestReceived += info => receivedInfo = info;
+
+            Assert.That(hostSession.SendMapRequest(request), Is.True);
+            PumpUntil(() => receivedInfo != null);
+
+            Assert.That(receivedInfo, Is.Not.Null, "host → client map request delivery failed");
+            Assert.That(receivedInfo!.DaActive, Is.True);
+            Assert.That(receivedInfo.DaCircleSize, Is.EqualTo(request.DaCircleSize));
+            Assert.That(receivedInfo.DaOverallDifficulty, Is.EqualTo(request.DaOverallDifficulty));
+            Assert.That(receivedInfo.DaDrainRate, Is.EqualTo(request.DaDrainRate));
+            Assert.That(receivedInfo.DaExtendedLimits, Is.True);
+
+            // legacy payload (built without the DA tail) still parses with default DA values.
+            using (var ms = new System.IO.MemoryStream())
+            using (var w = new System.IO.BinaryWriter(ms))
+            {
+                w.Write(CoopProtocol.MSG_MAP_REQUEST);
+                w.Write(request.BeatmapId);
+                w.Write(request.SetOrderId);
+                w.Write(request.DurationMs);
+                w.Write(request.StarRating);
+                w.Write((byte)request.ModTypes.Count);
+                foreach (var mod in request.ModTypes)
+                    w.Write(mod);
+                w.Write(request.Title);
+                w.Write(request.Artist);
+                w.Write(request.DifficultyName);
+                w.Flush();
+
+                Assert.That(CoopProtocol.TryParseMapRequest(ms.ToArray(), out CoopMapRequestInfo legacy), Is.True);
+                Assert.That(legacy, Is.Not.Null);
+                Assert.That(legacy!.DaActive, Is.False, "legacy payload defaults to no DA");
+                Assert.That(legacy.DaCircleSize, Is.Null);
+                Assert.That(legacy.DaOverallDifficulty, Is.Null);
+                Assert.That(legacy.DaDrainRate, Is.Null);
+                Assert.That(legacy.DaExtendedLimits, Is.False);
+            }
+        }
+
+        /// <summary>
         /// Builds one full-size transport fragment frame whose original message type (header byte 13)
         /// is <paramref name="originalType"/>, for the lane-queue tests.
         /// </summary>

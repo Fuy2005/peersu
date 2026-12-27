@@ -489,15 +489,18 @@ namespace osu.Game.Screens.Select
         /// map request. The recipient's personal selection is backed up first and restored on gameplay
         /// exit (see <see cref="revertMods"/>); unknown acronyms are skipped and incompatible combinations
         /// are trimmed so gameplay never starts with a set the ruleset would reject.
+        /// Peersu! (GOALS.md Part 4): when the request carries Difficulty Adjust parameters, the adopted
+        /// DA mod gets the requester's exact CS / OD / HP / ExtendedLimits. AR is never adopted — the
+        /// recipient keeps their own local approach rate.
         /// </summary>
-        public void ApplyPeersuRequestedMods(IReadOnlyList<string> modAcronyms)
+        public void ApplyPeersuRequestedMods(CoopMapRequestInfo info)
         {
             peersuPersonalModsBackup ??= Mods.Value.ToArray();
 
             var ruleset = Ruleset.Value.CreateInstance();
             var mods = new List<Mod>();
 
-            foreach (var acronym in modAcronyms)
+            foreach (var acronym in info.ModTypes ?? new List<string>())
             {
                 var mod = ruleset.CreateModFromAcronym(acronym);
 
@@ -510,6 +513,28 @@ namespace osu.Game.Screens.Select
                     candidate = candidate.Except(incompatible).ToArray();
 
                 mods = candidate.ToList();
+            }
+
+            // GOALS.md Part 4: apply the requester's DA parameters to the adopted DA mod (if any).
+            if (info.DaActive)
+            {
+                var da = mods.OfType<ModDifficultyAdjust>().FirstOrDefault();
+
+                if (da != null)
+                {
+                    // Extended limits first — they widen the bindables' ranges, so values applied
+                    // afterwards are not clamped back.
+                    da.ExtendedLimits.Value = info.DaExtendedLimits;
+
+                    if (info.DaCircleSize != null && da.CircleSize != null)
+                        da.CircleSize.Value = info.DaCircleSize.Value;
+
+                    if (info.DaOverallDifficulty != null)
+                        da.OverallDifficulty.Value = info.DaOverallDifficulty.Value;
+
+                    if (info.DaDrainRate != null)
+                        da.DrainRate.Value = info.DaDrainRate.Value;
+                }
             }
 
             Mods.Value = mods;
@@ -525,6 +550,11 @@ namespace osu.Game.Screens.Select
             if (beatmap == null)
                 return;
 
+            // GOALS.md Part 4: carry the requester's Difficulty Adjust parameters (CS/OD/HP/ExtendedLimits)
+            // so the recipient adopts the exact same values on accept. AR is intentionally left out —
+            // it stays client-local.
+            var da = Mods.Value.OfType<ModDifficultyAdjust>().FirstOrDefault();
+
             peersuSession.SendMapRequest(new CoopMapRequestInfo
             {
                 BeatmapId = beatmap.OnlineID,
@@ -535,6 +565,11 @@ namespace osu.Game.Screens.Select
                 Title = beatmap.Metadata?.Title ?? string.Empty,
                 Artist = beatmap.Metadata?.Artist ?? string.Empty,
                 DifficultyName = beatmap.DifficultyName ?? string.Empty,
+                DaActive = da != null,
+                DaCircleSize = da?.CircleSize?.Value,
+                DaOverallDifficulty = da?.OverallDifficulty?.Value,
+                DaDrainRate = da?.DrainRate?.Value,
+                DaExtendedLimits = da?.ExtendedLimits.Value ?? false,
             });
         }
 

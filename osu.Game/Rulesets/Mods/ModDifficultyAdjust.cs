@@ -58,6 +58,23 @@ namespace osu.Game.Rulesets.Mods
         [SettingSource("Extended Limits", "Adjust difficulty beyond sane limits.")]
         public BindableBool ExtendedLimits { get; } = new BindableBool();
 
+        /// <summary>
+        /// Peersu! (GOALS.md Part 4): the Circle Size override, exposed as a virtual accessor so peersu!
+        /// code outside the ruleset assemblies (osu.Game has no compile-time reference to
+        /// osu.Game.Rulesets.Osu) can reach it without depending on a concrete mod type. Rulesets
+        /// without a CS override return null. Not a <c>SettingSource</c> property — the concrete
+        /// override carries the setting attribute.
+        /// </summary>
+        public virtual DifficultyBindable? CircleSize => null;
+
+        /// <summary>
+        /// Peersu! (GOALS.md Part 4): the Approach Rate override, exposed as a virtual accessor for the
+        /// same reason as <see cref="CircleSize"/>. AR is the one DA setting that stays client-local in
+        /// co-op (each player keeps their own AR), so peersu! code reads it locally only — it is never
+        /// synced over the wire. Rulesets without an AR override return null.
+        /// </summary>
+        public virtual DifficultyBindable? ApproachRate => null;
+
         protected ModDifficultyAdjust()
         {
             foreach (var (_, property) in this.GetOrderedSettingsSourceProperties())

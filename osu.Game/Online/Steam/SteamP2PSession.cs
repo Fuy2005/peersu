@@ -172,6 +172,13 @@ namespace osu.Game.Online.Steam
         public event Action<bool> MapRequestResponded;
 
         /// <summary>
+        /// Raised on the update thread when the peer syncs its Difficulty Adjust parameters (GOALS.md
+        /// Part 4): CS / OD / HP / ExtendedLimits. The mirroring side applies them to its local DA mod
+        /// (reverting local edits); ApproachRate is never carried and stays client-local.
+        /// </summary>
+        public event Action<CoopModSyncState> ModSyncReceived;
+
+        /// <summary>
         /// Smoothed round-trip time to the peer in milliseconds (EMA of ping/pong probes), 0 until
         /// the first probe completes. Drives the RTT / 2 gameplay-clock stagger for the authoritative
         /// player in AimBias / TapBias.
@@ -953,6 +960,20 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
+        /// Sends this side's Difficulty Adjust parameters to the peer (GOALS.md Part 4): CS / OD / HP /
+        /// ExtendedLimits, debounced by the caller (OsuGameBase) while the driver tweaks sliders. AR is
+        /// intentionally not carried — it stays client-local. Returns false when not connected or disposed.
+        /// </summary>
+        public bool SendModSync(CoopModSyncState state)
+        {
+            if (disposed || !IsCoopSessionActive || state == null)
+                return false;
+
+            SendMessage(CoopProtocol.ModSyncPayload(state), SendType.Reliable);
+            return true;
+        }
+
+        /// <summary>
         /// Resets both song-select modes to <see cref="CoopSongSelectMode.Free"/> without sending anything
         /// (used on connect / disconnect / leave so every room starts fresh and a dropped peer never leaves
         /// this side stuck in a mirror).
@@ -1356,6 +1377,14 @@ namespace osu.Game.Online.Steam
                 mapRequestActive = false;
                 mapRequestStartAuthority = false;
                 MapRequestDenied?.Invoke();
+                return;
+            }
+
+            if (CoopProtocol.TryParseModSync(buffer, out CoopModSyncState modSyncState))
+            {
+                // GOALS.md Part 4: peer synced its Difficulty Adjust parameters (CS/OD/HP/ExtendedLimits).
+                // OsuGameBase applies them to the local DA mod; AR is never carried and stays client-local.
+                ModSyncReceived?.Invoke(modSyncState);
                 return;
             }
 

@@ -256,10 +256,32 @@ namespace osu.Game
         private CoopSongSelectSync peersuSongSelectSync;
         private bool peersuApplyingRemoteState;
 
+        /// <summary>
+        /// GOALS.md Part 4: true while <see cref="onPeersuModSyncReceived"/> writes the driver's DA
+        /// parameters into the local mod, so the watched-parameter handlers don't mistake those writes
+        /// for user edits (and don't revert / re-broadcast them).
+        /// </summary>
+        private bool peersuApplyingModSync;
+
         /// <summary>Debounce window for host song-select state pushes (ms) — coalesces rapid scrolling
         /// into a single push so the client doesn't restart its preview audio per card.</summary>
         private const double peersuSelectionPushDebounceMs = 180;
         private ScheduledDelegate peersuSelectionPushHandle;
+
+        /// <summary>
+        /// Peersu! (GOALS.md Part 4) Difficulty Adjust sync state. The driver (whichever side is not
+        /// mirroring) broadcasts its DA parameters (CS/OD/HP + Extended Limits) whenever they change;
+        /// the mirroring client reverts any local edit back to the last synced values. ApproachRate is
+        /// intentionally absent — it stays client-local (each player keeps their own AR).
+        /// </summary>
+        private ModDifficultyAdjust peersuWatchedDa;
+        private readonly List<Action> peersuDaUnsubscribers = new List<Action>();
+        private float? peersuSyncedCircleSize;
+        private float? peersuSyncedOverallDifficulty;
+        private float? peersuSyncedDrainRate;
+        private bool peersuSyncedExtendedLimits;
+        private ScheduledDelegate peersuDaPushHandle;
+        private const double peersuDaPushDebounceMs = 180;
 
         /// <summary>
         /// Peersu!: cached remote preview beatmaps (host-selected maps this client does not own) per
@@ -563,6 +585,9 @@ namespace osu.Game
             // Driver authority: broadcast selection changes whenever beatmap or mods change.
             Beatmap.BindValueChanged(_ => onPeersuLocalSelectionChanged());
             SelectedMods.BindValueChanged(_ => onPeersuLocalSelectionChanged());
+            // GOALS.md Part 4: keep an eye on the selected DA mod so its parameter edits are synced.
+            SelectedMods.BindValueChanged(_ => updatePeersuDaWatch());
+            peersuSession.ModSyncReceived += onPeersuModSyncReceived;
 
             // Driver authority: when a peer connects, push the current selection immediately so the
             // follower mirrors the driver right away instead of waiting for the first local change.
@@ -751,6 +776,146 @@ namespace osu.Game
 
             flushPeersuSelectionPush();
         }
+
+        #region Peersu! DA parameter sync (GOALS.md Part 4)
+
+        /// <summary>
+        /// GOALS.md Part 4: (re)watch the currently selected Difficulty Adjust mod. Called whenever the
+        /// mod list changes. The watched DA mod's CS / OD / HP / Extended-Limits edits are either
+        /// broadcast (this side is the driver) or reverted to the last synced values (this side is
+        /// mirroring) by the bound handlers below. ApproachRate is deliberately never watched — AR is
+        /// client-local.
+        /// </summary>
+        private void updatePeersuDaWatch()
+        {
+            foreach (var unsubscribe in peersuDaUnsubscribers)
+                unsubscribe();
+
+            peersuDaUnsubscribers.Clear();
+            peersuWatchedDa = SelectedMods.Value?.OfType<ModDifficultyAdjust>().FirstOrDefault();
+
+            var da = peersuWatchedDa;
+
+            if (da == null)
+                return;
+
+            // One handler per synced parameter: while this side is the driver, a local edit schedules a
+            // debounced broadcast; while this side is mirroring, a local edit is reverted to the last
+            // value the driver sent. Writes performed by the sync itself are skipped via
+            // peersuApplyingModSync, so the revert only ever fires on genuine user edits.
+            void watch<T>(Bindable<T> bindable, Action revert)
+            {
+                void handler(ValueChangedEvent<T> e)
+                {
+                    if (peersuApplyingRemoteState || peersuApplyingModSync)
+                        return;
+
+                    if (peersuSession == null)
+                        return;
+
+                    if (peersuSession.IsSongSelectDriver)
+                        schedulePeersuDaPush();
+                    else
+                        revert();
+                }
+
+                bindable.ValueChanged += handler;
+                peersuDaUnsubscribers.Add(() => bindable.ValueChanged -= handler);
+            }
+
+            watch(da.OverallDifficulty, () => da.OverallDifficulty.Value = peersuSyncedOverallDifficulty);
+            watch(da.DrainRate, () => da.DrainRate.Value = peersuSyncedDrainRate);
+            watch(da.ExtendedLimits, () => da.ExtendedLimits.Value = peersuSyncedExtendedLimits);
+
+            var cs = da.CircleSize;
+
+            if (cs != null)
+                watch(cs, () => cs.Value = peersuSyncedCircleSize);
+        }
+
+        /// <summary>
+        /// GOALS.md Part 4: driver-side — a DA parameter just changed locally. Debounce a broadcast so a
+        /// slider drag (which fires many changes) only sends one message.
+        /// </summary>
+        private void schedulePeersuDaPush()
+        {
+            peersuDaPushHandle?.Cancel();
+            peersuDaPushHandle = Scheduler.AddDelayed(pushPeersuDaState, peersuDaPushDebounceMs);
+        }
+
+        private void pushPeersuDaState()
+        {
+            peersuDaPushHandle = null;
+
+            if (peersuApplyingRemoteState || peersuApplyingModSync || peersuSession == null)
+                return;
+
+            if (peersuSession.State.Value != SteamSessionState.Connected || !peersuSession.IsSongSelectDriver)
+                return;
+
+            var da = peersuWatchedDa;
+
+            if (da == null)
+                return;
+
+            peersuSession.SendModSync(new CoopModSyncState
+            {
+                Active = true,
+                CircleSize = da.CircleSize?.Value,
+                OverallDifficulty = da.OverallDifficulty?.Value,
+                DrainRate = da.DrainRate?.Value,
+                ExtendedLimits = da.ExtendedLimits.Value,
+            });
+        }
+
+        /// <summary>
+        /// GOALS.md Part 4: mirroring side — the driver's DA parameters arrived. Record them as the
+        /// revert targets and write them into the local DA mod (AR untouched — client-local). No-op
+        /// when this side has no DA selected (DA selection itself travels through the song-select
+        /// sync) or when not connected.
+        /// </summary>
+        private void onPeersuModSyncReceived(CoopModSyncState state)
+        {
+            if (state == null || peersuApplyingRemoteState)
+                return;
+
+            if (peersuSession == null || peersuSession.State.Value != SteamSessionState.Connected || !peersuSession.IsSongSelectMirrored)
+                return;
+
+            var da = SelectedMods.Value?.OfType<ModDifficultyAdjust>().FirstOrDefault();
+
+            if (da == null)
+                return;
+
+            peersuApplyingModSync = true;
+
+            try
+            {
+                peersuSyncedCircleSize = state.CircleSize;
+                peersuSyncedOverallDifficulty = state.OverallDifficulty;
+                peersuSyncedDrainRate = state.DrainRate;
+                peersuSyncedExtendedLimits = state.ExtendedLimits;
+
+                if (da.OverallDifficulty != null)
+                    da.OverallDifficulty.Value = state.OverallDifficulty;
+
+                if (da.DrainRate != null)
+                    da.DrainRate.Value = state.DrainRate;
+
+                var cs = da.CircleSize;
+
+                if (cs != null)
+                    cs.Value = state.CircleSize;
+
+                da.ExtendedLimits.Value = state.ExtendedLimits;
+            }
+            finally
+            {
+                peersuApplyingModSync = false;
+            }
+        }
+
+        #endregion
 
         private CoopSongSelectState buildPeersuSelectionState()
         {
@@ -1087,6 +1252,15 @@ namespace osu.Game
                 {
                     try
                     {
+                        // GOALS.md Part 4: AR is client-local — the wire's DA parameters never carry an
+                        // ApproachRate, so remember the local AR here and re-apply it to the freshly
+                        // reconstructed DA below, keeping the client's AR preference across the host's
+                        // selection changes.
+                        float? localApproachRate = SelectedMods.Value?
+                            .OfType<ModDifficultyAdjust>()
+                            .FirstOrDefault()
+                            ?.ApproachRate?.Value;
+
                         // Reconstruct the host's mods against the local ruleset — the wire form carries
                         // customized settings (non-default DT speed, Relax's PerfectTiming, ...), so the
                         // mirror is the exact selection, not just default instances. Acronyms unknown to
@@ -1097,6 +1271,14 @@ namespace osu.Game
                             .Select(wire => ruleset != null ? wire.ToMod(ruleset) : null)
                             .Where(m => m != null && m is not UnknownMod)
                             .ToArray();
+
+                        if (localApproachRate != null)
+                        {
+                            var localDa = SelectedMods.Value?.OfType<ModDifficultyAdjust>().FirstOrDefault();
+
+                            if (localDa?.ApproachRate != null)
+                                localDa.ApproachRate.Value = localApproachRate.Value;
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -1822,6 +2004,20 @@ namespace osu.Game
             peersuGameplaySync?.Dispose();
             peersuInputSync?.Dispose();
             peersuSongSelectSync?.Dispose();
+
+            // GOALS.md Part 4: stop watching the DA mod and drop any pending sync broadcast.
+            peersuDaPushHandle?.Cancel();
+            peersuDaPushHandle = null;
+
+            foreach (var unsubscribe in peersuDaUnsubscribers)
+                unsubscribe();
+
+            peersuDaUnsubscribers.Clear();
+            peersuWatchedDa = null;
+
+            if (peersuSession != null)
+                peersuSession.ModSyncReceived -= onPeersuModSyncReceived;
+
             peersuSession?.Dispose();
 
             if (Host != null)

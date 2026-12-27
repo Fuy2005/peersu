@@ -676,9 +676,10 @@ namespace osu.Game
                 return;
 
             // the recipient adopts the requester's mod selection for the round; SoloSongSelect backs up
-            // the personal selection and restores it when gameplay ends.
+            // the personal selection and restores it when gameplay ends. GOALS.md Part 4: the full info
+            // (including DA parameters) is passed so the adopted DA mod matches the requester's exactly.
             if (ScreenStack.CurrentScreen is SoloSongSelect songSelect)
-                songSelect.ApplyPeersuRequestedMods(info.ModTypes);
+                songSelect.ApplyPeersuRequestedMods(info);
         }
 
         /// <summary>

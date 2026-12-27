@@ -31,6 +31,17 @@ namespace osu.Game.Online.Steam
         public string Title { get; set; } = string.Empty;
         public string Artist { get; set; } = string.Empty;
         public string DifficultyName { get; set; } = string.Empty;
+
+        /// <summary>
+        /// The requester's Difficulty Adjust parameters (GOALS.md Part 4), so the recipient can adopt the
+        /// exact same CS / OD / HP / ExtendedLimits on accept. ApproachRate is intentionally not carried —
+        /// AR stays client-local (each player keeps their own approach rate).
+        /// </summary>
+        public bool DaActive { get; set; }
+        public float? DaCircleSize { get; set; }
+        public float? DaOverallDifficulty { get; set; }
+        public float? DaDrainRate { get; set; }
+        public bool DaExtendedLimits { get; set; }
     }
 
     /// <summary>
@@ -43,7 +54,9 @@ namespace osu.Game.Online.Steam
         /// <summary>
         /// Map request: sender -> recipient. Sent reliably when a player selects a beatmap in Free mode.
         /// Wire format: <c>[id][int beatmapId][int setOrderId][long durationMs][float starRating]
-        /// [byte modCount][string modAcronym]*[string title][string artist][string difficultyName]</c>.
+        /// [byte modCount][string modAcronym]*[string title][string artist][string difficultyName]
+        /// [byte daActive][byte hasCS][float cs if hasCS][byte hasOD][float od if hasOD]
+        /// [byte hasHP][float hp if hasHP][byte daExtendedLimits]</c>.
         /// </summary>
         public const byte MSG_MAP_REQUEST = 0x1D;
 
@@ -82,6 +95,14 @@ namespace osu.Game.Online.Steam
             w.Write(info.Artist ?? string.Empty);
             w.Write(info.DifficultyName ?? string.Empty);
 
+            // GOALS.md Part 4: Difficulty Adjust parameters (CS/OD/HP/ExtendedLimits) appended after the
+            // difficulty name; AR is intentionally not carried (client-local).
+            w.Write(info.DaActive);
+            WriteNullableFloat(w, info.DaCircleSize);
+            WriteNullableFloat(w, info.DaOverallDifficulty);
+            WriteNullableFloat(w, info.DaDrainRate);
+            w.Write(info.DaExtendedLimits);
+
             w.Flush();
             return ms.ToArray();
         }
@@ -113,6 +134,22 @@ namespace osu.Game.Online.Steam
                 parsed.Title = r.ReadString();
                 parsed.Artist = r.ReadString();
                 parsed.DifficultyName = r.ReadString();
+
+                // GOALS.md Part 4: Difficulty Adjust parameters appended after the difficulty name. The
+                // fields are optional — older payloads (or a truncated tail) simply omit them, in which
+                // case the defaults (no DA) apply and the request still parses successfully.
+                try
+                {
+                    parsed.DaActive = r.ReadBoolean();
+                    parsed.DaCircleSize = ReadNullableFloat(r);
+                    parsed.DaOverallDifficulty = ReadNullableFloat(r);
+                    parsed.DaDrainRate = ReadNullableFloat(r);
+                    parsed.DaExtendedLimits = r.ReadBoolean();
+                }
+                catch (EndOfStreamException)
+                {
+                    // no DA fields present — leave defaults.
+                }
 
                 info = parsed;
                 return true;
