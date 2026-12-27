@@ -280,12 +280,16 @@ namespace osu.Game.Screens.Select
             }
 
             // remember the host's exact target so the freshly imported set can be resolved back to the
-            // right difficulty; prefer the md5 passed with the start packet, falling back to the live
-            // song-select selection state when it wasn't provided (e.g. the main-menu auto-start path).
+            // right difficulty; prefer the md5 passed with the start packet, then the live song-select
+            // selection state (Mirrored flow), then the current beatmap's own md5 (Free-mode flow — the
+            // adopted request preview carries the requester's exact md5 and there is no selection sync).
             peersuPendingStartSetOnlineId = setInfo.OnlineID;
 
             if (string.IsNullOrEmpty(peersuPendingStartMD5Hash))
                 peersuPendingStartMD5Hash = peersuSongSelectSync?.State?.Value?.BeatmapMD5Hash;
+
+            if (string.IsNullOrEmpty(peersuPendingStartMD5Hash))
+                peersuPendingStartMD5Hash = beatmapInfo.MD5Hash;
 
             // watch for the import to complete so gameplay can be (re)started against the real map.
             armPeersuPendingStartResolution();
@@ -584,6 +588,10 @@ namespace osu.Game.Screens.Select
                 Title = beatmap.Metadata?.Title ?? string.Empty,
                 Artist = beatmap.Metadata?.Artist ?? string.Empty,
                 DifficultyName = beatmap.DifficultyName ?? string.Empty,
+                // Bugfix (free-mode desync): carry the exact difficulty md5 so the recipient can resolve
+                // this map against their local library on accept — online ids alone can't identify
+                // locally-created maps at all.
+                BeatmapMD5Hash = beatmap.MD5Hash ?? string.Empty,
                 DaActive = da != null,
                 DaCircleSize = da?.CircleSize?.Value,
                 DaOverallDifficulty = da?.OverallDifficulty?.Value,

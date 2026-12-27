@@ -109,6 +109,7 @@ namespace osu.Game.Overlays
 
             session.MapRequestReceived += onMapRequestReceived;
             session.MapRequestCancelled += onMapRequestCancelled;
+            session.MapRequestDismissed += onMapRequestDismissed;
         }
 
         protected override void Dispose(bool isDisposing)
@@ -117,11 +118,16 @@ namespace osu.Game.Overlays
 
             session.MapRequestReceived -= onMapRequestReceived;
             session.MapRequestCancelled -= onMapRequestCancelled;
+            session.MapRequestDismissed -= onMapRequestDismissed;
         }
 
         private void onMapRequestReceived(CoopMapRequestInfo info) => Schedule(() => ShowRequest(info));
 
         private void onMapRequestCancelled() => Schedule(HideOverlay);
+
+        // Bugfix (free-mode load deadlock): an unanswered prompt self-dismisses after the session's
+        // incoming timeout — close the overlay so the player isn't left staring at a dead prompt.
+        private void onMapRequestDismissed() => Schedule(HideOverlay);
 
         private void ShowRequest(CoopMapRequestInfo info)
         {

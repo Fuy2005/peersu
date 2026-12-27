@@ -30,6 +30,10 @@ namespace osu.Game.Tests.Online.Steam
     ///       (GOALS.md Run 7 Part 3 bug 2 regression),</item>
     /// <item>orphaned-round prevention: pre-gameplay abort notification and completion-watchdog
     ///       self-heal so a round can never stay stuck active (stuck-round regression),</item>
+    /// <item>free-mode map-request lifecycle: md5 beatmap identity round-trips for recipient
+    ///       adoption, unanswered incoming prompts self-dismiss and free both sides, late accepts
+    ///       after expiry are dropped, and only the requester may broadcast the round start
+    ///       (free-mode load chain),</item>
     /// <item>steam startup-watchdog safety: the process probe never throws and session
     ///       re-initialisation is idempotent (GOALS.md Part 3).</item>
     /// </list>
@@ -221,11 +225,15 @@ namespace osu.Game.Tests.Online.Steam
             Assert.That(receivedInfo.Title, Is.EqualTo(request.Title));
             Assert.That(receivedInfo.Artist, Is.EqualTo(request.Artist));
             Assert.That(receivedInfo.DifficultyName, Is.EqualTo(request.DifficultyName));
-            Assert.That(clientSession.MapRequestActive, Is.True, "receiver holds the lock while deciding");
+            // Bugfix (free-mode load deadlock): the receiver tracks the pending prompt on its own
+            // incoming flag, NOT the shared outgoing lock — an unanswered prompt can never block the
+            // receiver's own later start attempts.
+            Assert.That(clientSession.IncomingMapRequestPending, Is.True, "receiver holds the pending prompt while deciding");
+            Assert.That(clientSession.MapRequestActive, Is.False, "receiver's outgoing lock must stay free while deciding");
 
             // single-active-request lock: neither side may stack a second request while one is in flight.
             Assert.That(hostSession.SendMapRequest(request), Is.False, "requester already has a request in flight");
-            Assert.That(clientSession.SendMapRequest(request), Is.False, "receiver already holds the lock");
+            Assert.That(clientSession.SendMapRequest(request), Is.False, "receiver already holds a pending prompt");
 
             // the client accepts → the host is notified and both locks clear.
             clientSession.RespondToMapRequest(accept: true);
@@ -234,6 +242,7 @@ namespace osu.Game.Tests.Online.Steam
             Assert.That(acceptNotified, Is.True);
             Assert.That(hostSession.MapRequestActive, Is.False);
             Assert.That(clientSession.MapRequestActive, Is.False);
+            Assert.That(clientSession.IncomingMapRequestPending, Is.False, "responding clears the pending prompt");
 
             // --- request → deny ---
             receivedInfo = null;
@@ -298,7 +307,12 @@ namespace osu.Game.Tests.Online.Steam
 
             Assert.That(expiredNotified, Is.True, "unanswered request must fire MapRequestExpired");
             Assert.That(hostSession.MapRequestActive, Is.False, "expiry must release the single-active-request lock");
-            Assert.That(clientSession.MapRequestActive, Is.True, "the peer received the request and holds its lock while undecided");
+            // Bugfix (free-mode load deadlock): expiry must also unblock the PEER. The session sends a
+            // cancel that clears the peer's pending prompt, so the peer is never left holding a lock it
+            // can't clear — under the old shared-lock model the peer stayed stuck here forever.
+            PumpUntil(() => !clientSession.IncomingMapRequestPending);
+            Assert.That(clientSession.IncomingMapRequestPending, Is.False, "expiry cancel must clear the peer's pending prompt");
+            Assert.That(clientSession.MapRequestActive, Is.False);
 
             // with the lock released the requester can ask again
             Assert.That(hostSession.SendMapRequest(request), Is.True, "expiry must unblock a follow-up request");
@@ -309,6 +323,212 @@ namespace osu.Game.Tests.Online.Steam
             Pump(600);
 
             Assert.That(expiredNotified, Is.False, "a cancelled/answered request must not fire MapRequestExpired");
+        }
+
+        /// <summary>
+        /// Bugfix (free-mode load desync): the map request payload carries the beatmap MD5 so the
+        /// recipient can adopt the requester's exact difficulty on accept. Without it the recipient
+        /// starts on whatever map it had selected — the wrong beatmap plays and both players desync.
+        /// </summary>
+        [Test]
+        public void Test_MapRequestMd5RoundTripsForRecipientBeatmapAdoption()
+        {
+            var request = new CoopMapRequestInfo
+            {
+                BeatmapId = 987654,
+                SetOrderId = 12345,
+                Title = "Adoption Map",
+                Artist = "Adoption Artist",
+                DifficultyName = "Extra",
+                BeatmapMD5Hash = "d41d8cd98f00b204e9800998ecf8427e",
+            };
+
+            CoopMapRequestInfo? receivedInfo = null;
+            clientSession.MapRequestReceived += info => receivedInfo = info;
+
+            Assert.That(hostSession.SendMapRequest(request), Is.True);
+            PumpUntil(() => receivedInfo != null);
+
+            Assert.That(receivedInfo, Is.Not.Null);
+            Assert.That(receivedInfo!.BeatmapMD5Hash, Is.EqualTo(request.BeatmapMD5Hash),
+                "recipient must receive the md5 to adopt the requester's beatmap");
+        }
+
+        /// <summary>
+        /// Bugfix (free-mode load deadlock): an incoming prompt the player never answers self-dismisses
+        /// after <see cref="SteamP2PSession.IncomingMapRequestTimeoutMs"/> — it fires
+        /// <see cref="SteamP2PSession.MapRequestDismissed"/>, notifies the requester (which is freed
+        /// immediately instead of waiting out its own watchdog), and the dismissing side stays fully
+        /// unblocked: it can send its own map request right away and the peer accepts it.
+        /// </summary>
+        [Test]
+        public void Test_IncomingPromptSelfDismissFreesBothSides()
+        {
+            var request = new CoopMapRequestInfo
+            {
+                BeatmapId = 555,
+                SetOrderId = 5550,
+                Title = "Ignored Prompt",
+            };
+
+            // shrink the receiver-side watchdog; the requester's own watchdog stays long so this test
+            // proves the self-dismiss deny frees the requester early rather than via expiry.
+            clientSession.IncomingMapRequestTimeoutMs = 200;
+
+            bool dismissedNotified = false;
+            bool hostDeniedNotified = false;
+            clientSession.MapRequestDismissed += () => dismissedNotified = true;
+            hostSession.MapRequestDenied += () => hostDeniedNotified = true;
+
+            Assert.That(hostSession.SendMapRequest(request), Is.True);
+            PumpUntil(() => clientSession.IncomingMapRequestPending);
+
+            // the client never answers — its watchdog must self-dismiss the prompt.
+            Pump(600);
+
+            Assert.That(dismissedNotified, Is.True, "unanswered incoming prompt must self-dismiss");
+            Assert.That(clientSession.IncomingMapRequestPending, Is.False, "self-dismiss frees the receiver's prompt flag");
+
+            // the self-dismiss notifies the requester, which is freed immediately (no expiry wait).
+            PumpUntil(() => hostDeniedNotified);
+            Assert.That(hostDeniedNotified, Is.True, "self-dismiss must notify the requester");
+            Assert.That(hostSession.MapRequestActive, Is.False, "requester lock freed by the self-dismiss notify");
+
+            // the dismissing side is fully unblocked: a fresh request from it is accepted by the peer.
+            var followUp = new CoopMapRequestInfo { BeatmapId = 556, SetOrderId = 5560, Title = "Follow-Up" };
+            CoopMapRequestInfo? followUpReceived = null;
+            hostSession.MapRequestReceived += info => followUpReceived = info;
+
+            Assert.That(clientSession.SendMapRequest(followUp), Is.True, "self-dismissed side must not stay locked");
+            PumpUntil(() => followUpReceived != null);
+            Assert.That(followUpReceived, Is.Not.Null, "peer must accept the follow-up request after self-dismiss");
+        }
+
+        /// <summary>
+        /// Bugfix (late accept after expiry): when the requester's request already expired but the
+        /// peer's cancel was lost, a late accept must be dropped — the round-start authority is gone,
+        /// so starting a round now could never be announced and would desync both players. The
+        /// requester replies with a cancel so the peer's stale prompt closes.
+        /// </summary>
+        [Test]
+        public void Test_LateAcceptAfterExpiryIsDroppedAndPeerPromptCancelled()
+        {
+            var request = new CoopMapRequestInfo
+            {
+                BeatmapId = 777,
+                SetOrderId = 7770,
+                Title = "Stale Request",
+            };
+
+            hostSession.MapRequestTimeoutMs = 200;
+
+            bool acceptedNotified = false;
+            bool expiredNotified = false;
+            int clientCancelCount = 0;
+            hostSession.MapRequestAccepted += () => acceptedNotified = true;
+            hostSession.MapRequestExpired += () => expiredNotified = true;
+            clientSession.MapRequestCancelled += () => clientCancelCount++;
+
+            Assert.That(hostSession.SendMapRequest(request), Is.True);
+
+            // let the client receive the request, then stop pumping it: the expiry cancel is in
+            // flight but unprocessed, mirroring a lost cancel — the client still holds its prompt.
+            PumpUntil(() => clientSession.IncomingMapRequestPending);
+
+            // host-only pump so the client never processes the in-flight cancel.
+            int hostWaitedMs = 0;
+            while (hostWaitedMs < 400)
+            {
+                hostScheduler.Update();
+                Thread.Sleep(5);
+                hostWaitedMs += 5;
+            }
+
+            Assert.That(expiredNotified, Is.True, "requester watchdog must expire the unanswered request");
+            Assert.That(hostSession.MapRequestActive, Is.False);
+            Assert.That(clientSession.IncomingMapRequestPending, Is.True, "client prompt still open (cancel unprocessed)");
+
+            // the client accepts a request that already expired on the requester — the late accept
+            // must be dropped, never starting a round that can't be announced.
+            clientSession.RespondToMapRequest(accept: true);
+
+            // both cancels arrive: the expiry cancel (queued during the host-only pump) and the
+            // requester's reply telling the client its prompt is stale.
+            PumpUntil(() => clientCancelCount >= 2);
+
+            Assert.That(acceptedNotified, Is.False, "late accept must never reach the round-start path");
+            Assert.That(hostSession.MapRequestActive, Is.False, "requester state stays clean after dropping the late accept");
+            Assert.That(clientCancelCount, Is.GreaterThanOrEqualTo(2), "stale prompt cancelled by both the expiry and the late-accept reply");
+            Assert.That(clientSession.IncomingMapRequestPending, Is.False);
+        }
+
+        /// <summary>
+        /// Bugfix (free-mode load chain): the full Free+Free round-start chain — only the requester
+        /// holds broadcast authority, the accept keeps it, and the requester's gameplay-start broadcast
+        /// (carrying the beatmap id + md5) reaches the peer, which can then adopt and start on the
+        /// requester's map. The responder can never broadcast.
+        /// </summary>
+        [Test]
+        public void Test_FreeModeRequesterAloneBroadcastsGameplayStart()
+        {
+            var request = new CoopMapRequestInfo
+            {
+                BeatmapId = 31337,
+                SetOrderId = 313370,
+                Title = "Chain Map",
+                BeatmapMD5Hash = "0123456789abcdef0123456789abcdef",
+            };
+
+            // both sides Free, no request: neither may broadcast.
+            Assert.That(hostSession.CanBroadcastGameplayStart, Is.False);
+            Assert.That(clientSession.CanBroadcastGameplayStart, Is.False);
+
+            // the client (joiner) requests the map → only the client gains authority.
+            Assert.That(clientSession.SendMapRequest(request), Is.True);
+            Assert.That(clientSession.CanBroadcastGameplayStart, Is.True, "requester gains round-start authority");
+            Assert.That(hostSession.CanBroadcastGameplayStart, Is.False, "responder never gains authority");
+
+            // the host receives the request and accepts it → authority stays with the requester.
+            bool hostReceivedRequest = false;
+            bool clientGotAccept = false;
+            hostSession.MapRequestReceived += _ => hostReceivedRequest = true;
+            clientSession.MapRequestAccepted += () => clientGotAccept = true;
+
+            PumpUntil(() => hostReceivedRequest);
+            Assert.That(hostReceivedRequest, Is.True);
+
+            hostSession.RespondToMapRequest(accept: true);
+            PumpUntil(() => clientGotAccept);
+
+            Assert.That(clientGotAccept, Is.True);
+            Assert.That(clientSession.CanBroadcastGameplayStart, Is.True, "accept keeps the requester's authority");
+            Assert.That(hostSession.CanBroadcastGameplayStart, Is.False, "accepting side still cannot broadcast");
+
+            // the requester announces the round with the beatmap identity; the responder receives it.
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            int receivedBeatmapId = 0;
+            string receivedHash = string.Empty;
+            bool startReceived = false;
+            hostSync.GameplayStartReceived += (id, hash) =>
+            {
+                receivedBeatmapId = id;
+                receivedHash = hash;
+                startReceived = true;
+            };
+
+            Assert.That(hostSync.BroadcastGameplayStart(31337, "0123456789abcdef0123456789abcdef"), Is.False,
+                "responder must never be able to broadcast a round start");
+            Assert.That(clientSync.BroadcastGameplayStart(31337, "0123456789abcdef0123456789abcdef"), Is.True,
+                "requester broadcasts the round start");
+
+            PumpUntil(() => startReceived);
+
+            Assert.That(startReceived, Is.True, "round start must reach the responder");
+            Assert.That(receivedBeatmapId, Is.EqualTo(31337));
+            Assert.That(receivedHash, Is.EqualTo("0123456789abcdef0123456789abcdef"),
+                "beatmap identity rides the broadcast so the responder adopts the exact map");
         }
 
         /// <summary>

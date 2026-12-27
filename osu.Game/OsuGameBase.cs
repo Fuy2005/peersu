@@ -1238,6 +1238,105 @@ namespace osu.Game
             applyPeersuRemoteSelection(state);
         }
 
+        /// <summary>
+        /// Peersu! bugfix (free-mode desync): the recipient accepted the requester's Free-mode map
+        /// request. Selection sync is Mirrored-only, so in Free+Free nothing moved the recipient's
+        /// global beatmap to the requested map — they would play their own selection while the
+        /// requester plays the requested one. Adopt it here: the exact difficulty owned locally
+        /// (matched by md5, falling back to the online difficulty id) is swapped in directly;
+        /// otherwise a remote preview carrying the requested ids is installed so song select's
+        /// on-demand download path (SoloSongSelect.acquirePeersuOnlineBeatmap) fetches the real .osz
+        /// when the round starts.
+        /// </summary>
+        public void adoptPeersuRequestedBeatmap(CoopMapRequestInfo info)
+        {
+            if (info == null)
+                return;
+
+            BeatmapInfo target = null;
+
+            if (!string.IsNullOrEmpty(info.BeatmapMD5Hash))
+                target = BeatmapManager.QueryBeatmap(b => b.MD5Hash == info.BeatmapMD5Hash);
+
+            // the exact md5 is absent (legacy payload) or the local copy differs — fall back to the
+            // online difficulty id when the request carries one.
+            if (target == null && info.BeatmapId > 0)
+                target = BeatmapManager.QueryBeatmap(b => b.OnlineID == info.BeatmapId);
+
+            if (target != null)
+            {
+                setPeersuGlobalBeatmap(BeatmapManager.GetWorkingBeatmap(target));
+                Logger.Log($"Peersu!: accepted map request — playing locally owned \"{target.Metadata?.Title}\" ({target.MD5Hash}).");
+                return;
+            }
+
+            // not owned: install a remote preview so the start path downloads the real .osz on demand
+            // (same acquisition policy as the Mirrored flow — no download before start).
+            var preview = new RemoteCoopWorkingBeatmap(createPeersuFreeModePreviewBeatmapInfo(info), Audio, dependencies.Get<LargeTextureStore>(), peersuAssetRelay);
+            setPeersuGlobalBeatmap(preview);
+            Logger.Log($"Peersu!: accepted map request — \"{info.Title}\" isn't owned locally; installed a remote preview, the .osz will download on start.");
+        }
+
+        /// <summary>
+        /// Peersu! bugfix (free-mode desync, defence in depth): when a GAMEPLAY_START announcement
+        /// arrives (e.g. the recipient was somewhere other than song select when they accepted, or the
+        /// accept-time adoption never ran), make sure the global beatmap matches the announced map
+        /// before the start chain runs. Returns true when the beatmap already matches or was swapped
+        /// to a local copy; false when the announced map isn't owned locally (the preview / download
+        /// path handles that case).
+        /// </summary>
+        public bool resolvePeersuRequestedBeatmapLocally(int beatmapOnlineId, string beatmapHash)
+        {
+            var current = Beatmap.Value?.BeatmapInfo;
+
+            if (!string.IsNullOrEmpty(beatmapHash) && current?.MD5Hash == beatmapHash)
+                return true;
+
+            BeatmapInfo target = null;
+
+            if (!string.IsNullOrEmpty(beatmapHash))
+                target = BeatmapManager.QueryBeatmap(b => b.MD5Hash == beatmapHash);
+
+            if (target == null && beatmapOnlineId > 0)
+                target = BeatmapManager.QueryBeatmap(b => b.OnlineID == beatmapOnlineId);
+
+            if (target == null)
+                return false;
+
+            setPeersuGlobalBeatmap(BeatmapManager.GetWorkingBeatmap(target));
+            Logger.Log($"Peersu!: gameplay start resolved to locally owned \"{target.Metadata?.Title}\" ({target.MD5Hash}).");
+            return true;
+        }
+
+        /// <summary>
+        /// Peersu! bugfix (free-mode desync): builds the placeholder beatmap metadata for a
+        /// free-mode request the recipient doesn't own — enough for the song-select panels and the
+        /// mirror-chain download to identify the set / difficulty (no CDN cover here; the relayed
+        /// thumbnail takes over once the preview renders).
+        /// </summary>
+        private BeatmapInfo createPeersuFreeModePreviewBeatmapInfo(CoopMapRequestInfo info)
+        {
+            return new BeatmapInfo
+            {
+                MD5Hash = info.BeatmapMD5Hash ?? string.Empty,
+                OnlineID = info.BeatmapId,
+                DifficultyName = info.DifficultyName,
+                StarRating = info.StarRating,
+                Length = info.DurationMs,
+                BeatmapSet = new BeatmapSetInfo
+                {
+                    OnlineID = info.SetOrderId,
+                },
+                Metadata = new BeatmapMetadata
+                {
+                    Title = info.Title ?? string.Empty,
+                    Artist = info.Artist ?? string.Empty,
+                },
+                // stable per-set audio identity, matching the online-preview convention.
+                OnlineMD5Hash = info.SetOrderId > 0 ? $"peersu-online-{info.SetOrderId}" : info.BeatmapMD5Hash ?? string.Empty,
+            };
+        }
+
         private void applyPeersuRemoteSelection(CoopSongSelectState state)
         {
             peersuApplyingRemoteState = true;

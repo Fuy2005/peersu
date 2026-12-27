@@ -614,6 +614,13 @@ namespace osu.Game
         {
             Logger.Log($"Peersu!: host started gameplay (map {beatmapOnlineId} / {beatmapHash}).");
 
+            // Bugfix (free-mode desync, defense in depth): make sure the global beatmap matches the
+            // announced map before the start chain runs. The accept-time adoption normally already did
+            // this; this covers paths where it didn't (accept happened while song select wasn't current,
+            // or a round arrived outside the request flow). No-op when the map isn't owned locally —
+            // the preview + on-demand download path takes over.
+            resolvePeersuRequestedBeatmapLocally(beatmapOnlineId, beatmapHash);
+
             if (ScreenStack.CurrentScreen is SoloSongSelect songSelect)
             {
                 // pass the host's target map through so a just-imported set resolves to the right difficulty.
@@ -674,6 +681,12 @@ namespace osu.Game
 
             if (!accept || info == null)
                 return;
+
+            // Bugfix (free-mode desync): also adopt the requester's BEATMAP. In Free+Free there is no
+            // selection sync, so without this the recipient would start the round on their own currently
+            // selected map. Owned maps (by md5, then online id) swap in immediately; unowned ones install
+            // a preview so the gameplay-start path downloads the real .osz on demand.
+            adoptPeersuRequestedBeatmap(info);
 
             // the recipient adopts the requester's mod selection for the round; SoloSongSelect backs up
             // the personal selection and restores it when gameplay ends. GOALS.md Part 4: the full info

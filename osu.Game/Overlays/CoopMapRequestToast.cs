@@ -99,6 +99,7 @@ namespace osu.Game.Overlays
             session.MapRequestSent += onMapRequestSent;
             session.MapRequestAccepted += onMapRequestAccepted;
             session.MapRequestDenied += onMapRequestDenied;
+            session.MapRequestExpired += onMapRequestExpired;
         }
 
         protected override void Update()
@@ -117,6 +118,7 @@ namespace osu.Game.Overlays
             session.MapRequestSent -= onMapRequestSent;
             session.MapRequestAccepted -= onMapRequestAccepted;
             session.MapRequestDenied -= onMapRequestDenied;
+            session.MapRequestExpired -= onMapRequestExpired;
         }
 
         private void onMapRequestSent() => Schedule(ShowPending);
@@ -124,6 +126,10 @@ namespace osu.Game.Overlays
         private void onMapRequestAccepted() => Schedule(() => ShowResult(true));
 
         private void onMapRequestDenied() => Schedule(() => ShowResult(false));
+
+        // Bugfix (free-mode load deadlock): the peer never answered and the session's outgoing timeout
+        // freed the request lock — stop the spinner and show the expired result instead of spinning forever.
+        private void onMapRequestExpired() => Schedule(() => ShowResult(false, expired: true));
 
         private void onCancelClicked()
         {
@@ -143,15 +149,17 @@ namespace osu.Game.Overlays
             this.FadeIn(200, Easing.Out);
         }
 
-        private void ShowResult(bool accepted)
+        private void ShowResult(bool accepted, bool expired = false)
         {
             state = ToastState.Result;
 
             spinner.Alpha = 0;
             cancelButton.Alpha = 0;
 
-            statusText.Text = accepted ? "✓  Request accepted" : "✕  Request declined";
-            statusText.Colour = accepted ? Color4.LawnGreen : Color4.OrangeRed;
+            statusText.Text = expired
+                ? "✕  Request expired — no response"
+                : accepted ? "✓  Request accepted" : "✕  Request declined";
+            statusText.Colour = (accepted && !expired) ? Color4.LawnGreen : Color4.OrangeRed;
 
             this.FadeIn(200, Easing.Out);
 

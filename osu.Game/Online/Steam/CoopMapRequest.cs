@@ -33,6 +33,14 @@ namespace osu.Game.Online.Steam
         public string DifficultyName { get; set; } = string.Empty;
 
         /// <summary>
+        /// MD5 hash of the exact requested difficulty. Bugfix (free-mode desync): the recipient resolves
+        /// this against its local library on Accept — without it the recipient could only match by online
+        /// difficulty id, and a locally-created map (no online ids at all) could never be matched or
+        /// played at all. Optional on the wire: legacy payloads omit it and parse as empty.
+        /// </summary>
+        public string BeatmapMD5Hash { get; set; } = string.Empty;
+
+        /// <summary>
         /// The requester's Difficulty Adjust parameters (GOALS.md Part 4), so the recipient can adopt the
         /// exact same CS / OD / HP / ExtendedLimits on accept. ApproachRate is intentionally not carried —
         /// AR stays client-local (each player keeps their own approach rate).
@@ -56,7 +64,8 @@ namespace osu.Game.Online.Steam
         /// Wire format: <c>[id][int beatmapId][int setOrderId][long durationMs][float starRating]
         /// [byte modCount][string modAcronym]*[string title][string artist][string difficultyName]
         /// [byte daActive][byte hasCS][float cs if hasCS][byte hasOD][float od if hasOD]
-        /// [byte hasHP][float hp if hasHP][byte daExtendedLimits]</c>.
+        /// [byte hasHP][float hp if hasHP][byte daExtendedLimits][string beatmapMd5]</c>.
+        /// The trailing md5 is optional on parse (legacy payloads stop after the DA block).
         /// </summary>
         public const byte MSG_MAP_REQUEST = 0x1D;
 
@@ -102,6 +111,12 @@ namespace osu.Game.Online.Steam
             WriteNullableFloat(w, info.DaOverallDifficulty);
             WriteNullableFloat(w, info.DaDrainRate);
             w.Write(info.DaExtendedLimits);
+
+            // Bugfix (free-mode desync): the exact difficulty md5 is appended last so the recipient can
+            // resolve the requested map against its local library (and detect locally-created maps, which
+            // carry no online ids). Appended after the DA block so every legacy payload layout keeps
+            // parsing — see the matching optional read below.
+            w.Write(info.BeatmapMD5Hash ?? string.Empty);
 
             w.Flush();
             return ms.ToArray();
@@ -149,6 +164,19 @@ namespace osu.Game.Online.Steam
                 catch (EndOfStreamException)
                 {
                     // no DA fields present — leave defaults.
+                }
+
+                // Bugfix (free-mode desync): the difficulty md5 is optional — payloads from builds that
+                // predate it simply stop here; the recipient falls back to online-id matching. Its own
+                // try/catch keeps the DA tolerance above intact (a partial DA read leaves the stream at
+                // the end, so this read throws and is swallowed the same way).
+                try
+                {
+                    parsed.BeatmapMD5Hash = r.ReadString();
+                }
+                catch (EndOfStreamException)
+                {
+                    // legacy payload without the md5 field.
                 }
 
                 info = parsed;
