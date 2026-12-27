@@ -17,9 +17,10 @@ namespace osu.Game.Online.Steam
     /// Self-drives the Peersu! live two-window autotest (launched with <c>--peersu-autotest host</c> /
     /// <c>--peersu-autotest client</c> plus an isolated <c>--osu-data-path</c> per instance). No physical
     /// input is required: the host creates a session and publishes the room file under %TEMP%, the client
-    /// reads it and connects, and both sides then exercise the full M8b protocol — gameplay-start broadcast,
-    /// ready handshake, role-gated Aim/Tap frame exchange and the completion handshake — before logging
-    /// <c>[Peersu!] AUTOTEST PASSED</c> and exiting.
+    /// reads it and connects, and both sides then exercise the full M8b protocol — free-mode map request
+    /// + client auto-accept (exercising the sender toast and recipient prompt UI live), gameplay-start
+    /// broadcast, ready handshake, role-gated Aim/Tap frame exchange and the completion handshake — before
+    /// logging <c>[Peersu!] AUTOTEST PASSED</c> and exiting.
     /// Transport: normally Steam Datagram Relay via lobby/relay connect; when <c>PEERSU_LOOPBACK=1</c>
     /// (auto-set by the autotest launcher) both peers run over a localhost TCP channel instead, which is
     /// required for the two-instance test because both windows run under one Steam account (Steam refuses
@@ -37,6 +38,10 @@ namespace osu.Game.Online.Steam
 
         private const int AutotestBeatmapOnlineId = 999001;
         private const string AutotestBeatmapHash = "peersu-autotest-map";
+        private const string AutotestBeatmapTitle = "Peersu Autotest Map";
+
+        /// <summary>How long the client's recipient prompt stays up before the autotest auto-accepts it.</summary>
+        private const double MapRequestAutoAcceptDwellSeconds = 3.0;
 
         private const int FrameBurstCount = 8;
         private const float FrameSendInterval = 0.15f;
@@ -48,6 +53,8 @@ namespace osu.Game.Online.Steam
             AwaitRoomFile,
             AwaitLobby,
             AwaitPeer,
+            AwaitMapRequest,
+            AwaitMapRequestPrompt,
             AwaitStart,
             Handshake,
             ExchangeInput,
@@ -80,6 +87,10 @@ namespace osu.Game.Online.Steam
         private bool peerCompleted;
         private bool completionSent;
         private bool startReceived;
+        private bool mapRequestAccepted;
+        private bool mapRequestReceived;
+        private DateTimeOffset mapRequestReceivedAt;
+        private bool autoAccepted;
         private bool wasConnected;
 
         public PeersuAutotestDriver(string role, SteamP2PSession session, CoopGameplaySync gameplaySync,
@@ -102,6 +113,8 @@ namespace osu.Game.Online.Steam
             gameplaySync.GameplayStartReceived += onGameplayStart;
             inputSync.PeerCursorMoved += _ => receivedCursorFrames++;
             inputSync.PeerTap += (_, __) => receivedTapFrames++;
+            session.MapRequestReceived += onMapRequestReceived;
+            session.MapRequestAccepted += onMapRequestAccepted;
             session.RoomCode.BindValueChanged(onRoomCodeChanged);
             session.State.BindValueChanged(onSessionStateChanged);
         }
@@ -221,6 +234,34 @@ namespace osu.Game.Online.Steam
                     // progress arrives via the session-state callback (peer connection established).
                     if (phaseTime > PhaseTimeout)
                         Fail("peer never connected (timed out waiting for the session to become Connected).");
+
+                    break;
+
+                case Phase.AwaitMapRequest:
+                    // host side: waiting for the client to accept the free-mode map request (the client's
+                    // recipient prompt UI is showing meanwhile; its auto-accept fires MapRequestAccepted).
+                    if (mapRequestAccepted)
+                    {
+                        Log("client accepted the map request — broadcasting the gameplay start.");
+                        StartGameplayRound();
+                    }
+                    else if (phaseTime > PhaseTimeout)
+                        Fail("client never accepted the map request.");
+
+                    break;
+
+                case Phase.AwaitMapRequestPrompt:
+                    // client side: waiting for the host's map request; once received (the recipient prompt
+                    // UI is showing), dwell briefly so the prompt is visibly up, then auto-accept.
+                    if (mapRequestReceived && !autoAccepted && now >= mapRequestReceivedAt.AddSeconds(MapRequestAutoAcceptDwellSeconds))
+                    {
+                        autoAccepted = true;
+                        Log($"recipient prompt was up for {MapRequestAutoAcceptDwellSeconds}s; auto-accepting (simulating the Accept click).");
+                        session.RespondToMapRequest(accept: true);
+                        SetPhase(Phase.AwaitStart);
+                    }
+                    else if (phaseTime > PhaseTimeout)
+                        Fail("host never sent a map request.");
 
                     break;
 
@@ -356,24 +397,25 @@ namespace osu.Game.Online.Steam
 
                 if (isHost)
                 {
-                    if (!gameplaySync.BroadcastGameplayStart(AutotestBeatmapOnlineId, AutotestBeatmapHash))
+                    // free-mode map-request leg (live UI exercise): send a synthetic request; the client's
+                    // recipient prompt shows and auto-accepts after a dwell, and the resulting
+                    // MapRequestAccepted drives the gameplay-start broadcast (StartGameplayRound).
+                    if (!session.SendMapRequest(CreateAutotestMapRequest()))
                     {
-                        Fail("host failed to broadcast the gameplay-start packet.");
+                        Fail("host failed to send the autotest map request.");
                         return;
                     }
 
-                    Log($"broadcast gameplay start (map {AutotestBeatmapOnlineId}).");
-                    gameplaySync.SendPlayerReady();
-                    Log("sent player-ready confirmation.");
-                    SetPhase(Phase.Handshake);
+                    Log($"sent free-mode map request ('{AutotestBeatmapTitle}') — waiting for client accept.");
+                    SetPhase(Phase.AwaitMapRequest);
                 }
                 else
                 {
                     // roles are assigned deterministically by the session on connect (client = Tap),
                     // so no manual SwitchRole workaround is needed here any more.
-                    // the ready confirmation is deliberately NOT sent here: CoopGameplaySync only has an
-                    // active round once the host's gameplay-start packet arrives (see onGameplayStart).
-                    SetPhase(Phase.AwaitStart);
+                    // wait for the host's map request: the recipient prompt UI shows, then we auto-accept
+                    // (simulating the Accept click) before the gameplay-start packet can arrive.
+                    SetPhase(Phase.AwaitMapRequestPrompt);
                 }
 
                 return;
@@ -384,6 +426,47 @@ namespace osu.Game.Online.Steam
             {
                 Fail("peer connection lost mid-test.");
             }
+        }
+
+        /// <summary>Host side, after the client accepted the map request: announce the round exactly
+        /// like the real free-mode flow does (gameplay-start broadcast + ready confirmation).</summary>
+        private void StartGameplayRound()
+        {
+            if (!gameplaySync.BroadcastGameplayStart(AutotestBeatmapOnlineId, AutotestBeatmapHash))
+            {
+                Fail("host failed to broadcast the gameplay-start packet.");
+                return;
+            }
+
+            Log($"broadcast gameplay start (map {AutotestBeatmapOnlineId}).");
+            gameplaySync.SendPlayerReady();
+            Log("sent player-ready confirmation.");
+            SetPhase(Phase.Handshake);
+        }
+
+        private static CoopMapRequestInfo CreateAutotestMapRequest() => new()
+        {
+            BeatmapId = AutotestBeatmapOnlineId,
+            SetOrderId = 7654321,
+            DurationMs = 123456,
+            StarRating = 5.43f,
+            ModTypes = { "HD", "DT" },
+            Title = AutotestBeatmapTitle,
+            Artist = "Autotest Artist",
+            DifficultyName = "Insane",
+        };
+
+        private void onMapRequestReceived(CoopMapRequestInfo info)
+        {
+            mapRequestReceived = true;
+            mapRequestReceivedAt = DateTimeOffset.Now;
+            Log($"map request received ('{info?.Title ?? "(null)"}') — recipient prompt UI should be showing now.");
+        }
+
+        private void onMapRequestAccepted()
+        {
+            mapRequestAccepted = true;
+            Log("map request accepted by the client.");
         }
 
         private void onGameplayStart(int beatmapOnlineId, string beatmapHash)
@@ -482,6 +565,8 @@ namespace osu.Game.Online.Steam
             gameplaySync.PeerReadyReceived -= onPeerReady;
             gameplaySync.GameplayCompleteReceived -= onPeerCompleted;
             gameplaySync.GameplayStartReceived -= onGameplayStart;
+            session.MapRequestReceived -= onMapRequestReceived;
+            session.MapRequestAccepted -= onMapRequestAccepted;
 
             base.Dispose(isDisposing);
         }

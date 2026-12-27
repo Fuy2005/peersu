@@ -8,6 +8,7 @@ using osu.Framework.Allocation;
 using osu.Framework.Graphics;
 using osu.Framework.Graphics.Containers;
 using osu.Framework.Graphics.Sprites;
+using osu.Framework.Logging;
 using osuTK;
 using osuTK.Graphics;
 using osu.Game.Graphics.Sprites;
@@ -33,6 +34,12 @@ namespace osu.Game.Overlays
         private OsuSpriteText metaText;
         private RoundedButton acceptButton;
         private DangerousRoundedButton denyButton;
+
+        // Bugfix (overlay never appeared): Drawable.IsPresent is alpha-based, and UpdateSubTree() skips both
+        // Scheduler tasks AND Update() while a drawable is invisible (Alpha <= ~0.0001). This component starts
+        // at Alpha = 0, so the original Schedule(ShowRequest)-style show path could never run. Transforms still
+        // process while invisible and session events fire on the update thread, so Show/Hide are invoked
+        // directly from the event handlers below (no latching, no Update() override).
 
         public CoopMapRequestOverlay(SteamP2PSession session)
         {
@@ -94,12 +101,13 @@ namespace osu.Game.Overlays
                                 acceptButton = new RoundedButton
                                 {
                                     Text = "Accept",
-                                    Action = () => Schedule(onAccept),
+                                    // Button actions fire from input on the update thread — invoke directly (no Schedule).
+                                    Action = onAccept,
                                 },
                                 denyButton = new DangerousRoundedButton
                                 {
                                     Text = "Deny",
-                                    Action = () => Schedule(onDeny),
+                                    Action = onDeny,
                                 },
                             },
                         },
@@ -121,13 +129,27 @@ namespace osu.Game.Overlays
             session.MapRequestDismissed -= onMapRequestDismissed;
         }
 
-        private void onMapRequestReceived(CoopMapRequestInfo info) => Schedule(() => ShowRequest(info));
+        // Diagnostic logs stay Verbose: OsuGame.forwardGeneralLogToNotifications posts every Important-level
+        // entry as an on-screen error notification, which would double up over this overlay.
+        private void onMapRequestReceived(CoopMapRequestInfo info)
+        {
+            Logger.Log($"Peersu!: overlay event MapRequestReceived fired for '{info?.Title ?? "(null)"}' — showing prompt.", level: LogLevel.Verbose);
+            ShowRequest(info);
+        }
 
-        private void onMapRequestCancelled() => Schedule(HideOverlay);
+        private void onMapRequestCancelled()
+        {
+            Logger.Log("Peersu!: overlay event MapRequestCancelled fired — hiding prompt.", level: LogLevel.Verbose);
+            HideOverlay();
+        }
 
         // Bugfix (free-mode load deadlock): an unanswered prompt self-dismisses after the session's
         // incoming timeout — close the overlay so the player isn't left staring at a dead prompt.
-        private void onMapRequestDismissed() => Schedule(HideOverlay);
+        private void onMapRequestDismissed()
+        {
+            Logger.Log("Peersu!: overlay event MapRequestDismissed fired — hiding prompt.", level: LogLevel.Verbose);
+            HideOverlay();
+        }
 
         private void ShowRequest(CoopMapRequestInfo info)
         {
@@ -159,20 +181,28 @@ namespace osu.Game.Overlays
             metaText.Text = meta;
 
             this.FadeIn(200, Easing.Out);
+
+            Logger.Log($"Peersu!: recipient prompt is now SHOWING ('{info.Title}' — FadeIn started).", level: LogLevel.Verbose);
         }
 
         private void onAccept()
         {
+            Logger.Log("Peersu!: overlay Accept clicked — responding accept to peer.", level: LogLevel.Verbose);
             session.RespondToMapRequest(true);
             HideOverlay();
         }
 
         private void onDeny()
         {
+            Logger.Log("Peersu!: overlay Deny clicked — responding deny to peer.", level: LogLevel.Verbose);
             session.RespondToMapRequest(false);
             HideOverlay();
         }
 
-        private void HideOverlay() => this.FadeOut(200, Easing.Out);
+        private void HideOverlay()
+        {
+            this.FadeOut(200, Easing.Out);
+            Logger.Log("Peersu!: recipient prompt hidden (FadeOut started).", level: LogLevel.Verbose);
+        }
     }
 }

@@ -154,6 +154,9 @@ namespace osu.Game.Overlays
             // bugfix: the pill used to appear only after toggling the setting off/on while already
             // connected — watch the session state so connecting with the setting already on shows it
             // immediately (and dropping the connection hides it again).
+            // Direct invocation (not Schedule): session state transitions fire on the update thread, and this pill
+            // is a VisibilityContainer that starts Hidden — while hidden its Alpha is 0, so UpdateSubTree() skips
+            // its Scheduler entirely and any queued delegate would never run (the pill could not appear on connect).
             if (session != null)
                 session.State.ValueChanged += onSessionStateChanged;
 
@@ -161,7 +164,7 @@ namespace osu.Game.Overlays
             updateVisibility();
         }
 
-        private void onSessionStateChanged(ValueChangedEvent<SteamSessionState> state) => Schedule(updateVisibility);
+        private void onSessionStateChanged(ValueChangedEvent<SteamSessionState> state) => updateVisibility();
 
         protected override void Dispose(bool isDisposing)
         {

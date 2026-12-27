@@ -152,13 +152,16 @@ namespace osu.Game.Overlays
 
             background.Colour = new Color4(20, 20, 30, 230);
 
-            session.State.BindValueChanged(_ => Schedule(UpdateVisibility), true);
+            // Direct invocation (not Schedule): these bindables fire on the update thread, and this panel ends up
+            // hidden (Alpha 0) after its first FadeOut — while not present, UpdateSubTree() skips the Scheduler
+            // entirely, so a queued delegate would never run and the panel could not reappear on mode/state changes.
+            session.State.BindValueChanged(_ => UpdateVisibility(), true);
             songSelectSync.State.BindValueChanged(onSyncStateChanged, true);
 
             // The local song-select mode can flip (Free <-> Mirrored) without State changing — re-evaluate
             // visibility so the mirror shows up once this peer opts into Mirrored and hides again when it
             // returns to Free (or becomes the driver).
-            session.LocalSongSelectMode.BindValueChanged(_ => Schedule(UpdateVisibility), true);
+            session.LocalSongSelectMode.BindValueChanged(_ => UpdateVisibility(), true);
         }
 
         protected override void Dispose(bool isDisposing)

@@ -647,6 +647,16 @@ namespace osu.Game
 
             Logger.Log("Peersu!: client is not on the main menu or song select; auto-start skipped.", level: LogLevel.Important);
 
+            // Peersu! M9 live autotest mode: a fresh data dir boots into FirstRunSetup with no beatmap, so
+            // no UI path can start gameplay — but aborting the round would strand the driver's ready /
+            // pause / exit handshake assertions ("no active co-op round"). Keep the round alive there;
+            // real players still get the abort so they aren't stuck in a phantom active state.
+            if (peersuAutotestActive)
+            {
+                Logger.Log("Peersu!: autotest mode — keeping the round active despite no startable screen.", level: LogLevel.Important);
+                return;
+            }
+
             // Peersu!: no screen here can start the round — abort it so the client doesn't stay stuck
             // in "gameplay active" state (the host releases its own hold via the ready-timeout fallback).
             PeersuGameplaySync.AbortRound();
@@ -668,6 +678,9 @@ namespace osu.Game
         // Peersu! (GOALS.md Part 2): the recipient remembers the incoming Free-mode map request so the
         // requester's mods can be adopted on Accept (see onPeersuMapRequestResponded).
         private CoopMapRequestInfo peersuPendingMapRequest;
+
+        // Peersu! M9 live-autotest mode flag — set while loading when PEERSU_AUTOTEST_ROLE is present.
+        private bool peersuAutotestActive;
 
         private void onPeersuMapRequestReceived(CoopMapRequestInfo info)
         {
@@ -1432,6 +1445,10 @@ namespace osu.Game
             // Peersu! M9: live two-window autotest harness — headlessly drives the lobby/relay/
             // handshake sequence when launched with --peersu-autotest host|client.
             string autotestRole = Environment.GetEnvironmentVariable("PEERSU_AUTOTEST_ROLE");
+
+            // Peersu! M9 live-autotest mode flag (PEERSU_AUTOTEST_ROLE): a fresh data dir boots into
+            // FirstRunSetup where no UI path can start gameplay; see onPeersuGameplayStartRequested.
+            peersuAutotestActive = !string.IsNullOrEmpty(autotestRole);
 
             if (!string.IsNullOrEmpty(autotestRole))
                 loadComponentSingleFile(new PeersuAutotestDriver(autotestRole, PeersuSession, PeersuGameplaySync, PeersuInputSync, IsSteamAvailable, Exit), Add);
