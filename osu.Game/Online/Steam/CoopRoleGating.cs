@@ -46,5 +46,25 @@ namespace osu.Game.Online.Steam
                 return session != null && session.IsCoopSessionActive && session.LocalRole.Value != CoopRole.Aim;
             }
         }
+
+        /// <summary>
+        /// Whether local hit-circle registration must ignore cursor position — true for the AimBias
+        /// Tapper only. On their client the drawn cursor is the network-injected Aim peer position, so
+        /// hover-gating every click against that stream turns cursor lag/stutter into missed hit
+        /// registrations (live-verified). The Aimer holds simulation authority in AimBias and reconciles
+        /// any diff via MSG_JUDGMENT_SYNC, so the Tapper judges by timing alone. Outside an active
+        /// AimBias session as the Tap role this is false and vanilla hover gating applies.
+        /// </summary>
+        public static bool TapJudgementIgnoresCursor
+        {
+            get
+            {
+                var session = SteamP2PSession.Current;
+                return session != null
+                       && session.IsCoopSessionActive
+                       && session.SyncBias.Value == CoopSyncBias.AimBias
+                       && session.LocalRole.Value == CoopRole.Tap;
+            }
+        }
     }
 }

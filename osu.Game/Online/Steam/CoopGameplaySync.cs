@@ -205,7 +205,10 @@ namespace osu.Game.Online.Steam
 
             double timestamp = data.ReadDoubleAt(2);
 
-            if (double.IsNaN(timestamp) || double.IsInfinity(timestamp) || (data[1] == PLAYBACK_SKIP && timestamp < 0))
+            // Peersu! bugfix (intro skip sync): only NaN/Infinity are invalid — negative song-times are
+            // legitimate for pre-roll pauses and intro skips whose post-skip clock position is still
+            // pre-zero. Stale/negative targets are handled receiver-side by the forward-only stale guard.
+            if (double.IsNaN(timestamp) || double.IsInfinity(timestamp))
                 return false;
 
             control = data[1];
@@ -576,9 +579,11 @@ namespace osu.Game.Online.Steam
         {
             bool exitDuringInactiveRound = control == CoopProtocol.PLAYBACK_EXIT && session.IsCoopSessionActive;
 
+            // Peersu! bugfix (intro skip sync): negative song-times are legitimate for PLAYBACK_SKIP —
+            // the post-skip clock position can still be pre-zero during a long lead-in/countdown (live-verified:
+            // -2931 ms on "everything i wanted"), and refusing them made every intro skip fail to send.
             if (disposed || (!IsActive && !exitDuringInactiveRound) || control > CoopProtocol.PLAYBACK_SKIP
-                          || double.IsNaN(timestampMs) || double.IsInfinity(timestampMs)
-                          || (control == CoopProtocol.PLAYBACK_SKIP && timestampMs < 0))
+                          || double.IsNaN(timestampMs) || double.IsInfinity(timestampMs))
                 return false;
 
             return session.SendMessage(CoopProtocol.PlaybackControlPayload(control, timestampMs));

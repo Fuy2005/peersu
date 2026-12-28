@@ -1805,8 +1805,9 @@ namespace osu.Game.Tests.Online.Steam
 
         /// <summary>
         /// All five playback controls (pause/resume/restart/exit/skip) round-trip in both directions
-        /// with exact timestamps; negative pre-roll pause times are accepted, while negative skip
-        /// targets and unknown control codes are refused.
+        /// with exact timestamps; negative pre-roll times are accepted for both pause and skip (the
+        /// post-skip clock position can still be pre-zero during a long lead-in), while NaN targets
+        /// and unknown control codes are refused.
         /// </summary>
         [Test]
         public void Test_PlaybackControlRoundTripBothDirectionsAndInvalidCodeRejection()
@@ -1850,12 +1851,13 @@ namespace osu.Game.Tests.Online.Steam
                 PumpUntil(() => hostControls.Count == 3);
                 Assert.That(hostControls[2], Is.EqualTo((CoopProtocol.PLAYBACK_PAUSE, -5d)));
 
-                // Skip targets remain non-negative.
-                Assert.That(clientSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_SKIP, -5), Is.False);
-                clientSession.SendMessage(CoopProtocol.PlaybackControlPayload(CoopProtocol.PLAYBACK_SKIP, -5));
-
-                Pump(300);
-                Assert.That(hostControls.Count, Is.EqualTo(3), "invalid skip targets never reach PlaybackControlReceived");
+                // Peersu! bugfix (intro skip sync): intro skips during the lead-in legitimately carry a
+                // negative post-skip clock position (live-verified: -2931 ms on "everything i wanted").
+                // Refusing them made every intro skip fail to send — they must round-trip verbatim now.
+                Assert.That(clientSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_SKIP, -5), Is.True);
+                PumpUntil(() => hostControls.Count == 4);
+                Assert.That(hostControls[3], Is.EqualTo((CoopProtocol.PLAYBACK_SKIP, -5d)),
+                    "negative intro-skip targets reach the peer verbatim");
                 Assert.That(clientControls.Count, Is.EqualTo(3));
             }
             finally
@@ -2694,6 +2696,14 @@ namespace osu.Game.Tests.Online.Steam
                 Assert.That(clientSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_SKIP, 12450.5), Is.True);
                 PumpUntil(() => hostControls.Count == 1);
                 Assert.That(hostControls[0], Is.EqualTo((CoopProtocol.PLAYBACK_SKIP, 12450.5)));
+
+                // Peersu! bugfix (intro skip sync): a pre-zero lead-in target — the post-skip clock
+                // position can still be negative during a long countdown (live-verified: -2931 ms on
+                // "everything i wanted", where every intro skip failed to send) — must mirror verbatim.
+                Assert.That(hostSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_SKIP, -2931), Is.True);
+                PumpUntil(() => clientControls.Count == 2);
+                Assert.That(clientControls[1], Is.EqualTo((CoopProtocol.PLAYBACK_SKIP, -2931d)),
+                    "negative intro-skip targets mirror across the wire");
 
                 // --- mid-round progression under AimBias: the authoritative Aimer's judgment correction
                 // flows to the non-authoritative Tapper (the same channel that reconciles real clicks).

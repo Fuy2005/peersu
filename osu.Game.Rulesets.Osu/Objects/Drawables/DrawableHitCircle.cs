@@ -1,4 +1,4 @@
-﻿// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
 // See the LICENCE file in the repository root for full licence text.
 
 using System;
@@ -12,6 +12,7 @@ using osu.Framework.Input.Bindings;
 using osu.Framework.Input.Events;
 using osu.Framework.Utils;
 using osu.Game.Graphics.Containers;
+using osu.Game.Online.Steam;
 using osu.Game.Rulesets.Judgements;
 using osu.Game.Rulesets.Objects.Drawables;
 using osu.Game.Rulesets.Osu.Configuration;
@@ -294,7 +295,12 @@ namespace osu.Game.Rulesets.Osu.Objects.Drawables
                         else
                             ClosestPressPosition = e.ScreenSpaceMousePosition;
 
-                        if (IsHovered)
+                        // Peersu! bugfix (AimBias hit registration): the Tapper's cursor position is
+                        // network-injected from the Aim peer, so hover-gating clicks against that stream
+                        // turns cursor lag/stutter into missed registrations. In AimBias the Aimer holds
+                        // simulation authority and reconciles any diff via MSG_JUDGMENT_SYNC — judge by
+                        // timing alone instead of requiring the injected cursor to be over the circle.
+                        if (IsHovered || CoopRoleGating.TapJudgementIgnoresCursor)
                         {
                             Hit();
                             HitAction ??= e.Action;
