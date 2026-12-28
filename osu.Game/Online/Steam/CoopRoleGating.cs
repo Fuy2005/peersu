@@ -48,14 +48,12 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
-        /// Whether local hit-circle registration must ignore cursor position — true for the AimBias
-        /// Tapper only. On their client the drawn cursor is the network-injected Aim peer position, so
-        /// hover-gating every click against that stream turns cursor lag/stutter into missed hit
-        /// registrations (live-verified). The Aimer holds simulation authority in AimBias and reconciles
-        /// any diff via MSG_JUDGMENT_SYNC, so the Tapper judges by timing alone. Outside an active
-        /// AimBias session as the Tap role this is false and vanilla hover gating applies.
+        /// Whether the local player holds the Tap role in an active AimBias co-op session. Shared by the
+        /// hit-registration gating (<see cref="TapJudgementIgnoresCursor"/>) and the Aim-bias tapper cursor
+        /// opacity setting, so both features key off exactly the same client state. Outside an active
+        /// AimBias session as the Tap role this is false.
         /// </summary>
-        public static bool TapJudgementIgnoresCursor
+        public static bool IsAimBiasTapper
         {
             get
             {
@@ -66,5 +64,15 @@ namespace osu.Game.Online.Steam
                        && session.LocalRole.Value == CoopRole.Tap;
             }
         }
+
+        /// <summary>
+        /// Whether local hit-circle registration must ignore cursor position — true for the AimBias
+        /// Tapper only. On their client the drawn cursor is the network-injected Aim peer position, so
+        /// hover-gating every click against that stream turns cursor lag/stutter into missed hit
+        /// registrations (live-verified). The Aimer holds simulation authority in AimBias and reconciles
+        /// any diff via MSG_JUDGMENT_SYNC, so the Tapper judges by timing alone. Outside an active
+        /// AimBias session as the Tap role this is false and vanilla hover gating applies.
+        /// </summary>
+        public static bool TapJudgementIgnoresCursor => IsAimBiasTapper;
     }
 }

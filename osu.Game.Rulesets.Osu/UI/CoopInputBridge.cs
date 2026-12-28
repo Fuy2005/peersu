@@ -6,6 +6,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using osu.Framework.Bindables;
 using osu.Framework.Development;
 using osu.Framework.Graphics;
 using osu.Framework.Input.StateChanges;
@@ -88,6 +89,12 @@ namespace osu.Game.Rulesets.Osu.UI
         private bool cursorGateOverridden;
         private bool tapGateOverridden;
 
+        // Peersu!: Aim-bias tapper cursor opacity — the user setting applied to the gameplay cursor while the
+        // local client is the AimBias Tap role, plus the alpha value this bridge last wrote (null = never
+        // written) so restoring is a one-shot and replay/spectator fades keep ownership when we stand down.
+        private readonly Bindable<float> tapperCursorOpacity;
+        private float? lastWrittenTapperCursorAlpha;
+
         // Local hit prediction state (TapBias Aim role): objects already auto-judged locally, plus the
         // pending release of a predicted press (held briefly, then released in Update()).
         private readonly HashSet<OsuHitObject> predictedHitObjects = new();
@@ -104,13 +111,14 @@ namespace osu.Game.Rulesets.Osu.UI
         private Vector2? lastCapturedCursor;
         private double lastCapturedCursorTime;
 
-        public CoopInputBridge(OsuInputManager inputManager, OsuPlayfield playfield, CoopInputSync inputSync, CoopGameplaySync gameplaySync, IFrameStableClock gameplayClock, IReadOnlyList<Mod> mods)
+        public CoopInputBridge(OsuInputManager inputManager, OsuPlayfield playfield, CoopInputSync inputSync, CoopGameplaySync gameplaySync, IFrameStableClock gameplayClock, IReadOnlyList<Mod> mods, Bindable<float> tapperCursorOpacity)
         {
             this.inputManager = inputManager;
             this.playfield = playfield;
             this.inputSync = inputSync;
             this.gameplaySync = gameplaySync;
             this.gameplayClock = gameplayClock;
+            this.tapperCursorOpacity = tapperCursorOpacity;
 
             relaxActive = mods != null && mods.Any(m => m is OsuModRelax);
             autopilotActive = mods != null && mods.Any(m => m is OsuModAutopilot);
@@ -135,11 +143,13 @@ namespace osu.Game.Rulesets.Osu.UI
                 clearQueuedRemoteInput();
                 restoreCursorGate();
                 restoreTapGate();
+                restoreTapperCursorOpacity();
                 drainPendingPredictedPress();
                 return;
             }
 
             applyRoleGating();
+            applyTapperCursorOpacity();
             applyRemoteInput();
             captureLocalInput();
             updateLocalHitPrediction();
@@ -160,6 +170,7 @@ namespace osu.Game.Rulesets.Osu.UI
             {
                 restoreCursorGate();
                 restoreTapGate();
+                restoreTapperCursorOpacity();
             }
 
             base.Dispose(isDisposing);
@@ -219,6 +230,38 @@ namespace osu.Game.Rulesets.Osu.UI
                 inputManager.AllowUserTapInputs = true;
                 tapGateOverridden = false;
             }
+        }
+
+        /// <summary>
+        /// Peersu!: "Aim-bias tapper cursor opacity" setting. On the Tap client of an AimBias session the drawn
+        /// gameplay cursor is the network-injected Aimer position, so users can dim it to tell it apart from their
+        /// own input; this applies the setting to <see cref="Playfield.Cursor"/>'s container alpha (which multiplies
+        /// through to the cursor skin, trail and ripples). Written every frame while dimming so transient fades
+        /// cannot override the setting, and written once more to restore full opacity when the condition ends. The
+        /// replay path owns cursor alpha exclusively and this bridge stands down there (<see cref="Update"/>), so
+        /// no fight is possible; outside an AimBias session as Tap role nothing is ever written.
+        /// </summary>
+        private void applyTapperCursorOpacity()
+        {
+            if (tapperCursorOpacity == null || playfield.Cursor == null)
+                return;
+
+            float target = CoopRoleGating.IsAimBiasTapper ? Math.Clamp(tapperCursorOpacity.Value, 0f, 1f) : 1f;
+
+            if (target < 1f || lastWrittenTapperCursorAlpha != null)
+            {
+                playfield.Cursor.Alpha = target;
+                lastWrittenTapperCursorAlpha = target;
+            }
+        }
+
+        private void restoreTapperCursorOpacity()
+        {
+            if (lastWrittenTapperCursorAlpha == null || playfield.Cursor == null)
+                return;
+
+            playfield.Cursor.Alpha = 1f;
+            lastWrittenTapperCursorAlpha = null;
         }
 
         #endregion

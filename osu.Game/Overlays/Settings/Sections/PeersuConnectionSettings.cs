@@ -93,6 +93,16 @@ namespace osu.Game.Overlays.Settings.Sections
             showPingCounterItem.Current = config.GetBindable<bool>(OsuSetting.PeersuShowPingCounter);
             AddInternal(showPingCounterItem);
 
+            // Peersu!: dims the gameplay cursor on the AimBias Tap client (there the drawn cursor is the
+            // network-injected Aimer position). 0–100%, applied live by CoopInputBridge during co-op rounds.
+            AddInternal(new SettingsItemV2(new FormSliderBar<float>
+            {
+                Caption = "Aim-bias tapper cursor opacity",
+                Current = config.GetBindable<float>(OsuSetting.PeersuAimBiasTapperCursorOpacity),
+                KeyboardStep = 0.01f,
+                DisplayAsPercentage = true,
+            }));
+
             // osu! account sign-in state (scores / personal bests are tied to the signed-in account).
             AddInternal(osuAccountStatusText = new OsuSpriteText
             {

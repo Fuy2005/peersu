@@ -82,6 +82,8 @@ namespace osu.Game.Configuration
             SetDefault(OsuSetting.PeersuToken, string.Empty);
             SetDefault(OsuSetting.PeersuShowPeerMenuCursor, true);
             SetDefault(OsuSetting.PeersuShowPingCounter, true);
+            // Peersu!: AimBias Tap-role gameplay-cursor opacity (0–1, shown as a percentage slider). 1 = fully opaque.
+            SetDefault(OsuSetting.PeersuAimBiasTapperCursorOpacity, 1f, 0f, 1f, 0.01f);
 
             SetDefault(OsuSetting.AutomaticallyDownloadMissingBeatmaps, true);
 
@@ -388,6 +390,14 @@ namespace osu.Game.Configuration
         /// smoothed round-trip time) while a co-op session is connected. Off by default.
         /// </summary>
         PeersuShowPingCounter,
+
+        /// <summary>
+        /// Opacity (0–1) of the gameplay cursor on the Tap client while an AimBias co-op session is
+        /// active — there the drawn cursor is the network-injected Aimer position, so users can dim it
+        /// to tell it apart from their own input. 1 = fully opaque (default); only applied by
+        /// CoopInputBridge during co-op rounds and surfaced as a percentage slider in Peersu! settings.
+        /// </summary>
+        PeersuAimBiasTapperCursorOpacity,
         MenuCursorSize,
         GameplayCursorSize,
         AutoCursorSize,

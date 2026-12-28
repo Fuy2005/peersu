@@ -2064,6 +2064,83 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
+        /// Intro-skip handshake journey (live desync regression: the "everything i wanted" skip at -2931 ms
+        /// fired while the VM client's map hadn't started — that skip vanished one-sided and the two clocks
+        /// diverged permanently): a peer intro skip received before the receiving client's gameplay clock has
+        /// started must be queued instead of dropped, consumed exactly once when that round is accepted (what
+        /// Player.startHeldGameplayClock does after its clock Reset), never inherited by a fresh round
+        /// announcement, and cleared on deactivation.
+        /// </summary>
+        [Test]
+        public void Test_IntroSkipQueuedUntilRoundAcceptanceAndConsumedExactlyOnce()
+        {
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            try
+            {
+                // Pre-Steps: no active round — playback controls are refused and nothing is queued anywhere.
+                MakeClientMirrorTheHost();
+                Assert.That(clientSync.PendingPlaybackSkipTimestampMs, Is.Null);
+                Assert.That(hostSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_SKIP, -2931), Is.False,
+                    "playback control requires an active round");
+
+                // Round announcement: both sides activate while the client's gameplay clock has not started —
+                // its Player is still loading/holding (the exact window of the live desync).
+                var clientControls = new List<(byte control, double target)>();
+                clientSync.PlaybackControlReceived += (control, target) => clientControls.Add((control, target));
+
+                Assert.That(hostSync.BroadcastGameplayStart(5150, "intro-skip-handshake"), Is.True);
+                PumpUntil(() => hostSync.IsActive && clientSync.IsActive);
+
+                // Trigger: the driver fires an intro skip during the lead-in (negative song time is valid there).
+                Assert.That(hostSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_SKIP, -2931), Is.True);
+                PumpUntil(() => clientControls.Count == 1 && clientSync.PendingPlaybackSkipTimestampMs != null);
+
+                // The skip still reaches the live receiver event AND is queued for acceptance — never silently
+                // dropped one-sided. Loopback has no self-echo, so the sender's queue stays clean.
+                Assert.That(clientControls[0].control, Is.EqualTo(CoopProtocol.PLAYBACK_SKIP));
+                Assert.That(clientControls[0].target, Is.EqualTo(-2931), "the skip target round-trips exactly");
+                Assert.That(clientSync.PendingPlaybackSkipTimestampMs, Is.EqualTo(-2931),
+                    "a skip received before clock start must be queued until the round is accepted");
+                Assert.That(hostSync.PendingPlaybackSkipTimestampMs, Is.Null);
+
+                // Acceptance: consume applies it exactly once (what Player.startHeldGameplayClock does after Reset).
+                Assert.That(clientSync.ConsumePendingPlaybackSkip(), Is.EqualTo(-2931));
+                Assert.That(clientSync.PendingPlaybackSkipTimestampMs, Is.Null);
+                Assert.That(clientSync.ConsumePendingPlaybackSkip(), Is.Null, "a consumed skip must never re-apply");
+
+                // A queued target must not leak into the next round: queue one, then announce a fresh round.
+                Assert.That(hostSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_SKIP, -1500), Is.True);
+                PumpUntil(() => clientControls.Count == 2 && clientSync.PendingPlaybackSkipTimestampMs == -1500);
+
+                Assert.That(hostSync.BroadcastGameplayStart(5151, "intro-skip-handshake-2"), Is.True);
+                PumpUntil(() => hostSync.IsActive && clientSync.IsActive && clientSync.PendingPlaybackSkipTimestampMs == null);
+                Assert.That(clientControls.Count, Is.EqualTo(2), "the fresh round announcement queues nothing");
+
+                // Post-Steps: deactivation clears a queued target too — queue one skip in the final round, then complete.
+                Assert.That(hostSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_SKIP, -800), Is.True);
+                PumpUntil(() => clientControls.Count == 3 && clientSync.PendingPlaybackSkipTimestampMs == -800);
+
+                hostSync.SendPlayerReady();
+                clientSync.SendPlayerReady();
+                PumpUntil(() => hostSync.BothPlayersReady && clientSync.BothPlayersReady);
+
+                hostSync.SendGameplayComplete(CoopProtocol.GAMEPLAY_OUTCOME_COMPLETED);
+                clientSync.SendGameplayComplete(CoopProtocol.GAMEPLAY_OUTCOME_COMPLETED);
+                PumpUntil(() => !hostSync.IsActive && !clientSync.IsActive);
+
+                Assert.That(clientSync.PendingPlaybackSkipTimestampMs, Is.Null,
+                    "deactivation must clear a queued skip so it can never apply to whatever comes next");
+            }
+            finally
+            {
+                hostSync.Dispose();
+                clientSync.Dispose();
+            }
+        }
+
+        /// <summary>
         /// Judgment sync follows simulation authority and round-trips every non-None grade across
         /// both bias directions; a negative hit index is rejected by the receiver's parser.
         /// </summary>

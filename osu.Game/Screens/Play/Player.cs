@@ -1550,6 +1550,18 @@ namespace osu.Game.Screens.Play
 
             GameplayClockContainer.Reset(startClock: true);
 
+            // Peersu! (intro-skip handshake): apply an intro skip the peer fired while this client was still
+            // loading/holding, now that this round is accepted and its clock has started. Reset above moved the
+            // clock back to its start position, so a live seek applied before it ran is re-applied here from the
+            // queue; the forward-only guard keeps a target this clock already passed from rewinding it.
+            double? pendingSkip = peersuGameplaySync?.ConsumePendingPlaybackSkip();
+
+            if (pendingSkip.HasValue && GameplayClockContainer.CurrentTime < pendingSkip.Value)
+            {
+                Logger.Log($"Peersu!: applying queued peer intro skip at {pendingSkip.Value:F0} ms on round acceptance.");
+                GameplayClockContainer.Seek(pendingSkip.Value);
+            }
+
             // Peersu! Part 5: clear any stale correction / deferral state and start the authoritative HUD
             // snapshot loop (both no-op outside an active co-op round).
             peersuLocalResults.Clear();

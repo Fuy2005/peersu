@@ -381,6 +381,32 @@ namespace osu.Game.Online.Steam
         /// <summary>Whether the peer has reported completion.</summary>
         public bool PeerPlayerCompleted { get; private set; }
 
+        /// <summary>
+        /// Peersu! (intro-skip handshake): a peer intro skip that arrived before this client's round was
+        /// accepted (its gameplay clock not yet started) is queued here instead of being dropped. The fresh
+        /// Player consumes it via <see cref="ConsumePendingPlaybackSkip"/> once its clock starts, so an intro
+        /// skip fired during the peer's load can never desync one client from the other — live-verified
+        /// failure: a skip broadcast while the VM client's map hadn't started was silently dropped
+        /// one-sided and the two clocks diverged permanently. Cleared on every round reset / restart /
+        /// deactivation so a stale target can never leak into a later round.
+        /// </summary>
+        private double? pendingPlaybackSkipTimestampMs;
+
+        /// <summary>The song-time (ms) of a queued peer intro skip awaiting round acceptance, if any.</summary>
+        public double? PendingPlaybackSkipTimestampMs => pendingPlaybackSkipTimestampMs;
+
+        /// <summary>
+        /// Consumes and returns the queued intro-skip target (if any), clearing it. Player calls this once its
+        /// gameplay clock starts (round accepted) so a skip received before load is applied exactly once; later
+        /// callers get null. Returns null when nothing is queued.
+        /// </summary>
+        public double? ConsumePendingPlaybackSkip()
+        {
+            double? target = pendingPlaybackSkipTimestampMs;
+            pendingPlaybackSkipTimestampMs = null;
+            return target;
+        }
+
         /// <summary>Most recent total score reported by the peer (for HUD reconciliation).</summary>
         public long PeerTotalScore { get; private set; }
 
@@ -557,6 +583,10 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public void ResetRoundReadyState()
         {
+            // Peersu! (intro-skip handshake): a restart is a fresh run — drop any queued peer skip so the new
+            // player instance's clock start can never re-apply a target from the previous run.
+            pendingPlaybackSkipTimestampMs = null;
+
             if (disposed || !IsActive)
                 return;
 
@@ -744,6 +774,16 @@ namespace osu.Game.Online.Steam
                     return;
                 }
 
+                // Peersu! (intro-skip handshake): queue every SKIP so it survives until this client's round is
+                // accepted and its clock starts. A live Player subscriber still applies it immediately via the
+                // event below; when no clock exists yet (peer still loading/holding) the queued copy is consumed
+                // by Player.startHeldGameplayClock instead of being lost one-sided (the desync this fixes).
+                if (control == CoopProtocol.PLAYBACK_SKIP)
+                {
+                    pendingPlaybackSkipTimestampMs = timestampMs;
+                    Logger.Log($"Peersu!: peer intro skip at {timestampMs:F0} ms queued — applies when this client's round is accepted.");
+                }
+
                 PlaybackControlReceived?.Invoke(control, timestampMs);
                 return;
             }
@@ -792,6 +832,8 @@ namespace osu.Game.Online.Steam
             PeerPlayerCompleted = false;
             PeerTotalScore = 0;
             PeerHealth = 0;
+            // Peersu! (intro-skip handshake): a fresh round never inherits a queued skip from an earlier one.
+            pendingPlaybackSkipTimestampMs = null;
             StateChanged?.Invoke();
         }
 
@@ -847,6 +889,8 @@ namespace osu.Game.Online.Steam
             PeerPlayerCompleted = false;
             PeerTotalScore = 0;
             PeerHealth = 0;
+            // Peersu! (intro-skip handshake): the round is over — a queued skip must never apply to whatever comes next.
+            pendingPlaybackSkipTimestampMs = null;
             StateChanged?.Invoke();
         }
 
