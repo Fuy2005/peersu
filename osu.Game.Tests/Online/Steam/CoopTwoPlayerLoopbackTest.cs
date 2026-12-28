@@ -2611,6 +2611,136 @@ namespace osu.Game.Tests.Online.Steam
             }
         }
 
+        /// <summary>
+        /// The complete co-op round journey in one continuous run: free-mode map request → acceptance →
+        /// gameplay start → ready handshake → intro skip fired by both players (PLAYBACK_SKIP rides the
+        /// playback-control channel, either side may trigger) → mid-round progression under AimBias with an
+        /// authority judgment correction → break-period skip fired by both players (MSG_BREAK_SKIP) →
+        /// completion handshake from both peers → results-screen post-state (rounds deactivated, completion
+        /// flags cleared, further playback controls refused). Every leg travels the real loopback wire.
+        /// </summary>
+        [Test]
+        public void Test_FullRoundJourneyFromMapRequestThroughIntroAndBreakSkipsToResults()
+        {
+            // pre-step: both peers sit in Free song select with no announcement rights.
+            Assert.That(hostSession.CanBroadcastGameplayStart, Is.False);
+            Assert.That(clientSession.CanBroadcastGameplayStart, Is.False);
+
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            try
+            {
+                // journey recorders — every leg is observed on the receiving side only (no self-echo).
+                int requestReceivedCount = 0;
+                int? receivedMapId = null;
+                string? receivedMapHash = null;
+                var hostControls = new List<(byte control, double targetMs)>();
+                var clientControls = new List<(byte control, double targetMs)>();
+                var hostBreakSkips = new List<double>();
+                var clientBreakSkips = new List<double>();
+                var clientJudgments = new List<(int index, HitResult result)>();
+                byte? hostOutcome = null;
+                byte? clientOutcome = null;
+
+                clientSession.MapRequestReceived += _ => requestReceivedCount++;
+                clientSync.GameplayStartReceived += (mapId, hash) => { receivedMapId = mapId; receivedMapHash = hash; };
+                hostSync.PlaybackControlReceived += (control, target) => hostControls.Add((control, target));
+                clientSync.PlaybackControlReceived += (control, target) => clientControls.Add((control, target));
+                hostSync.BreakSkipReceived += target => hostBreakSkips.Add(target);
+                clientSync.BreakSkipReceived += target => clientBreakSkips.Add(target);
+                clientSync.JudgmentSyncReceived += (index, result) => clientJudgments.Add((index, result));
+                hostSync.GameplayCompleteReceived += outcome => hostOutcome = outcome;
+                clientSync.GameplayCompleteReceived += outcome => clientOutcome = outcome;
+
+                // --- load chain: request → prompt → acceptance hands start authority to the requester.
+                var request = new CoopMapRequestInfo
+                {
+                    BeatmapId = 777000,
+                    SetOrderId = 7770000,
+                    DurationMs = 180000,
+                    StarRating = 6.12f,
+                    Title = "Journey Map",
+                    Artist = "Journey Artist",
+                    DifficultyName = "Extra",
+                };
+
+                Assert.That(hostSession.SendMapRequest(request), Is.True);
+                PumpUntil(() => requestReceivedCount == 1 && clientSession.IncomingMapRequestPending);
+                Assert.That(clientSession.CanBroadcastGameplayStart, Is.False, "no announcement rights while a request is pending");
+
+                clientSession.RespondToMapRequest(accept: true);
+                PumpUntil(() => !hostSession.MapRequestActive && !clientSession.IncomingMapRequestPending);
+                Assert.That(hostSession.CanBroadcastGameplayStart, Is.True, "the accepted requester may announce the round");
+
+                // --- round start: both sides activate with the identical map identity.
+                Assert.That(hostSync.BroadcastGameplayStart(777000, "e2ejourney"), Is.True);
+                PumpUntil(() => hostSync.IsActive && clientSync.IsActive && receivedMapId.HasValue);
+                Assert.That(receivedMapId, Is.EqualTo(777000));
+                Assert.That(receivedMapHash, Is.EqualTo("e2ejourney"));
+
+                // --- ready handshake holds the clock until both peers confirm.
+                hostSync.SendPlayerReady();
+                clientSync.SendPlayerReady();
+                PumpUntil(() => hostSync.BothPlayersReady && clientSync.BothPlayersReady);
+
+                // --- intro skip: fired during the lead-in by the host, mirrored verbatim on the joiner…
+                Assert.That(hostSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_SKIP, 9070), Is.True);
+                PumpUntil(() => clientControls.Count == 1);
+                Assert.That(clientControls[0], Is.EqualTo((CoopProtocol.PLAYBACK_SKIP, 9070)),
+                    "the intro-skip target must reach the joiner verbatim so both clocks seek identically");
+
+                // …and by the joiner too — skipping needs no host privilege.
+                Assert.That(clientSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_SKIP, 12450.5), Is.True);
+                PumpUntil(() => hostControls.Count == 1);
+                Assert.That(hostControls[0], Is.EqualTo((CoopProtocol.PLAYBACK_SKIP, 12450.5)));
+
+                // --- mid-round progression under AimBias: the authoritative Aimer's judgment correction
+                // flows to the non-authoritative Tapper (the same channel that reconciles real clicks).
+                hostSession.SetSyncBias(CoopSyncBias.AimBias);
+                PumpUntil(() => hostSync.IsSimulationAuthority && !clientSync.IsSimulationAuthority);
+
+                hostSync.SendJudgmentSync(42, HitResult.Great);
+                clientSync.SendJudgmentSync(43, HitResult.Ok); // refused at the sender: the Tapper holds no authority.
+                PumpUntil(() => clientJudgments.Count == 1);
+                Assert.That(clientJudgments[0], Is.EqualTo((42, HitResult.Great)));
+
+                // --- break skip: fired inside a break period by the host…
+                Assert.That(hostSync.BroadcastBreakSkip(45230.5), Is.True);
+                PumpUntil(() => clientBreakSkips.Count == 1);
+                Assert.That(clientBreakSkips[0], Is.EqualTo(45230.5),
+                    "the break-skip target must reach the joiner verbatim");
+
+                // …and by the joiner as well — both players may skip breaks independently.
+                Assert.That(clientSync.BroadcastBreakSkip(67890.25), Is.True);
+                PumpUntil(() => hostBreakSkips.Count == 1);
+                Assert.That(hostBreakSkips[0], Is.EqualTo(67890.25));
+
+                // --- results screen: both peers complete; each side sees the peer's outcome and the
+                // rounds deactivate once local + peer completion are both observed.
+                hostSync.SendGameplayComplete(CoopProtocol.GAMEPLAY_OUTCOME_COMPLETED);
+                clientSync.SendGameplayComplete(CoopProtocol.GAMEPLAY_OUTCOME_COMPLETED);
+                PumpUntil(() => hostOutcome.HasValue && clientOutcome.HasValue);
+                Assert.That(hostOutcome, Is.EqualTo(CoopProtocol.GAMEPLAY_OUTCOME_COMPLETED));
+                Assert.That(clientOutcome, Is.EqualTo(CoopProtocol.GAMEPLAY_OUTCOME_COMPLETED));
+
+                // post-state: rounds are down, completion flags are cleared for the next round, and the
+                // playback-control channel refuses new skips once no round is active.
+                PumpUntil(() => !hostSync.IsActive && !clientSync.IsActive);
+                Assert.That(hostSync.LocalPlayerCompleted, Is.False);
+                Assert.That(hostSync.PeerPlayerCompleted, Is.False);
+                Assert.That(clientSync.LocalPlayerCompleted, Is.False);
+                Assert.That(clientSync.PeerPlayerCompleted, Is.False);
+                Assert.That(hostSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_SKIP, 9999), Is.False,
+                    "skips must not broadcast after the round has ended");
+            }
+            finally
+            {
+                hostSync.Dispose();
+                clientSync.Dispose();
+            }
+        }
+
         /// <summary>Builds a fully-populated carousel state for mirror round-trip assertions.</summary>
         private static CoopSongSelectState BuildRichCarouselState(int setOnlineId, int beatmapOnlineId)
         {
