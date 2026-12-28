@@ -106,6 +106,7 @@ namespace osu.Game.Screens.Play
         public Action<bool> PrepareLoaderForRestart;
 
         private bool isRestarting;
+        private bool peersuExitControlSent;
         private bool skipExitTransition;
 
         private readonly Bindable<bool> storyboardReplacesBackground = new Bindable<bool>();
@@ -163,11 +164,14 @@ namespace osu.Game.Screens.Play
         private bool peersuAwaitingPeerCompletion;
         private ScoreInfo peersuPendingResults;
 
-        // Peersu! Part 5: diff-only hit correction state (non-authoritative players), keyed by beatmap
-        // hit-object index. All touched on the update thread (co-op sync events fire there).
+        // Peersu! co-op result history and correction state, keyed by beatmap hit-object index.
+        // All touched on the update thread (co-op sync events fire there).
         private readonly Dictionary<int, JudgementResult> peersuLocalResults = new();
         private readonly Dictionary<int, HitResult> peersuPendingCorrections = new();
         private readonly Dictionary<int, JudgementResult> peersuDeferredMisses = new();
+        private bool peersuFinalizingPeerCompletedRound;
+        private List<HitObject> peersuHitObjectJudgementOrder;
+        private Dictionary<HitObject, int> peersuHitObjectIndices;
         private Action<JudgementResult> peersuOnNewJudgement;
 
         // Peersu! Part 5: authoritative HUD snapshot sender loop (~30 Hz + on every judgement).
@@ -477,6 +481,18 @@ namespace osu.Game.Screens.Play
             {
                 HealthProcessor.RevertResult(r);
                 ScoreProcessor.RevertResult(r);
+
+                if (peersuGameplaySync?.IsActive == true)
+                {
+                    int index = getPeersuHitObjectIndex(r.HitObject);
+
+                    if (index >= 0)
+                    {
+                        peersuLocalResults.Remove(index);
+                        peersuPendingCorrections.Remove(index);
+                        peersuDeferredMisses.Remove(index);
+                    }
+                }
             };
 
             DimmableStoryboard.HasStoryboardEnded.ValueChanged += _ => checkScoreCompleted();
@@ -772,8 +788,11 @@ namespace osu.Game.Screens.Play
 
                 // Peersu!: tell the peer this player is exiting (restarts broadcast PLAYBACK_RESTART
                 // from Restart() instead, so they are excluded here).
-                if (!isRestarting && peersuGameplaySync != null && peersuGameplaySync.IsActive)
+                if (!isRestarting && peersuGameplaySync != null && (peersuGameplaySync.IsActive || peersuGameplaySync.IsCoopSessionActive))
+                {
+                    peersuExitControlSent = true;
                     broadcastPeersuPlaybackControl(CoopProtocol.PLAYBACK_EXIT, GameplayClockContainer?.CurrentTime ?? 0);
+                }
 
                 // The actual exit is performed if
                 // - the pause / fail dialog was not requested
@@ -848,9 +867,17 @@ namespace osu.Game.Screens.Play
             // compute the identical target from their synced break periods, so this is safe (and
             // required) from either role — a client-only swallow left the pressing player stuck in
             // the break until the host happened to press too.
-            peersuGameplaySync?.BroadcastBreakSkip(targetSongTimeMs);
+            if (peersuGameplaySync != null && peersuGameplaySync.IsCoopSessionActive)
+            {
+                bool sent = peersuGameplaySync.BroadcastBreakSkip(targetSongTimeMs);
+                Logger.Log(sent
+                    ? $"Peersu!: broadcasting break skip to {targetSongTimeMs:F0} ms."
+                    : $"Peersu!: break skip broadcast to {targetSongTimeMs:F0} ms FAILED — peer will not mirror the seek.");
+            }
 
+            Logger.Log($"Peersu!: local break skip — seeking to {targetSongTimeMs:F0} ms.");
             Seek(targetSongTimeMs);
+
             return true;
         }
 
@@ -864,10 +891,20 @@ namespace osu.Game.Screens.Play
         /// </summary>
         private void onPeersuBreakSkipReceived(double targetSongTimeMs)
         {
-            // Ignore stale broadcasts (the local clock has already reached/passed the target time).
-            if (GameplayClockContainer == null || GameplayClockContainer.CurrentTime >= targetSongTimeMs)
+            if (GameplayClockContainer == null)
+            {
+                Logger.Log($"Peersu!: peer break skip to {targetSongTimeMs:F0} ms dropped — no gameplay clock yet.");
                 return;
+            }
 
+            // Ignore stale broadcasts (the local clock has already reached/passed the target time).
+            if (GameplayClockContainer.CurrentTime >= targetSongTimeMs)
+            {
+                Logger.Log($"Peersu!: peer break skip to {targetSongTimeMs:F0} ms ignored as stale — local clock already at {GameplayClockContainer.CurrentTime:F0} ms.");
+                return;
+            }
+
+            Logger.Log($"Peersu!: peer break skip received at {targetSongTimeMs:F0} ms (local was {GameplayClockContainer.CurrentTime:F0} ms); seeking immediately.");
             Seek(targetSongTimeMs);
         }
 
@@ -1072,7 +1109,7 @@ namespace osu.Game.Screens.Play
                     peersuAwaitingPeerCompletion = true;
                     peersuPendingResults = prepareScoreForDisplayTask.GetResultSafely();
 
-                    peersuWaitingOverlay?.ShowWaiting("Waiting for player...", "Finishing up the round");
+                    peersuWaitingOverlay?.ShowWaiting("Waiting for peer");
                     Scheduler.AddDelayed(onPeersuPostEndTimeoutFallback, PEERSU_POST_END_TIMEOUT);
                     return;
                 }
@@ -1327,14 +1364,18 @@ namespace osu.Game.Screens.Play
             if (peersuSuppressPlaybackBroadcast)
                 return;
 
-            if (peersuGameplaySync == null || !peersuGameplaySync.IsActive)
+            bool exitDuringInactiveRound = control == CoopProtocol.PLAYBACK_EXIT && peersuGameplaySync?.IsCoopSessionActive == true;
+
+            if (peersuGameplaySync == null || (!peersuGameplaySync.IsActive && !exitDuringInactiveRound))
             {
-                Logger.Log($"Peersu!: playback control {DescribePlaybackControl(control)} not sent — no active co-op round.");
+                Logger.Log($"Peersu!: playback control {DescribePlaybackControl(control)} not sent — no active co-op round or eligible session.");
                 return;
             }
 
             Logger.Log($"Peersu!: broadcasting playback control {DescribePlaybackControl(control)} at {timestampMs:F0} ms.");
-            peersuGameplaySync.BroadcastPlaybackControl(control, timestampMs);
+
+            if (!peersuGameplaySync.BroadcastPlaybackControl(control, timestampMs))
+                Logger.Log($"Peersu!: playback control {DescribePlaybackControl(control)} send FAILED — peer will not mirror this action.");
         }
 
         private static string DescribePlaybackControl(byte control)
@@ -1359,14 +1400,29 @@ namespace osu.Game.Screens.Play
             if (peersuGameplaySync == null)
                 return;
 
-            // Peersu! (Run 7 Part 3 bugfix): a mirrored restart can arrive after the local round was
-            // already deactivated (e.g. this side reported completion and is sitting on the results
-            // screen). Reactivate while the session is still connected so the peer's restart is
-            // mirrored instead of dropped; every other control still requires an active round.
+            // Peersu! (Run 7 Part 3 bugfix): restart and exit can arrive after the local round was
+            // deactivated. Restart reactivates round state; exit is still valid while this Player
+            // remains the current screen.
             if (!peersuGameplaySync.IsActive)
             {
-                if (control != CoopProtocol.PLAYBACK_RESTART || !peersuGameplaySync.EnsureRoundActiveForRestart())
+                if (control == CoopProtocol.PLAYBACK_RESTART)
+                {
+                    if (!peersuGameplaySync.EnsureRoundActiveForRestart())
+                        return;
+                }
+                else if (control == CoopProtocol.PLAYBACK_SKIP && this.IsCurrentScreen())
+                {
+                    // Peersu! bugfix (skip mirroring): a skip can arrive while the local round state is
+                    // momentarily inactive (e.g. a start/complete race). The consumer applies it with a
+                    // forward-only stale guard, so executing here is safe and keeps both clocks aligned
+                    // instead of silently dropping the peer's skip.
+                    Logger.Log("Peersu!: applying peer skip despite inactive local round state.");
+                }
+                else if (control != CoopProtocol.PLAYBACK_EXIT || !this.IsCurrentScreen())
+                {
+                    Logger.Log($"Peersu!: playback control {DescribePlaybackControl(control)} dropped — local round is not active.");
                     return;
+                }
             }
 
             switch (control)
@@ -1379,6 +1435,8 @@ namespace osu.Game.Screens.Play
                         Pause();
                         peersuSuppressPlaybackBroadcast = false;
                     }
+                    Seek(timestampMs);
+                    lastPauseActionTime = timestampMs;
                     break;
 
                 case CoopProtocol.PLAYBACK_RESUME:
@@ -1398,6 +1456,7 @@ namespace osu.Game.Screens.Play
 
                 case CoopProtocol.PLAYBACK_EXIT:
                     Logger.Log("Peersu!: peer exited gameplay; exiting locally.");
+                    peersuExitControlSent = true;
                     peersuSuppressPlaybackBroadcast = true;
                     PerformExit();
                     peersuSuppressPlaybackBroadcast = false;
@@ -1408,7 +1467,12 @@ namespace osu.Game.Screens.Play
                     // post-skip clock position. Seek there so both players resume at the exact same time.
                     // Ignore stale broadcasts — the local clock already reached or passed the target.
                     Logger.Log("Peersu!: peer skip received; mirroring skip target.");
-                    if (GameplayClockContainer != null && GameplayClockContainer.CurrentTime < timestampMs)
+
+                    if (GameplayClockContainer == null)
+                        Logger.Log($"Peersu!: peer skip to {timestampMs:F0} ms dropped — no gameplay clock yet.");
+                    else if (GameplayClockContainer.CurrentTime >= timestampMs)
+                        Logger.Log($"Peersu!: peer skip to {timestampMs:F0} ms ignored as stale — local clock already at {GameplayClockContainer.CurrentTime:F0} ms.");
+                    else
                         Seek(timestampMs);
                     break;
             }
@@ -1491,6 +1555,7 @@ namespace osu.Game.Screens.Play
             peersuLocalResults.Clear();
             peersuPendingCorrections.Clear();
             peersuDeferredMisses.Clear();
+            peersuFinalizingPeerCompletedRound = false;
             startPeersuHudSyncLoop();
 
             if (Configuration.AutomaticallySkipIntro)
@@ -1506,6 +1571,9 @@ namespace osu.Game.Screens.Play
         /// </summary>
         private void onPeersuNewResult(JudgementResult result)
         {
+            if (peersuFinalizingPeerCompletedRound)
+                return;
+
             bool coOpActive = peersuGameplaySync != null && peersuGameplaySync.IsActive;
 
             // Authority (or no co-op round): apply normally; the authority additionally broadcasts the judgment.
@@ -1518,7 +1586,10 @@ namespace osu.Game.Screens.Play
                     int index = getPeersuHitObjectIndex(result.HitObject);
 
                     if (index >= 0)
+                    {
+                        peersuLocalResults[index] = result;
                         peersuGameplaySync.SendJudgmentSync(index, result.Type);
+                    }
                 }
 
                 return;
@@ -1554,7 +1625,7 @@ namespace osu.Game.Screens.Play
 
             applyJudgementResultLocally(result);
 
-            if (result.Type != HitResult.Miss && hitObjectIndex >= 0)
+            if (hitObjectIndex >= 0)
                 peersuLocalResults[hitObjectIndex] = result;
         }
 
@@ -1577,8 +1648,7 @@ namespace osu.Game.Screens.Play
 
                 applyJudgementResultLocally(deferredMiss);
 
-                if (judgment != HitResult.Miss)
-                    peersuLocalResults[hitObjectIndex] = deferredMiss;
+                peersuLocalResults[hitObjectIndex] = deferredMiss;
 
                 return;
             }
@@ -1594,9 +1664,7 @@ namespace osu.Game.Screens.Play
 
                 localResult.Type = judgment;
                 applyJudgementResultLocally(localResult);
-
-                if (judgment == HitResult.Miss)
-                    peersuLocalResults.Remove(hitObjectIndex);
+                peersuLocalResults[hitObjectIndex] = localResult;
 
                 return;
             }
@@ -1630,6 +1698,7 @@ namespace osu.Game.Screens.Play
 
             peersuDeferredMisses.Remove(hitObjectIndex);
             applyJudgementResultLocally(deferredMiss);
+            peersuLocalResults[hitObjectIndex] = deferredMiss;
         }
 
         private int getPeersuHitObjectIndex(HitObject hitObject)
@@ -1637,15 +1706,23 @@ namespace osu.Game.Screens.Play
             if (GameplayState?.Beatmap == null)
                 return -1;
 
-            IReadOnlyList<HitObject> hitObjects = GameplayState.Beatmap.HitObjects;
+            ensurePeersuHitObjectIndices();
 
-            for (int i = 0; i < hitObjects.Count; i++)
-            {
-                if (ReferenceEquals(hitObjects[i], hitObject))
-                    return i;
-            }
+            return peersuHitObjectIndices != null && peersuHitObjectIndices.TryGetValue(hitObject, out int index)
+                ? index
+                : -1;
+        }
 
-            return -1;
+        private void ensurePeersuHitObjectIndices()
+        {
+            if (peersuHitObjectIndices != null || GameplayState?.Beatmap == null)
+                return;
+
+            peersuHitObjectJudgementOrder = CoopHitObjectOrder.Enumerate(GameplayState.Beatmap.HitObjects);
+            peersuHitObjectIndices = new Dictionary<HitObject, int>(peersuHitObjectJudgementOrder.Count);
+
+            for (int i = 0; i < peersuHitObjectJudgementOrder.Count; i++)
+                peersuHitObjectIndices.Add(peersuHitObjectJudgementOrder[i], i);
         }
 
         /// <summary>
@@ -1720,13 +1797,10 @@ namespace osu.Game.Screens.Play
         #endregion
 
         /// <summary>
-        /// Peersu! (Run 7 Part 3): maximum time to wait for the peer's completion before forcing the
-        /// results screen. Kept short (4 s) because completion is now sent the moment gameplay ends
-        /// (pass or fail) rather than at results display — a lost message or frozen peer should not
-        /// strand the waiting player on "Finishing up the round" for minutes. Disconnects are still
-        /// detected immediately via onPeerDisconnected -> StateChanged.
+        /// Peersu!: maximum time to wait for the peer's completion before forcing the results screen.
+        /// Disconnects are still detected immediately via onPeerDisconnected -> StateChanged.
         /// </summary>
-        private const double PEERSU_POST_END_TIMEOUT = 4000;
+        private const double PEERSU_POST_END_TIMEOUT = 15000;
 
         /// <summary>
         /// Peersu!: the peer reported finishing the round. If we were waiting on them, display the
@@ -1734,10 +1808,44 @@ namespace osu.Game.Screens.Play
         /// </summary>
         private void onPeersuGameplayComplete(byte outcome)
         {
-            if (!peersuAwaitingPeerCompletion)
+            if (peersuAwaitingPeerCompletion)
+            {
+                showPendingResults();
+                return;
+            }
+
+            if (outcome != CoopProtocol.GAMEPLAY_OUTCOME_COMPLETED
+                || !this.IsCurrentScreen()
+                || ScoreProcessor.HasCompleted.Value
+                || GameplayState?.Beatmap == null)
                 return;
 
-            showPendingResults();
+            ensurePeersuHitObjectIndices();
+
+            double finalJudgementTime = CoopHitObjectOrder.LastJudgementTime(peersuHitObjectJudgementOrder, GameplayClockContainer.CurrentTime);
+            var missingJudgements = CoopHitObjectOrder.CreateMissingJudgements(
+                peersuHitObjectJudgementOrder,
+                peersuLocalResults,
+                peersuPendingCorrections,
+                peersuDeferredMisses).ToArray();
+
+            peersuFinalizingPeerCompletedRound = missingJudgements.Length > 0;
+
+            foreach (var (index, result) in missingJudgements)
+            {
+                if (peersuGameplaySync.IsSimulationAuthority)
+                    peersuGameplaySync.SendJudgmentSync(index, result.Type);
+
+                applyJudgementResultLocally(result);
+                peersuLocalResults[index] = result;
+            }
+
+            if (missingJudgements.Length > 0)
+                Logger.Log($"Peersu!: peer completed first; finalized {missingJudgements.Length} unresolved local judgements.");
+
+            resumeFromPeer();
+            Seek(finalJudgementTime + 1);
+            Logger.Log("Peersu!: peer completed first; advanced the local clock through the final judgement window.");
         }
 
         /// <summary>
@@ -1865,6 +1973,13 @@ namespace osu.Game.Screens.Play
         {
             screenSuspension?.RemoveAndDisposeImmediately();
 
+            if (!isRestarting && !peersuExitControlSent && peersuGameplaySync?.IsCoopSessionActive == true
+                && GameplayState != null && !GameplayState.HasPassed && !GameplayState.HasFailed && !GameplayState.HasQuit)
+            {
+                peersuExitControlSent = true;
+                broadcastPeersuPlaybackControl(CoopProtocol.PLAYBACK_EXIT, GameplayClockContainer?.CurrentTime ?? 0);
+            }
+
             // Peersu! M8b: unsubscribe from gameplay sync and report the final completion state to
             // the peer (completed / failed / exited). No-op if already reported via results screen.
             if (peersuGameplaySync != null)
@@ -1886,6 +2001,8 @@ namespace osu.Game.Screens.Play
                 peersuLocalResults.Clear();
                 peersuPendingCorrections.Clear();
                 peersuDeferredMisses.Clear();
+                peersuHitObjectJudgementOrder = null;
+                peersuHitObjectIndices = null;
 
                 // Peersu! Part 2: detach the gameplay-pause mirror bound during clock setup and reset it, so a
                 // stale paused flag can never leak onto the co-op sync after this screen exits.

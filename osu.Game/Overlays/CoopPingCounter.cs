@@ -120,7 +120,7 @@ namespace osu.Game.Overlays
             };
             jitterValue = new OsuSpriteText
             {
-                Font = OsuFont.Default.With(fixedWidth: true, size: 10, weight: FontWeight.SemiBold),
+                Font = OsuFont.Default.With(fixedWidth: true, size: 13, weight: FontWeight.SemiBold),
                 Text = "\u00B1--ms",
             };
 
@@ -234,24 +234,8 @@ namespace osu.Game.Overlays
             double latestOnewayMs = session != null && session.LatestPingSampleMs > 0 ? session.LatestPingSampleMs / 2 : -1;
             rttValue.Text = latestOnewayMs >= 0 ? $"{(int) Math.Round(latestOnewayMs)}ms" : "--ms";
 
-            double jitterMs = -1;
             IReadOnlyList<double>? samples = session?.RecentRttSamples;
-
-            if (samples != null && samples.Count >= 2)
-            {
-                // rolling mean absolute difference between consecutive one-way (RTT/2) samples
-                double sum = 0;
-                double previous = 0;
-
-                for (int i = 0; i < samples.Count; i++)
-                {
-                    if (i > 0)
-                        sum += Math.Abs(samples[i] - previous) / 2;
-                    previous = samples[i];
-                }
-
-                jitterMs = sum / (samples.Count - 1);
-            }
+            double jitterMs = session != null && samples != null && samples.Count >= 2 ? session.SmoothedJitterMs : -1;
 
             jitterValue.Text = jitterMs >= 0 ? $"\u00B1{(int) Math.Round(jitterMs)}ms" : "\u00B1--ms";
 

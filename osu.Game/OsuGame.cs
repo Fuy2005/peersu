@@ -645,7 +645,7 @@ namespace osu.Game
                 return;
             }
 
-            Logger.Log("Peersu!: client is not on the main menu or song select; auto-start skipped.", level: LogLevel.Important);
+            Logger.Log("Peersu!: client is not on the main menu or song select; auto-start skipped.", level: LogLevel.Verbose);
 
             // Peersu! M9 live autotest mode: a fresh data dir boots into FirstRunSetup with no beatmap, so
             // no UI path can start gameplay — but aborting the round would strand the driver's ready /
@@ -669,14 +669,11 @@ namespace osu.Game
         /// </summary>
         private void onPeersuLoadCancelReceived()
         {
-            Notifications.Post(new SimpleNotification
-            {
-                Text = "The other player cancelled the map load.",
-            });
+            Logger.Log("Peersu!: peer cancelled the map load.", level: LogLevel.Verbose);
         }
 
         // Peersu! (GOALS.md Part 2): the recipient remembers the incoming Free-mode map request so the
-        // requester's mods can be adopted on Accept (see onPeersuMapRequestResponded).
+        // requester's map and mods can be adopted on Accept (see onPeersuMapRequestResponded).
         private CoopMapRequestInfo peersuPendingMapRequest;
 
         // Peersu! M9 live-autotest mode flag — set while loading when PEERSU_AUTOTEST_ROLE is present.
@@ -684,7 +681,13 @@ namespace osu.Game
 
         private void onPeersuMapRequestReceived(CoopMapRequestInfo info)
         {
+            stopPeersuMapRequestPreviewAudio(restoreTrack: true, cancelStream: true);
             peersuPendingMapRequest = info;
+
+            if (info == null)
+                return;
+
+            startPeersuMapRequestPreviewAudio(info);
         }
 
         private void onPeersuMapRequestResponded(bool accept)
@@ -693,13 +696,13 @@ namespace osu.Game
             peersuPendingMapRequest = null;
 
             if (!accept || info == null)
+            {
+                stopPeersuMapRequestPreviewAudio(restoreTrack: true, cancelStream: true);
                 return;
+            }
 
-            // Bugfix (free-mode desync): also adopt the requester's BEATMAP. In Free+Free there is no
-            // selection sync, so without this the recipient would start the round on their own currently
-            // selected map. Owned maps (by md5, then online id) swap in immediately; unowned ones install
-            // a preview so the gameplay-start path downloads the real .osz on demand.
             adoptPeersuRequestedBeatmap(info);
+            stopPeersuMapRequestPreviewAudio(restoreTrack: true, cancelStream: false);
 
             // the recipient adopts the requester's mod selection for the round; SoloSongSelect backs up
             // the personal selection and restores it when gameplay ends. GOALS.md Part 4: the full info
@@ -718,22 +721,25 @@ namespace osu.Game
             if (ScreenStack.CurrentScreen is SoloSongSelect songSelect)
                 songSelect.StartPeersuRequestedRound();
             else
-                Logger.Log($"Peersu!: map request accepted but {ScreenStack.CurrentScreen?.GetType().Name ?? "no screen"} is current — deferred start dropped.", level: LogLevel.Important);
+                Logger.Log($"Peersu!: map request accepted but {ScreenStack.CurrentScreen?.GetType().Name ?? "no screen"} is current — deferred start dropped.", level: LogLevel.Verbose);
         }
 
         /// <summary>
         /// Peersu! bugfix: our Free-mode map request went unanswered for the expiry window (the peer
-        /// never saw it or never responded). The session already freed the request lock; surface a
-        /// notice so the player knows they can ask again.
+        /// never saw it or never responded). The session already freed the request lock; the sender panel
+        /// closes from the same event.
         /// </summary>
         private void onPeersuMapRequestExpired()
         {
-            peersuPendingMapRequest = null;
+            onPeersuMapRequestTerminated();
 
-            Notifications.Post(new SimpleNotification
-            {
-                Text = "Your map request to the other player expired — they never responded. You can ask again.",
-            });
+            Logger.Log("Peersu!: outgoing map request expired; sender panel dismissed.", level: LogLevel.Verbose);
+        }
+
+        private void onPeersuMapRequestTerminated()
+        {
+            peersuPendingMapRequest = null;
+            stopPeersuMapRequestPreviewAudio(restoreTrack: true, cancelStream: true);
         }
 
         public void CopyToClipboard(string value) => waitForReady(() => onScreenDisplay, _ =>
@@ -1404,26 +1410,21 @@ namespace osu.Game
                 },
             }, topMostOverlayContent.Add);
 
-            // Peersu! client-side 1:1 mirror of the host's song-select state (cover, metadata,
-            // preview audio, on-demand download). Self-hides unless a co-op session is active.
-            loadComponentSingleFile(new CoopSongSelectMirror(PeersuSession, PeersuSongSelectSync)
-            {
-                Anchor = Anchor.BottomLeft,
-                Origin = Anchor.BottomLeft,
-                Margin = new MarginPadding(10),
-            }, topMostOverlayContent.Add);
-
-            // Peersu! (GOALS.md Part 2): free-mode map-request UI — the sender's status toast
-            // (bottom-right) and the recipient's Accept/Deny prompt (centre). Both self-hide while
-            // no request is in flight.
+            // Peersu! (GOALS.md Part 2): free-mode map-request panels share a style and position below
+            // the song-select filters; the sender panel contains only "Map request sent" and Cancel.
             loadComponentSingleFile(new CoopMapRequestToast(PeersuSession)
             {
                 Anchor = Anchor.TopRight,
                 Origin = Anchor.TopRight,
-                Margin = new MarginPadding(10),
+                Margin = new MarginPadding { Top = FilterControl.HEIGHT_FROM_SCREEN_TOP + 35, Right = 0 },
             }, topMostOverlayContent.Add);
 
-            loadComponentSingleFile(new CoopMapRequestOverlay(PeersuSession), topMostOverlayContent.Add);
+            loadComponentSingleFile(new CoopMapRequestOverlay(PeersuSession)
+            {
+                Anchor = Anchor.TopRight,
+                Origin = Anchor.TopRight,
+                Margin = new MarginPadding { Top = FilterControl.HEIGHT_FROM_SCREEN_TOP + 35, Right = 0 },
+            }, topMostOverlayContent.Add);
 
             // Peersu! M8b: client-side auto-start — when the host begins a round, navigate to song
             // select (if needed) and start the globally-synced beatmap.
@@ -1435,8 +1436,9 @@ namespace osu.Game
             PeersuSession.MapRequestResponded += onPeersuMapRequestResponded;
             PeersuSession.MapRequestAccepted += onPeersuMapRequestAccepted;
             PeersuSession.MapRequestExpired += onPeersuMapRequestExpired;
-            PeersuSession.MapRequestCancelled += () => peersuPendingMapRequest = null;
-            PeersuSession.MapRequestDenied += () => peersuPendingMapRequest = null;
+            PeersuSession.MapRequestCancelled += onPeersuMapRequestTerminated;
+            PeersuSession.MapRequestDenied += onPeersuMapRequestTerminated;
+            PeersuSession.MapRequestDismissed += onPeersuMapRequestTerminated;
 
             // Peersu! (Run 4 Part 1): when the peer cancels its own pre-gameplay loader, surface a
             // brief notice (the loader exit / round reset is handled by PlayerLoader + CoopGameplaySync).

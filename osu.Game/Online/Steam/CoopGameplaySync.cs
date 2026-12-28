@@ -203,11 +203,13 @@ namespace osu.Game.Online.Steam
             if (data[1] > PLAYBACK_SKIP)
                 return false;
 
-            if (double.IsNaN(data.ReadDoubleAt(2)) || double.IsInfinity(data.ReadDoubleAt(2)) || data.ReadDoubleAt(2) < 0)
+            double timestamp = data.ReadDoubleAt(2);
+
+            if (double.IsNaN(timestamp) || double.IsInfinity(timestamp) || (data[1] == PLAYBACK_SKIP && timestamp < 0))
                 return false;
 
             control = data[1];
-            timestampMs = data.ReadDoubleAt(2);
+            timestampMs = timestamp;
             return true;
         }
 
@@ -282,9 +284,9 @@ namespace osu.Game.Online.Steam
     /// <para>
     /// Lifecycle: the host calls <see cref="BroadcastGameplayStart"/> when it locks in a map; both
     /// players then send <see cref="SendPlayerReady"/> once their beatmap is loaded. PlayerLoader
-    /// holds each side until <see cref="BothPlayersReady"/> becomes true (the non-authoritative side
-    /// additionally waits <see cref="ClockStartStaggerMs"/>), after which the gameplay clock starts
-    /// locally on both peers. Completion is reported via <see cref="SendGameplayComplete"/>; the
+    /// holds each side until <see cref="BothPlayersReady"/> becomes true (the biased score-authority
+    /// side additionally waits <see cref="ClockStartStaggerMs"/>), after which the gameplay clock
+    /// starts locally on both peers. Completion is reported via <see cref="SendGameplayComplete"/>; the
     /// service deactivates once both peers have reported.
     /// </para>
     /// <para>
@@ -412,33 +414,40 @@ namespace osu.Game.Online.Steam
         };
 
         /// <summary>
-        /// Milliseconds the local (non-authoritative) player — the Tapper in AimBias, the Aimer in
-        /// TapBias — delays leaving PlayerLoader after both players are ready, so its gameplay clock
-        /// starts one-way latency (RTT / 2) later than the authoritative player's. That way its
-        /// tap / aim packets, streamed one-way over Steam, arrive at the authority exactly when the
-        /// authority's own beatmap clock matches their timestamps. 0 in Balanced or when no RTT has
-        /// been measured yet. (Peersu! Run 3: applied as a loader exit delay — no post-start clock
-        /// seeks anywhere.)
+        /// Milliseconds the biased score-authority player — the Aimer in AimBias, the Tapper in
+        /// TapBias — delays leaving PlayerLoader after both players are ready. The unbiased player's
+        /// inputs then arrive at the biased player's matching beatmap time after one-way latency.
+        /// 0 in Balanced or until an RTT has been measured.
         /// </summary>
         public double ClockStartStaggerMs => SyncBias switch
         {
-            CoopSyncBias.AimBias when session.LocalRole.Value == CoopRole.Tap => Math.Max(0, session.SmoothedRttMs / 2),
-            CoopSyncBias.TapBias when session.LocalRole.Value == CoopRole.Aim => Math.Max(0, session.SmoothedRttMs / 2),
+            CoopSyncBias.AimBias when session.LocalRole.Value == CoopRole.Aim => Math.Max(0, session.SmoothedRttMs / 2),
+            CoopSyncBias.TapBias when session.LocalRole.Value == CoopRole.Tap => Math.Max(0, session.SmoothedRttMs / 2),
             _ => 0,
         };
 
         /// <summary>
-        /// Whether the local player runs invisible Relax-style hit prediction: in TapBias the
-        /// Aimer's cursor auto-judging objects it hovers over on beat (their local taps are
-        /// gated off, and the Tapper is authoritative). False in AimBias / Balanced.
+        /// Whether the local non-authoritative player predicts hits locally: only the Aimer in TapBias,
+        /// whose own taps are gated off and therefore needs Relax-style cursor prediction for zero-latency
+        /// feedback while the Tapper stays authoritative. The AimBias Tapper deliberately does NOT predict:
+        /// its real clicks judge normally against the injected peer cursor (instant local feedback), and the
+        /// authoritative Aimer reconciles any diff via MSG_JUDGMENT_SYNC. Fabricating presses there instead
+        /// both auto-judged objects without input and held LeftButton down long enough for the framework's
+        /// Unique-mode key-binding guard to swallow the Tapper's physical clicks (hit-registration bug).
+        /// Misses remain deferred until authority confirms them.
         /// </summary>
-        public bool ShouldPredictLocalHits => SyncBias == CoopSyncBias.TapBias && session.LocalRole.Value == CoopRole.Aim && session.IsCoopSessionActive;
+        public bool ShouldPredictLocalHits => session.IsCoopSessionActive
+                                              && SyncBias == CoopSyncBias.TapBias
+                                              && session.LocalRole.Value == CoopRole.Aim;
 
         /// <summary>
         /// Latest smoothed round-trip time (ms) reported by the session (EMA of PING / PONG). Used for
         /// the clock-start stagger and miss-deferral fallback timing on the non-authoritative player.
         /// </summary>
         public double SmoothedRttMs => session.SmoothedRttMs;
+
+        /// <summary>Mean absolute change between consecutive one-way latency samples, in milliseconds.</summary>
+        public double SmoothedJitterMs => session.SmoothedJitterMs;
 
         private readonly SteamP2PSession session;
         private bool disposed;
@@ -565,7 +574,11 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public bool BroadcastPlaybackControl(byte control, double timestampMs)
         {
-            if (disposed || !IsActive || control > CoopProtocol.PLAYBACK_SKIP)
+            bool exitDuringInactiveRound = control == CoopProtocol.PLAYBACK_EXIT && session.IsCoopSessionActive;
+
+            if (disposed || (!IsActive && !exitDuringInactiveRound) || control > CoopProtocol.PLAYBACK_SKIP
+                          || double.IsNaN(timestampMs) || double.IsInfinity(timestampMs)
+                          || (control == CoopProtocol.PLAYBACK_SKIP && timestampMs < 0))
                 return false;
 
             return session.SendMessage(CoopProtocol.PlaybackControlPayload(control, timestampMs));
@@ -641,7 +654,7 @@ namespace osu.Game.Online.Steam
             if (disposed || !IsActive || !IsSimulationAuthority || judgment == HitResult.None)
                 return;
 
-            session.SendMessage(CoopProtocol.JudgmentSyncPayload(hitObjectIndex, judgment), SendType.NoNagle);
+            session.SendMessage(CoopProtocol.JudgmentSyncPayload(hitObjectIndex, judgment), SendType.Reliable | SendType.NoNagle);
         }
 
         /// <summary>

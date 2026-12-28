@@ -15,8 +15,8 @@ namespace osu.Game.Graphics.Carousel
     /// filtering / sorting / grouping and instead displays the <see cref="Items"/> contained
     /// here — each item already positioned at the host's absolute vertical coordinate — and pins
     /// its scroll position to <see cref="ScrollPin"/> so the client mirrors exactly what the host
-    /// is seeing. The drive is rebuilt wholesale on every streamed viewport snapshot, so it is
-    /// always a consistent slice of the host's carousel (never a stale cumulative list).
+    /// is seeing. Each snapshot is a consistent visible slice; overlapping items retain their
+    /// identity across snapshots to avoid rematerialising unchanged panels.
     /// </remarks>
     public class CoopCarouselDrive
     {

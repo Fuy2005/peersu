@@ -8,6 +8,7 @@
 
 $ErrorActionPreference = 'Stop'
 
+& "$PSScriptRoot\rotate-progress.ps1"
 $repoRoot        = $PSScriptRoot
 $gameProject     = Join-Path $repoRoot 'osu.Desktop\osu.Desktop.csproj'
 $launcherProject = Join-Path $repoRoot 'Peersu.Launcher\Peersu.Launcher.csproj'
@@ -45,11 +46,16 @@ if (Test-Path $packageRoot) { Remove-Item $packageRoot -Recurse -Force }
 New-Item -ItemType Directory -Path (Join-Path $packageRoot 'bin') | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $packageRoot 'logs') | Out-Null
 
-# Game binaries. linux-x64 is a stray RID folder that ended up in the Windows
-# output tree (a Linux build's output copied in wholesale); it is never used
-# on Windows and would only bloat the package, so it is removed after copying.
+# Game binaries. This release launches as Windows x64 and only needs that RID's
+# native runtime assets.
 Copy-Item (Join-Path $gameOutput '*') (Join-Path $packageRoot 'bin') -Recurse -Force
 Remove-Item (Join-Path $packageRoot 'bin\linux-x64') -Recurse -Force -ErrorAction SilentlyContinue
+$runtimeRoot = Join-Path $packageRoot 'bin\runtimes'
+if (Test-Path -LiteralPath $runtimeRoot) {
+    Get-ChildItem -LiteralPath $runtimeRoot -Directory |
+        Where-Object { $_.Name -ne 'win-x64' } |
+        Remove-Item -Recurse -Force
+}
 
 # Launcher: only the single-file exe (skip debug symbols and generated docs).
 Copy-Item (Join-Path $launcherPublish 'peersu!.exe') $packageRoot -Force

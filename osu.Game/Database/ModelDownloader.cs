@@ -47,9 +47,11 @@ namespace osu.Game.Database
             this.api = api;
         }
 
-        protected bool Download(ArchiveDownloadRequest<T> request, TModel? originalModel)
+        protected bool Download(ArchiveDownloadRequest<T> request, TModel? originalModel, bool showNotifications = true)
         {
             if (!canDownload(request.Model)) return false;
+
+            Action<Notification>? postNotification = showNotifications ? PostNotification : null;
 
             DownloadNotification notification = new DownloadNotification
             {
@@ -97,7 +99,7 @@ namespace osu.Game.Database
             };
 
             CurrentDownloads.Add(request);
-            PostNotification?.Invoke(notification);
+            postNotification?.Invoke(notification);
 
             api?.PerformAsync(request);
 
@@ -117,10 +119,12 @@ namespace osu.Game.Database
                     if (error is WebException webException && webException.Message == @"TooManyRequests")
                     {
                         notification.Close(false);
-                        PostNotification?.Invoke(new TooManyDownloadsNotification());
+                        postNotification?.Invoke(new TooManyDownloadsNotification());
                     }
-                    else
+                    else if (showNotifications)
                         Logger.Error(error, $"{importer.HumanisedModelName.Titleize()} download failed!");
+                    else
+                        Logger.Log($"{importer.HumanisedModelName.Titleize()} download failed: {error}", LoggingTarget.Network, LogLevel.Error);
                 }
             }
         }

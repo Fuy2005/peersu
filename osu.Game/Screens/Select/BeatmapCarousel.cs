@@ -132,7 +132,7 @@ namespace osu.Game.Screens.Select
         public void RebuildPeersuCarouselLayout() => FilterAsync(clearExistingPanels: true);
 
         private void onPeersuSnapshotApplied()
-            => FilterAsync();
+            => RefreshPeersuCoopDrive();
 
         protected override CoopCarouselDrive? PeersuCoopDrive => peersuCoopSource?.Drive;
 
@@ -150,7 +150,11 @@ namespace osu.Game.Screens.Select
             if ((top.Model is GroupDefinition) ^ (bottom.Model is GroupDefinition))
                 return SPACING * 2;
 
-            if (grouping.BeatmapSetsGroupedTogether)
+            bool beatmapSetsGroupedTogether = PeersuCoopDrive == null
+                ? grouping.BeatmapSetsGroupedTogether
+                : PeersuCoopDrive.Items.Any(i => i.Model is GroupedBeatmapSet);
+
+            if (beatmapSetsGroupedTogether)
             {
                 // Give some space around the expanded beatmap set, at the top..
                 if (bottom.Model is GroupedBeatmapSet && bottom.IsExpanded)
@@ -1055,8 +1059,9 @@ namespace osu.Game.Screens.Select
                     return groupPanelPool.Get();
 
                 case GroupedBeatmap:
-                    // Peersu! co-op client: drive items always render as standalone panels (no set headers).
-                    if (PeersuCoopDrive != null || !grouping.BeatmapSetsGroupedTogether)
+                    // Mirrored drives preserve the host's set headers; their difficulty items use the
+                    // same panel type as local grouped sets.
+                    if (PeersuCoopDrive == null ? !grouping.BeatmapSetsGroupedTogether : !PeersuCoopDrive.Items.Any(i => i.Model is GroupedBeatmapSet))
                         return standalonePanelPool.Get();
 
                     return beatmapPanelPool.Get();
@@ -1073,7 +1078,15 @@ namespace osu.Game.Screens.Select
         private void updateVisibleBeatmaps(GroupedBeatmapSet groupedBeatmapSet, PanelBeatmapSet setPanel)
         {
             HashSet<BeatmapInfo> visibleBeatmaps = [];
-            if (grouping.SetItems.TryGetValue(groupedBeatmapSet, out var visibleItems))
+            if (PeersuCoopDrive != null)
+            {
+                visibleBeatmaps = PeersuCoopDrive.Items
+                                                  .Where(item => item.Model is GroupedBeatmap grouped
+                                                                 && ReferenceEquals(grouped.Beatmap.BeatmapSet, groupedBeatmapSet.BeatmapSet))
+                                                  .Select(item => ((GroupedBeatmap)item.Model).Beatmap)
+                                                  .ToHashSet();
+            }
+            else if (grouping.SetItems.TryGetValue(groupedBeatmapSet, out var visibleItems))
                 visibleBeatmaps = visibleItems.Where(i => i.Model is GroupedBeatmap).Select(i => ((GroupedBeatmap)i.Model).Beatmap).ToHashSet();
 
             setPanel.VisibleBeatmaps.Value = visibleBeatmaps;

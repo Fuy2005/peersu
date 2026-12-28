@@ -22,25 +22,37 @@ namespace osu.Game.Screens.Select
     /// exactly what the host is browsing without downloading any beatmaps.
     /// </summary>
     /// <remarks>
-    /// Each snapshot is rebuilt wholesale into a fresh drive containing one carousel item per streamed
-    /// card, positioned at the host's absolute Y coordinate, plus the host's scroll pin and selection —
-    /// except for scroll-only ticks, where the card content is unchanged: the existing drive's scroll
-    /// pin is updated in place and no rebuild is triggered (the carousel re-pins the scroll every frame
-    /// anyway). Synthetic <see cref="BeatmapInfo"/>s are cached per MD5 so the host's selection model
+    /// Each snapshot contains only the host's visible cards. Their carousel items and beatmap-set models
+    /// are reused across overlapping snapshots, while positions and the host's scroll pin are updated
+    /// in place. Synthetic <see cref="BeatmapInfo"/>s are cached per MD5 so the host's selection model
     /// matches the client's carousel items by reference across snapshots.
     /// </remarks>
     public class CoopClientCarouselSource
     {
         /// <summary>
-        /// Raised on the update thread after a snapshot has been applied and <see cref="Drive"/> rebuilt.
+        /// Raised on the update thread after a snapshot has been applied to <see cref="Drive"/>.
         /// </summary>
         public event Action SnapshotApplied;
 
         private const int MaxCachedBeatmaps = 500;
 
         private readonly Dictionary<string, BeatmapInfo> beatmapCache = new Dictionary<string, BeatmapInfo>();
+        private Dictionary<string, CachedCarouselItem> activeItems = new Dictionary<string, CachedCarouselItem>();
+        private Dictionary<string, BeatmapSetInfo> activeSets = new Dictionary<string, BeatmapSetInfo>();
         private readonly RulesetInfo ruleset;
         private readonly BeatmapDifficultyCache difficultyCache;
+
+        private sealed class CachedCarouselItem
+        {
+            public readonly string ContentSignature;
+            public readonly CarouselItem Item;
+
+            public CachedCarouselItem(string contentSignature, CarouselItem item)
+            {
+                ContentSignature = contentSignature;
+                Item = item;
+            }
+        }
 
         /// <summary>
         /// The most recently built drive, or <c>null</c> before the first snapshot arrives.
@@ -54,6 +66,7 @@ namespace osu.Game.Screens.Select
         /// <see cref="CoopCarouselDrive.ScrollPin"/> every frame anyway.
         /// </summary>
         private string lastSignature;
+        private int lastSelectedIndex = -1;
 
         /// <summary>
         /// <param name="ruleset">The client's current ruleset, attached to every synthetic beatmap so
@@ -69,21 +82,31 @@ namespace osu.Game.Screens.Select
         }
 
         /// <summary>
-        /// Apply a host viewport snapshot and rebuild <see cref="Drive"/>. Must be called on the update thread.
+        /// Apply a host viewport snapshot and update <see cref="Drive"/>. Must be called on the update thread.
         /// </summary>
         public void ApplySnapshot(CoopSongSelectViewport viewport)
         {
             var signature = BuildSignature(viewport);
 
-            // Scroll-only tick: the card content is identical to the last snapshot (the host just moved
-            // its scroll position). Update the existing drive's scroll pin in place — the carousel's
-            // Update() re-pins from ScrollPin every frame — and skip the full rebuild, which would
-            // otherwise re-run the filter pipeline and restart the preview selection on every tick.
+            // Scroll or selection tick with unchanged card content: preserve the drive and update only
+            // the changing state.
             if (Drive != null && signature == lastSignature)
             {
                 Drive.ScrollPin = viewport.ScrollOffset;
                 Drive.ContentHeight = viewport.ContentHeight;
                 Drive.TotalFilteredCount = viewport.TotalFilteredCount;
+
+                if (lastSelectedIndex != viewport.SelectedIndex)
+                {
+                    var newSelectionCard = viewport.Cards.FirstOrDefault(card => card.CardIndex == viewport.SelectedIndex);
+                    Drive.SelectionModel = newSelectionCard == null
+                        ? null
+                        : new GroupedBeatmap(null, getOrCreateBeatmap(newSelectionCard));
+
+                    lastSelectedIndex = viewport.SelectedIndex;
+                    SnapshotApplied?.Invoke();
+                }
+
                 return;
             }
 
@@ -96,24 +119,84 @@ namespace osu.Game.Screens.Select
                 TotalFilteredCount = viewport.TotalFilteredCount,
             };
 
+            var nextSets = new Dictionary<string, BeatmapSetInfo>();
+
+            foreach (var setCards in viewport.Cards
+                         .Where(card => !string.IsNullOrEmpty(card.BeatmapSetIdentity))
+                         .GroupBy(card => card.BeatmapSetIdentity))
+            {
+                var beatmaps = setCards
+                               .Select(getOrCreateBeatmap)
+                               .Distinct()
+                               .ToArray();
+
+                if (beatmaps.Length == 0)
+                    continue;
+
+                string identity = setCards.Key;
+
+                if (!activeSets.TryGetValue(identity, out var set))
+                {
+                    set = new BeatmapSetInfo
+                    {
+                        ID = Guid.TryParse(identity, out Guid setId) ? setId : Guid.NewGuid(),
+                    };
+                }
+
+                set.OnlineID = setCards.First().BeatmapSetOnlineId;
+                set.Beatmaps.Clear();
+
+                foreach (var beatmap in beatmaps)
+                    set.Beatmaps.Add(beatmap);
+
+                foreach (var beatmap in beatmaps)
+                    beatmap.BeatmapSet = set;
+
+                nextSets[identity] = set;
+            }
+
+            activeSets = nextSets;
+            var nextItems = new Dictionary<string, CachedCarouselItem>();
+
             CoopViewportCard selectedCard = null;
 
             foreach (var card in viewport.Cards)
             {
                 var beatmap = getOrCreateBeatmap(card);
 
-                var item = new CarouselItem(new GroupedBeatmap(null, beatmap))
+                object model = card.ItemType == CoopViewportItemType.BeatmapSet
+                    ? new GroupedBeatmapSet(null, beatmap.BeatmapSet)
+                    : new GroupedBeatmap(null, beatmap);
+
+                string identity = getItemIdentity(card);
+                string contentSignature = buildCardContentSignature(card);
+
+                if (!activeItems.TryGetValue(identity, out var cachedItem) || cachedItem.ContentSignature != contentSignature)
                 {
-                    CarouselYPosition = (float)card.ContentTop,
-                    DrawHeight = PanelBeatmapStandalone.HEIGHT,
-                    IsVisible = true,
-                };
+                    cachedItem = new CachedCarouselItem(contentSignature, new CarouselItem(model));
+                }
+
+                var item = cachedItem.Item;
+                item.CarouselYPosition = (float)card.ContentTop;
+                item.DrawHeight = card.DrawHeight > 0
+                    ? card.DrawHeight
+                    : card.ItemType == CoopViewportItemType.BeatmapSet ? PanelBeatmapSet.HEIGHT : PanelBeatmapStandalone.HEIGHT;
+                item.IsVisible = true;
+                item.IsExpanded = card.IsExpanded;
+                item.DepthLayer = card.ItemType == CoopViewportItemType.BeatmapSet ? -1 : 0;
+                item.NestedItemCount = card.ItemType == CoopViewportItemType.BeatmapSet
+                    ? viewport.Cards.Count(child => child.ItemType == CoopViewportItemType.Difficulty && child.BeatmapSetIdentity == card.BeatmapSetIdentity)
+                    : 0;
+
+                nextItems[identity] = cachedItem;
 
                 drive.Items.Add(item);
 
                 if (card.CardIndex == viewport.SelectedIndex)
                     selectedCard = card;
             }
+
+            activeItems = nextItems;
 
             // Keep the slice sorted by position — the base carousel binary-searches the item list
             // to compute its on-screen display range.
@@ -123,23 +206,86 @@ namespace osu.Game.Screens.Select
                 drive.SelectionModel = new GroupedBeatmap(null, getOrCreateBeatmap(selectedCard));
 
             Drive = drive;
+            lastSelectedIndex = viewport.SelectedIndex;
 
             SnapshotApplied?.Invoke();
         }
 
+        private static string getItemIdentity(CoopViewportCard card)
+        {
+            if (card.ItemType == CoopViewportItemType.BeatmapSet)
+                return $"set:{card.BeatmapSetIdentity}";
+
+            if (!string.IsNullOrEmpty(card.Md5Hash))
+                return $"difficulty:{card.RulesetId}:{card.BeatmapSetIdentity}:{card.Md5Hash}";
+
+            return $"difficulty:{card.RulesetId}:{card.BeatmapSetIdentity}:{card.BeatmapSetOnlineId}:{card.BeatmapOnlineId}:{card.DifficultyName}";
+        }
+
+        private static string buildCardContentSignature(CoopViewportCard card)
+        {
+            var invariant = CultureInfo.InvariantCulture;
+            var sb = new StringBuilder();
+
+            if (card.ItemType == CoopViewportItemType.BeatmapSet)
+            {
+                sb.Append(card.BeatmapSetOnlineId).Append(':')
+                  .Append(card.Title).Append(':')
+                  .Append(card.TitleUnicode).Append(':')
+                  .Append(card.Artist).Append(':')
+                  .Append(card.ArtistUnicode).Append(':')
+                  .Append(card.Mapper).Append(':')
+                  .Append(card.RankedStatus).Append(':')
+                  .Append(card.HasLocalBackground).Append(':')
+                  .Append(card.RulesetId);
+
+                return sb.ToString();
+            }
+
+            sb.Append(card.BeatmapSetOnlineId).Append(':')
+              .Append(card.BeatmapOnlineId).Append(':')
+              .Append(card.Md5Hash).Append(':')
+              .Append(card.Title).Append(':')
+              .Append(card.TitleUnicode).Append(':')
+              .Append(card.Artist).Append(':')
+              .Append(card.ArtistUnicode).Append(':')
+              .Append(card.Mapper).Append(':')
+              .Append(card.DifficultyName).Append(':')
+              .Append(card.ItemType).Append(':')
+              .Append(card.BeatmapSetIdentity).Append(':')
+              .Append(card.StarRating.ToString(invariant)).Append(':')
+              .Append(card.ModAdjustedStarRating.ToString(invariant)).Append(':')
+              .Append(card.CircleSize.ToString(invariant)).Append(':')
+              .Append(card.ApproachRate.ToString(invariant)).Append(':')
+              .Append(card.OverallDifficulty.ToString(invariant)).Append(':')
+              .Append(card.DrainRate.ToString(invariant)).Append(':')
+              .Append(card.Bpm.ToString(invariant)).Append(':')
+              .Append(card.LengthSeconds.ToString(invariant)).Append(':')
+              .Append(card.CountCircles).Append(':')
+              .Append(card.CountSliders).Append(':')
+              .Append(card.CountSpinners).Append(':')
+              .Append(card.RankedStatus).Append(':')
+              .Append(card.LocalGrade).Append(':')
+              .Append(card.HasLocalBackground).Append(':')
+              .Append(card.HasLocalAudio).Append(':')
+              .Append(card.MaxCombo).Append(':')
+              .Append(card.PreviewTime).Append(':')
+              .Append(card.RulesetId);
+
+            return sb.ToString();
+        }
+
         /// <summary>
-        /// Builds a content fingerprint for a snapshot: everything that affects the drive's content
-        /// (selection, filter state and every per-card display field) except the host's scroll offset
-        /// and sequence id, which change on every scroll tick. Two snapshots with equal fingerprints
-        /// render identically, so the existing drive can be updated in place instead of rebuilt.
+        /// Builds a content fingerprint for a snapshot: filter state and every per-card display field,
+        /// excluding selection, scroll offset, and sequence id. Those values can update the existing
+        /// drive without replacing its carousel items.
         /// </summary>
         private static string BuildSignature(CoopSongSelectViewport viewport)
         {
             var sb = new StringBuilder();
             var invariant = CultureInfo.InvariantCulture;
 
-            sb.Append(viewport.SelectedIndex).Append('|')
-              .Append(viewport.ContentHeight.ToString(invariant)).Append('|')
+            sb.Append(viewport.ContentHeight.ToString(invariant)).Append('|')
               .Append(viewport.TotalFilteredCount).Append('|')
               .Append(viewport.SearchText).Append('|')
               .Append(viewport.SortMode).Append('|')
@@ -163,6 +309,10 @@ namespace osu.Game.Screens.Select
                   .Append(card.Mapper).Append(':')
                   .Append(card.DifficultyName).Append(':')
                   .Append(card.ContentTop.ToString(invariant)).Append(':')
+                  .Append(card.ItemType).Append(':')
+                  .Append(card.BeatmapSetIdentity).Append(':')
+                  .Append(card.DrawHeight.ToString(invariant)).Append(':')
+                  .Append(card.IsExpanded).Append(':')
                   .Append(card.StarRating.ToString(invariant)).Append(':')
                   .Append(card.ModAdjustedStarRating.ToString(invariant)).Append(':')
                   .Append(card.CircleSize.ToString(invariant)).Append(':')
@@ -256,8 +406,7 @@ namespace osu.Game.Screens.Select
             if (card.RankedStatus >= 0)
                 beatmap.StatusInt = card.RankedStatus;
 
-            // Attach the beatmap to a detached set so PanelBeatmapStandalone can read title / artist
-            // via `beatmapSet.Metadata` (which resolves through the set's first beatmap).
+            // Attach the beatmap to a detached set; ApplySnapshot later combines matching set identities.
             beatmap.BeatmapSet = new BeatmapSetInfo(new[] { beatmap })
             {
                 OnlineID = card.BeatmapSetOnlineId,

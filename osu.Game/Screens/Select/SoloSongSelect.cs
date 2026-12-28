@@ -16,6 +16,7 @@ using osu.Framework.Localisation;
 using osu.Framework.Logging;
 using osu.Framework.Screens;
 using osu.Game.Beatmaps;
+using osu.Game.Configuration;
 using osu.Game.Database;
 using osu.Game.Graphics.Carousel;
 using osu.Game.Graphics.UserInterface;
@@ -118,11 +119,7 @@ namespace osu.Game.Screens.Select
             // post-import resolution) set `peersuStartBypassInputLock` for the duration of their call.
             if (peersuSession?.IsClientInputLocked == true && !peersuStartBypassInputLock)
             {
-                // bugfix: tell the player why nothing happened instead of swallowing the attempt silently.
-                notifications?.Post(new SimpleNotification
-                {
-                    Text = @"You're mirroring the host's song selection — switch to Free mode (or wait for the host) to start a map yourself.",
-                });
+                Logger.Log("Peersu!: local start ignored while mirroring the peer's song selection.", level: LogLevel.Verbose);
                 return;
             }
 
@@ -137,17 +134,8 @@ namespace osu.Game.Screens.Select
                 && peersuSession.PeerSongSelectMode.Value == CoopSongSelectMode.Free
                 && !peersuStartBypassInputLock)
             {
-                // bugfix: surface a refused request (one is already pending with the peer) instead of
-                // swallowing the start attempt with no feedback at all.
                 if (!sendPeersuMapRequest())
-                {
-                    Logger.Log(@"Peersu!: map request refused — another request is already pending with the peer.", level: LogLevel.Important);
-
-                    notifications?.Post(new SimpleNotification
-                    {
-                        Text = @"Can't ask your peer to join yet — you already have a map request pending with them.",
-                    });
-                }
+                    Logger.Log(@"Peersu!: map request refused because another request is already pending.", level: LogLevel.Verbose);
 
                 return;
             }
@@ -252,8 +240,8 @@ namespace osu.Game.Screens.Select
 
         /// <summary>
         /// Peersu!: acquire the real .osz for an online-preview beatmap the host selected but this
-        /// client does not own. The download pipeline only needs the online set id (title/artist feed
-        /// the download notification); the standard mirror-chain download + import runs from here. The
+        /// client does not own. The download pipeline only needs the online set id; the standard
+        /// mirror-chain download + import runs from here. The
         /// host's exact target is remembered so the freshly imported set can be resolved back to the
         /// right difficulty before gameplay starts (see <see cref="resolvePeersuPendingStart"/>).
         /// </summary>
@@ -268,12 +256,7 @@ namespace osu.Game.Screens.Select
                 // mirror-chain source to download from, so this round can't be played here. Abort it
                 // so the session doesn't stay stuck in "gameplay active" (the host releases its own
                 // hold via the ready-timeout fallback).
-                Logger.Log($"Peersu! host started map \"{beatmapInfo.Metadata?.Title}\" which has no online set id — nothing to download; aborting the round.", level: LogLevel.Important);
-
-                notifications?.Post(new SimpleNotification
-                {
-                    Text = $@"{beatmapInfo.Metadata?.Title} isn't available on this device and can't be downloaded — the host is playing a locally created map.",
-                });
+                Logger.Log($"Peersu! host started map \"{beatmapInfo.Metadata?.Title}\" which has no online set id — nothing to download; aborting the round.", level: LogLevel.Verbose);
 
                 peersuGameplaySync?.AbortRound();
                 return;
@@ -299,12 +282,8 @@ namespace osu.Game.Screens.Select
                 OnlineID = setInfo.OnlineID,
                 Title = beatmapInfo.Metadata?.Title ?? string.Empty,
                 Artist = beatmapInfo.Metadata?.Artist ?? string.Empty,
-            });
+            }, showNotifications: true);
 
-            notifications?.Post(new SimpleNotification
-            {
-                Text = $@"Downloading ""{beatmapInfo.Metadata?.Title}"" — it isn't installed on this device yet. You'll be able to play it once the download finishes.",
-            });
         }
 
         private void armPeersuPendingStartResolution()
@@ -382,7 +361,7 @@ namespace osu.Game.Screens.Select
                 if (peersuPendingStartResolveRetries < 3)
                 {
                     peersuPendingStartResolveRetries++;
-                    Logger.Log($"Peersu! pending start set {setOnlineId} was not queryable yet — retry {peersuPendingStartResolveRetries}/3 in 150 ms.");
+                    Logger.Log($"Peersu! pending start set {setOnlineId} was not queryable yet — retry {peersuPendingStartResolveRetries}/3 in 150 ms.", level: LogLevel.Verbose);
                     Scheduler.AddDelayed(resolvePeersuPendingStart, 150);
                     return;
                 }
@@ -390,7 +369,7 @@ namespace osu.Game.Screens.Select
                 peersuPendingStartResolveRetries = 0;
 
                 // the import didn't land (or failed); nothing to resolve — the client keeps the preview.
-                Logger.Log($"Peersu! pending start set {setOnlineId} was not queryable after import — aborting the round.", level: LogLevel.Important);
+                Logger.Log($"Peersu! pending start set {setOnlineId} was not queryable after import — aborting the round.", level: LogLevel.Verbose);
                 peersuGameplaySync?.AbortRound();
                 return;
             }
@@ -413,7 +392,7 @@ namespace osu.Game.Screens.Select
             if (beatmap == null)
             {
                 // set imported but the target difficulty is missing — the round can't start here.
-                Logger.Log($"Peersu! pending start target was not found in the imported set — aborting the round.", level: LogLevel.Important);
+                Logger.Log($"Peersu! pending start target was not found in the imported set — aborting the round.", level: LogLevel.Verbose);
                 peersuGameplaySync?.AbortRound();
                 return;
             }
@@ -421,7 +400,7 @@ namespace osu.Game.Screens.Select
             // refetch so the just-imported copy is loaded rather than a stale preview-era cache entry.
             Beatmap.Value = beatmaps.GetWorkingBeatmap(beatmap, refetch: true);
 
-            Logger.Log($"Peersu! resolved pending start to \"{beatmap.DifficultyName}\" (md5 {beatmap.MD5Hash}) after import.");
+            Logger.Log($"Peersu! resolved pending start to \"{beatmap.DifficultyName}\" (md5 {beatmap.MD5Hash}) after import.", level: LogLevel.Verbose);
 
             // only push gameplay if this screen is still current (the user may have navigated away).
             if (!this.IsCurrentScreen())
@@ -486,6 +465,8 @@ namespace osu.Game.Screens.Select
 
         private bool peersuAutoStarted;
 
+        private CoopMapRequestInfo? peersuPendingOutgoingRequest;
+
         /// <summary>
         /// Peersu! (GOALS.md Part 2): the peer accepted our Free-mode map request — this side now owns the
         /// round. Re-runs the deferred local start: it flushes the selection, announces the round (the
@@ -494,6 +475,24 @@ namespace osu.Game.Screens.Select
         /// </summary>
         public void StartPeersuRequestedRound()
         {
+            var requested = peersuPendingOutgoingRequest;
+            peersuPendingOutgoingRequest = null;
+
+            if (requested != null)
+            {
+                BeatmapInfo? target = !string.IsNullOrEmpty(requested.BeatmapMD5Hash)
+                    ? beatmaps.QueryBeatmap(b => b.MD5Hash == requested.BeatmapMD5Hash)
+                    : null;
+
+                if (target == null && requested.BeatmapId > 0)
+                    target = beatmaps.QueryBeatmap(b => b.OnlineID == requested.BeatmapId);
+
+                if (target != null && Beatmap.Value?.BeatmapInfo.MD5Hash != target.MD5Hash)
+                    Beatmap.Value = beatmaps.GetWorkingBeatmap(target, refetch: true);
+
+                ApplyPeersuRequestedMods(requested);
+            }
+
             peersuStartBypassInputLock = true;
 
             try
@@ -577,13 +576,14 @@ namespace osu.Game.Screens.Select
             // so the recipient adopts the exact same values on accept. AR is intentionally left out —
             // it stays client-local.
             var da = Mods.Value.OfType<ModDifficultyAdjust>().FirstOrDefault();
+            double adjustedStars = game?.getPeersuAdjustedStarRating(beatmap) ?? -1;
 
-            return peersuSession.SendMapRequest(new CoopMapRequestInfo
+            var request = new CoopMapRequestInfo
             {
                 BeatmapId = beatmap.OnlineID,
                 SetOrderId = beatmap.BeatmapSet?.OnlineID ?? 0,
                 DurationMs = (long)beatmap.Length,
-                StarRating = (float)beatmap.StarRating,
+                StarRating = (float)(adjustedStars >= 0 ? adjustedStars : beatmap.StarRating),
                 ModTypes = Mods.Value.Select(m => m.Acronym).ToList(),
                 Title = beatmap.Metadata?.Title ?? string.Empty,
                 Artist = beatmap.Metadata?.Artist ?? string.Empty,
@@ -592,18 +592,24 @@ namespace osu.Game.Screens.Select
                 // this map against their local library on accept — online ids alone can't identify
                 // locally-created maps at all.
                 BeatmapMD5Hash = beatmap.MD5Hash ?? string.Empty,
+                PreviewTimeMs = Math.Max(0, (int)(beatmap.Metadata?.PreviewTime ?? 0)),
                 DaActive = da != null,
                 DaCircleSize = da?.CircleSize?.Value,
                 DaOverallDifficulty = da?.OverallDifficulty?.Value,
                 DaDrainRate = da?.DrainRate?.Value,
                 DaExtendedLimits = da?.ExtendedLimits.Value ?? false,
-            });
+            };
+
+            if (!peersuSession.SendMapRequest(request))
+                return false;
+
+            peersuPendingOutgoingRequest = request;
+            return true;
         }
 
         // Peersu! (GOALS.md Part 2): the recipient's personal mod selection, backed up when the requester's
         // mods are adopted on Accept and restored by revertMods() when gameplay ends.
         private Mod[]? peersuPersonalModsBackup;
-
         // Peersu!: client input lock (GOALS.md Part 4) bypass. Set only around OnStart() calls that are
         // driven by the host (host start packet, auto-start on entering, post-import resolution) so those
         // pass through the OnStart() guard above; local start attempts leave it false and are swallowed.
@@ -914,6 +920,7 @@ namespace osu.Game.Screens.Select
         private RealmAccess peersuRealm { get; set; } = null!;
 
         private bool peersuViewportStreaming;
+        private ModSettingChangeTracker? peersuModSettingTracker;
 
         /// <summary>Minimum interval between viewport pushes (~30 Hz) — mirrors the host's scroll rate
         /// without flooding the relay.</summary>
@@ -934,7 +941,7 @@ namespace osu.Game.Screens.Select
             FilterControl.CriteriaChanged += onPeersuFilterCriteriaChanged;
             // Run 6 Part 3: mod toggles change the streamed card ratings — re-push the viewport so the
             // mirror recomputes (and shows) the adjusted values.
-            Mods.BindValueChanged(onPeersuModsChanged);
+            Mods.BindValueChanged(onPeersuModsChanged, true);
             if (game != null)
                 game.PeersuAdjustedStarRatingUpdated += onPeersuAdjustedStarRatingUpdated;
             peersuViewportDirty = true;
@@ -947,6 +954,8 @@ namespace osu.Game.Screens.Select
 
             peersuViewportStreaming = false;
             FilterControl.CriteriaChanged -= onPeersuFilterCriteriaChanged;
+            peersuModSettingTracker?.Dispose();
+            peersuModSettingTracker = null;
             // NOTE: Mods.BindValueChanged has no unregistration in this framework version — safe here
             // because OsuScreen.Mods is a per-screen bindable disposed together with this screen.
             if (game != null)
@@ -954,7 +963,12 @@ namespace osu.Game.Screens.Select
         }
 
         private void onPeersuModsChanged(ValueChangedEvent<IReadOnlyList<Mod>> value)
-            => peersuViewportDirty = true;
+        {
+            peersuModSettingTracker?.Dispose();
+            peersuModSettingTracker = new ModSettingChangeTracker(value.NewValue);
+            peersuModSettingTracker.SettingChanged += _ => peersuViewportDirty = true;
+            peersuViewportDirty = true;
+        }
 
         private void onPeersuAdjustedStarRatingUpdated()
             => peersuViewportDirty = true;
@@ -977,12 +991,14 @@ namespace osu.Game.Screens.Select
             if (!peersuViewportDirty || !canStreamPeersuViewport() || Time.Current < nextPeersuViewportPushTime)
                 return;
 
-            lastPeersuScrollOffset = carousel.PeersuScrollOffset;
-            lastPeersuSelectionIndex = carousel.PeersuSelectionIndex;
-            peersuViewportDirty = false;
             nextPeersuViewportPushTime = Time.Current + peersuViewportPushInterval;
 
-            pushPeersuViewport();
+            if (pushPeersuViewport())
+            {
+                lastPeersuScrollOffset = carousel.PeersuScrollOffset;
+                lastPeersuSelectionIndex = carousel.PeersuSelectionIndex;
+                peersuViewportDirty = false;
+            }
         }
 
         private bool canStreamPeersuViewport()
@@ -991,18 +1007,16 @@ namespace osu.Game.Screens.Select
         private void onPeersuFilterCriteriaChanged(FilterCriteria criteria)
             => peersuViewportDirty = true;
 
-        private void pushPeersuViewport()
+        private bool pushPeersuViewport()
         {
             var viewport = buildPeersuViewport();
 
-            if (viewport != null)
-                peersuSongSelectSync.PushViewport(viewport);
+            return viewport != null && peersuSongSelectSync.PushViewport(viewport);
         }
 
         /// <summary>
-        /// Builds the compact viewport snapshot: the carousel items intersecting the visible range
-        /// (plus an off-screen buffer so the mirror can interpolate scroll), the scroll geometry, and
-        /// the filter/sort/group/mod state shown in the mirror's header bars.
+        /// Builds a compact viewport snapshot containing only visible carousel items and the selected
+        /// set's visible difficulties, along with the scroll geometry and mirrored filter state.
         /// </summary>
         private CoopSongSelectViewport? buildPeersuViewport()
         {
@@ -1018,9 +1032,8 @@ namespace osu.Game.Screens.Select
 
             double scrollOffset = carousel.PeersuScrollOffset;
             double viewportHeight = carousel.PeersuViewportHeight;
-
-            // ~4 set-panel heights of off-screen buffer on each side.
-            const double bufferPx = 288;
+            double visibleBottom = scrollOffset + viewportHeight;
+            double streamedBottom = visibleBottom + PanelBeatmapStandalone.HEIGHT * 2;
 
             var viewport = new CoopSongSelectViewport
             {
@@ -1035,6 +1048,30 @@ namespace osu.Game.Screens.Select
                 GroupMode = FilterControl.PeersuGroupMode.ToString(),
                 Mods = Mods.Value?.Select(m => m.Acronym).ToArray() ?? Array.Empty<string>(),
             };
+
+            double visibleTop = scrollOffset;
+
+            string? selectedSetIdentity = null;
+
+            if (carousel.PeersuSelectionIndex is int selectedIndex && selectedIndex >= 0 && selectedIndex < items.Count)
+            {
+                selectedSetIdentity = items[selectedIndex].Model switch
+                {
+                    GroupedBeatmapSet groupedSet => groupedSet.BeatmapSet.ID.ToString("N"),
+                    GroupedBeatmap groupedBeatmap => groupedBeatmap.Beatmap.BeatmapSet?.ID.ToString("N"),
+                    _ => null,
+                };
+            }
+
+            var representedSetIdentities = items
+                .Where(item => item.Model is GroupedBeatmap grouped
+                               && grouped.Beatmap.BeatmapSet != null
+                               && grouped.Beatmap.BeatmapSet.ID.ToString("N") == selectedSetIdentity
+                               && item.CarouselYPosition + item.DrawHeight > visibleTop
+                               && item.CarouselYPosition < streamedBottom)
+                .Select(item => ((GroupedBeatmap)item.Model).Beatmap.BeatmapSet?.ID.ToString("N"))
+                .OfType<string>()
+                .ToHashSet();
 
             for (int i = 0; i < items.Count; i++)
             {
@@ -1052,11 +1089,19 @@ namespace osu.Game.Screens.Select
 
                 double itemTop = item.CarouselYPosition;
                 double itemBottom = itemTop + item.DrawHeight;
+                bool inStreamedRange = itemBottom > visibleTop && itemTop < streamedBottom;
+                bool isDifficulty = item.Model is GroupedBeatmap;
+                bool isSelectedSetDifficulty = isDifficulty && beatmap.BeatmapSet?.ID.ToString("N") == selectedSetIdentity;
+                bool setHeaderForVisibleDifficulty = item.Model is GroupedBeatmapSet groupedSet
+                                                     && representedSetIdentities.Contains(groupedSet.BeatmapSet.ID.ToString("N"));
 
-                if (itemBottom < scrollOffset - bufferPx || itemTop > scrollOffset + viewportHeight + bufferPx)
+                if (isDifficulty && !isSelectedSetDifficulty)
                     continue;
 
-                viewport.Cards.Add(buildPeersuCard(beatmap, i, itemTop));
+                if (!inStreamedRange && !setHeaderForVisibleDifficulty)
+                    continue;
+
+                viewport.Cards.Add(buildPeersuCard(beatmap, item, i, itemTop));
             }
 
             populatePeersuLocalGrades(viewport);
@@ -1194,7 +1239,7 @@ namespace osu.Game.Screens.Select
             }
         }
 
-        private CoopViewportCard buildPeersuCard(BeatmapInfo beatmap, int cardIndex, double contentTop)
+        private CoopViewportCard buildPeersuCard(BeatmapInfo beatmap, CarouselItem item, int cardIndex, double contentTop)
         {
             var metadata = beatmap.Metadata;
             var difficulty = beatmap.Difficulty;
@@ -1203,7 +1248,11 @@ namespace osu.Game.Screens.Select
             return new CoopViewportCard
             {
                 CardIndex = cardIndex,
+                ItemType = item.Model is GroupedBeatmapSet ? CoopViewportItemType.BeatmapSet : CoopViewportItemType.Difficulty,
+                BeatmapSetIdentity = set?.ID.ToString("N") ?? string.Empty,
                 ContentTop = contentTop,
+                DrawHeight = item.DrawHeight,
+                IsExpanded = item.IsExpanded,
                 BeatmapSetOnlineId = set?.OnlineID ?? -1,
                 BeatmapOnlineId = beatmap.OnlineID,
                 Md5Hash = beatmap.MD5Hash ?? string.Empty,

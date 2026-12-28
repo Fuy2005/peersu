@@ -12,6 +12,7 @@ using Steamworks.Data;
 using osu.Framework.Threading;
 using osu.Game.Online.API;
 using osu.Game.Online.Steam;
+using osu.Game.Screens.Select;
 using osu.Game.Rulesets.Scoring;
 using osuTK;
 
@@ -603,6 +604,49 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
+        /// Peersu! bugfix (intro/break skip syncing): skip packets must never be silently dropped on the
+        /// receive side. Both <see cref="CoopProtocol.PLAYBACK_SKIP"/> and break-skip are parsed and
+        /// dispatched to the peer even when no round is active on either end — whether to apply them is
+        /// decided by the Player-side stale-target guard, screen check, and logging, never by a silent
+        /// protocol-level drop. Sent over the real loopback wire (not direct method calls) so the full
+        /// transport → parse → event path is exercised.
+        /// </summary>
+        [Test]
+        public void Test_SkipControlsDispatchToReceiverEvenWithInactiveRound()
+        {
+            var hostSync = new CoopGameplaySync(hostSession);
+            var clientSync = new CoopGameplaySync(clientSession);
+
+            try
+            {
+                Assert.That(clientSync.IsActive, Is.False, "precondition: no round has been announced");
+                Assert.That(hostSync.IsActive, Is.False);
+
+                var receivedControls = new List<(byte control, double targetMs)>();
+                clientSync.PlaybackControlReceived += (control, target) => receivedControls.Add((control, target));
+                double? breakTargetMs = null;
+                clientSync.BreakSkipReceived += target => breakTargetMs = target;
+
+                // real wire path: the host session pushes skip packets to the connected peer. The sender's
+                // round is inactive too — transport-level sends carry skips regardless of gameplay state.
+                Assert.That(hostSession.SendMessage(CoopProtocol.PlaybackControlPayload(CoopProtocol.PLAYBACK_SKIP, 9070)), Is.True);
+                Assert.That(hostSession.SendMessage(CoopProtocol.BreakSkipPayload(4500.5)), Is.True);
+
+                PumpUntil(() => receivedControls.Count > 0 && breakTargetMs != null);
+
+                Assert.That(receivedControls[0].control, Is.EqualTo(CoopProtocol.PLAYBACK_SKIP),
+                    "intro-skip must be dispatched even with no active round on either side");
+                Assert.That(receivedControls[0].targetMs, Is.EqualTo(9070), "the skip target survives the wire verbatim");
+                Assert.That(breakTargetMs, Is.EqualTo(4500.5), "the break-skip target survives the wire verbatim");
+            }
+            finally
+            {
+                hostSync.Dispose();
+                clientSync.Dispose();
+            }
+        }
+
+        /// <summary>
         /// GOALS.md Part 2: a non-host requester gains gameplay-start authority while its Free-mode map
         /// request is live (so it can announce the round once the peer accepts); deny and cancel drop it
         /// again. The responder side observes <see cref="SteamP2PSession.MapRequestResponded"/> for its
@@ -692,28 +736,31 @@ namespace osu.Game.Tests.Online.Steam
         [Test]
         public void Test_BulkPreviewClipStreamsAsFragmentedTransferWithinSteamLimits()
         {
-            byte[] clip = MakeDeterministicData(PreviewClipBudgetBytes);
-            byte[] original = CoopProtocol.BeatmapAudioChunkPayload("loopbackclip", 0, 0, 1, true, clip);
-
             var clientReceived = new List<byte[]>();
             clientSession.MessageReceived += clientReceived.Add;
 
-            long transferId = 42;
-            var frames = BuildFragmentFrames(original, transferId);
+            // Repeated previews must continue to reassemble after the reliable bulk lane handles
+            // several back-to-back maximum-sized audio transfers.
+            for (int i = 0; i < 10; i++)
+            {
+                byte[] clip = MakeDeterministicData(PreviewClipBudgetBytes);
+                byte[] original = CoopProtocol.BeatmapAudioChunkPayload($"loopbackclip{i}", 0, 0, 1, true, clip);
+                var frames = BuildFragmentFrames(original, 42 + i);
 
-            // Steamworks P2P limit assertions: paced drain can never overflow because every frame is
-            // bounded and the transfer fits well within the per-transfer fragment cap.
-            Assert.That(frames.Count, Is.LessThanOrEqualTo(CoopProtocol.MAX_TRANSPORT_FRAGMENT_COUNT));
-            Assert.That(frames.All(f => f.Length <= CoopProtocol.TRANSPORT_CHUNK_MAX_BYTES + 18), Is.True,
-                "a fragment frame exceeded the 12,288-byte payload budget");
+                // Every frame fits the Steamworks payload budget and every transfer remains under
+                // the maximum fragment count.
+                Assert.That(frames.Count, Is.LessThanOrEqualTo(CoopProtocol.MAX_TRANSPORT_FRAGMENT_COUNT));
+                Assert.That(frames.All(f => f.Length <= CoopProtocol.TRANSPORT_CHUNK_MAX_BYTES + 18), Is.True,
+                    "a fragment frame exceeded the 12,288-byte payload budget");
 
-            foreach (byte[] frame in frames)
-                Assert.That(hostSession.SendMessage(frame), Is.True);
+                foreach (byte[] frame in frames)
+                    Assert.That(hostSession.SendMessage(frame), Is.True);
 
-            PumpUntil(() => clientReceived.Any(m => m.SequenceEqual(original)));
+                PumpUntil(() => clientReceived.Any(m => m.SequenceEqual(original)));
 
-            Assert.That(clientReceived.Any(m => m.SequenceEqual(original)), Is.True,
-                "the fragmented bulk transfer never reassembled into the original message");
+                Assert.That(clientReceived.Any(m => m.SequenceEqual(original)), Is.True,
+                    $"preview transfer {i + 1} did not reassemble after repeated transfers");
+            }
 
             // fragment envelopes must never leak to consumers — only whole messages are dispatched.
             Assert.That(clientReceived.Any(m => m.Length > 0 && m[0] == CoopProtocol.MSG_TRANSPORT_FRAGMENT), Is.False,
@@ -993,17 +1040,16 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
-        /// Ghost-cursor fix item 3: the two-lane send queue always drains urgent frames (cursor /
-        /// sync / gameplay) before bulk asset frames — even when the bulk frames were queued first —
-        /// so ghost-cursor traffic never waits behind a thumbnail/audio transfer.
+        /// The two-lane send queue always drains urgent frames (cursor / sync / gameplay) before
+        /// large carousel, manifest, and asset frames — even when those frames were queued first.
         /// </summary>
         [Test]
         public void Test_UrgentLaneDrainsBeforeBulkLane()
         {
             var queue = new PeersuSendLaneQueue();
 
-            // bulk asset frames queued first (would head the queue under the old single FIFO).
-            byte[] bulkFrame = MakeLaneFrame(CoopProtocol.MSG_BEATMAP_AUDIO_DATA, transferId: 1);
+            // a large carousel snapshot queued first (would head the queue under the old single FIFO).
+            byte[] bulkFrame = MakeLaneFrame(CoopProtocol.MSG_VIEWPORT_CHUNK, transferId: 1);
             queue.Enqueue(bulkFrame, SendType.NoNagle);
 
             // urgent cursor frame queued after them.
@@ -1130,6 +1176,8 @@ namespace osu.Game.Tests.Online.Steam
                 Title = "DA Map",
                 Artist = "DA Artist",
                 DifficultyName = "Extra",
+                BeatmapMD5Hash = "requested-map-md5",
+                PreviewTimeMs = 3210,
                 DaActive = true,
                 DaCircleSize = 3.7f,
                 DaOverallDifficulty = 9.3f,
@@ -1150,6 +1198,8 @@ namespace osu.Game.Tests.Online.Steam
             Assert.That(receivedInfo.DaOverallDifficulty, Is.EqualTo(request.DaOverallDifficulty));
             Assert.That(receivedInfo.DaDrainRate, Is.EqualTo(request.DaDrainRate));
             Assert.That(receivedInfo.DaExtendedLimits, Is.True);
+            Assert.That(receivedInfo.BeatmapMD5Hash, Is.EqualTo(request.BeatmapMD5Hash));
+            Assert.That(receivedInfo.PreviewTimeMs, Is.EqualTo(request.PreviewTimeMs));
 
             // legacy payload (built without the DA tail) still parses with default DA values.
             using (var ms = new System.IO.MemoryStream())
@@ -1227,21 +1277,26 @@ namespace osu.Game.Tests.Online.Steam
                 Assert.That(hostSession.SyncBias.Value, Is.EqualTo(CoopSyncBias.AimBias));
                 Assert.That(hostSync.IsSimulationAuthority, Is.True, "AimBias: the Aim player (host) simulates");
                 Assert.That(clientSync.IsSimulationAuthority, Is.False);
-                Assert.That(clientSync.ClockStartStaggerMs, Is.EqualTo(Math.Max(0, clientSession.SmoothedRttMs / 2)),
-                    "AimBias: the Tap player (client) gets the RTT/2 perceived-latency offset");
-                Assert.That(hostSync.ClockStartStaggerMs, Is.EqualTo(0));
+                Assert.That(hostSync.ClockStartStaggerMs, Is.EqualTo(Math.Max(0, hostSession.SmoothedRttMs / 2)),
+                    "AimBias: the biased Aim player (host) waits RTT/2 and owns score priority");
+                Assert.That(clientSync.ClockStartStaggerMs, Is.EqualTo(0));
                 Assert.That(hostSync.ShouldPredictLocalHits, Is.False);
-                Assert.That(clientSync.ShouldPredictLocalHits, Is.False, "hit prediction is TapBias-only");
+                // Peersu! bugfix (aim-bias hit registration): the AimBias Tapper must NOT run phantom
+                // local-hit prediction — its real clicks judge normally against the injected peer cursor
+                // and the authoritative Aimer reconciles diffs via MSG_JUDGMENT_SYNC. Fabricated presses
+                // there auto-judged objects without input and swallowed the Tapper's physical clicks.
+                Assert.That(clientSync.ShouldPredictLocalHits, Is.False, "AimBias: the Tap player relies on real clicks + authority corrections");
 
-                // TapBias flips the authority and enables the Aim player's invisible hit prediction.
+                // TapBias flips the authority and gives the Aim player local Relax-style prediction.
                 hostSession.SetSyncBias(CoopSyncBias.TapBias);
                 PumpUntil(() => hostSession.SyncBias.Value == CoopSyncBias.TapBias
                              && clientSession.SyncBias.Value == CoopSyncBias.TapBias);
 
                 Assert.That(hostSync.IsSimulationAuthority, Is.False);
                 Assert.That(clientSync.IsSimulationAuthority, Is.True, "TapBias: the Tap player (client) simulates");
-                Assert.That(hostSync.ClockStartStaggerMs, Is.EqualTo(Math.Max(0, hostSession.SmoothedRttMs / 2)));
-                Assert.That(clientSync.ClockStartStaggerMs, Is.EqualTo(0));
+                Assert.That(clientSync.ClockStartStaggerMs, Is.EqualTo(Math.Max(0, clientSession.SmoothedRttMs / 2)),
+                    "TapBias: the biased Tap player (client) waits RTT/2 and owns score priority");
+                Assert.That(hostSync.ClockStartStaggerMs, Is.EqualTo(0));
                 Assert.That(hostSync.ShouldPredictLocalHits, Is.True, "TapBias: the Aim player (host) runs invisible hit prediction");
                 Assert.That(clientSync.ShouldPredictLocalHits, Is.False);
 
@@ -1389,10 +1444,6 @@ namespace osu.Game.Tests.Online.Steam
         [Test]
         public void Test_PreviewStreamerStreamsSequentiallyAndCancelsOnSongChange()
         {
-            // the client mirrors → it drives preview streaming.
-            clientSession.SetSongSelectMode(CoopSongSelectMode.Mirrored);
-            PumpUntil(() => clientSession.IsSongSelectMirrored && hostSession.IsSongSelectDriver);
-
             var received = new List<(string Md5, int Index, bool IsLast)>();
             var streamer = new PeersuPreviewStreamer(clientSession, (md5, index, startMs, durationMs, resumeOffsetMs, isLast, data) =>
                 received.Add((md5, index, isLast)));
@@ -1411,6 +1462,21 @@ namespace osu.Game.Tests.Online.Steam
                 byte[] response = CoopProtocol.PreviewSliceDataPayload(md5, sliceIndex, sliceIndex * 10000, 6000, 0, sliceIndex == 2, true, sliceData);
                 hostSession.SendMessage(response);
             };
+
+            // Free-mode map requests also need the continuous preview stream; they do not enable
+            // mirrored song select on the receiver.
+            string freeModeMap = "request-preview-stream";
+            streamer.RequestStream(freeModeMap, 30000);
+            PumpUntil(() => received.Any(r => r.Md5 == freeModeMap && r.Index == 0));
+            Assert.That(clientSession.IsSongSelectMirrored, Is.False);
+            Assert.That(hostRequested.Any(r => r.Md5 == freeModeMap && r.Index == 0), Is.True);
+            streamer.Cancel();
+
+            // The client mirrors → it drives preview streaming.
+            received.Clear();
+            hostRequested.Clear();
+            clientSession.SetSongSelectMode(CoopSongSelectMode.Mirrored);
+            PumpUntil(() => clientSession.IsSongSelectMirrored && hostSession.IsSongSelectDriver);
 
             string mapA = "streammapa";
             string mapB = "streammapb";
@@ -1704,29 +1770,43 @@ namespace osu.Game.Tests.Online.Steam
         [Test]
         public void Test_PingPongProbeFoldsSamplesIntoSmoothedRtt()
         {
-            // loopback has no self-echo: pongs must originate from the peer side so the host folds them.
-            // a pong sent ~80 ms ago must register as an RTT sample on the receiver.
-            long staleSentMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 80;
-            Assert.That(clientSession.SendMessage(CoopProtocol.PongPayload(staleSentMs)), Is.True);
+            var hostSync = new CoopGameplaySync(hostSession);
 
-            PumpUntil(() => hostSession.SmoothedRttMs > 0);
-            Assert.That(hostSession.SmoothedRttMs, Is.LessThanOrEqualTo(600),
-                "a stale-pong sample lands in the plausible RTT window");
+            try
+            {
+                // loopback has no self-echo: pongs must originate from the peer side so the host folds them.
+                // a pong sent ~80 ms ago must register as an RTT sample on the receiver.
+                long staleSentMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 80;
+                Assert.That(clientSession.SendMessage(CoopProtocol.PongPayload(staleSentMs)), Is.True);
 
-            // garbage pongs are rejected outright: future timestamps yield negative RTT and 60-second-old
-            // ones exceed the plausibility window. neither may leak into the EMA (a leaked sample would
-            // land at ≥ 12,000 ms even through decay).
-            clientSession.SendMessage(CoopProtocol.PongPayload(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 5000));
-            clientSession.SendMessage(CoopProtocol.PongPayload(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 60_000));
-            Pump(300);
-            Assert.That(hostSession.SmoothedRttMs, Is.LessThanOrEqualTo(1000),
-                "rejected pong samples must not raise the smoothed RTT");
+                PumpUntil(() => hostSession.SmoothedRttMs > 0);
+                Assert.That(hostSession.SmoothedRttMs, Is.LessThanOrEqualTo(600),
+                    "a stale-pong sample lands in the plausible RTT window");
+
+                long secondSentMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 160;
+                Assert.That(clientSession.SendMessage(CoopProtocol.PongPayload(secondSentMs)), Is.True);
+                PumpUntil(() => hostSession.RecentRttSamples.Count >= 2);
+                Assert.That(hostSession.SmoothedJitterMs, Is.GreaterThan(0));
+
+                // garbage pongs are rejected outright: future timestamps yield negative RTT and 60-second-old
+                // ones exceed the plausibility window. neither may leak into the average (a leaked sample would
+                // land at ≥ 12,000 ms even through decay).
+                clientSession.SendMessage(CoopProtocol.PongPayload(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 5000));
+                clientSession.SendMessage(CoopProtocol.PongPayload(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - 60_000));
+                Pump(300);
+                Assert.That(hostSession.SmoothedRttMs, Is.LessThanOrEqualTo(1000),
+                    "rejected pong samples must not raise the smoothed RTT");
+            }
+            finally
+            {
+                hostSync.Dispose();
+            }
         }
 
         /// <summary>
         /// All five playback controls (pause/resume/restart/exit/skip) round-trip in both directions
-        /// with exact timestamps; unknown control codes are refused at the sender and negative song
-        /// times are dropped by the receiver's parser.
+        /// with exact timestamps; negative pre-roll pause times are accepted, while negative skip
+        /// targets and unknown control codes are refused.
         /// </summary>
         [Test]
         public void Test_PlaybackControlRoundTripBothDirectionsAndInvalidCodeRejection()
@@ -1765,11 +1845,17 @@ namespace osu.Game.Tests.Online.Steam
                 // unknown control codes never reach the wire…
                 Assert.That(hostSync.BroadcastPlaybackControl(99, 0), Is.False);
 
-                // …and negative song times are dropped by the receiving parser even though the sender
-                // happily encodes them (song time can never be negative in practice).
-                clientSession.SendMessage(CoopProtocol.PlaybackControlPayload(CoopProtocol.PLAYBACK_PAUSE, -5));
+                // Pre-roll focus-loss pauses can legitimately carry a negative clock value.
+                Assert.That(clientSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_PAUSE, -5), Is.True);
+                PumpUntil(() => hostControls.Count == 3);
+                Assert.That(hostControls[2], Is.EqualTo((CoopProtocol.PLAYBACK_PAUSE, -5d)));
+
+                // Skip targets remain non-negative.
+                Assert.That(clientSync.BroadcastPlaybackControl(CoopProtocol.PLAYBACK_SKIP, -5), Is.False);
+                clientSession.SendMessage(CoopProtocol.PlaybackControlPayload(CoopProtocol.PLAYBACK_SKIP, -5));
+
                 Pump(300);
-                Assert.That(hostControls.Count, Is.EqualTo(2), "invalid frames never reach PlaybackControlReceived");
+                Assert.That(hostControls.Count, Is.EqualTo(3), "invalid skip targets never reach PlaybackControlReceived");
                 Assert.That(clientControls.Count, Is.EqualTo(3));
             }
             finally
@@ -1976,9 +2062,8 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
-        /// Judgment sync follows the simulation-authority bias: nobody sends in Balanced, the Aim
-        /// peer sends in AimBias and the Tap peer in TapBias; None judgments are refused and a
-        /// negative hit index is rejected by the receiver's parser.
+        /// Judgment sync follows simulation authority and round-trips every non-None grade across
+        /// both bias directions; a negative hit index is rejected by the receiver's parser.
         /// </summary>
         [Test]
         public void Test_JudgmentSyncFollowsBiasAuthorityGating()
@@ -2013,23 +2098,39 @@ namespace osu.Game.Tests.Online.Steam
                 PumpUntil(() => hostSync.IsSimulationAuthority && !clientSync.IsSimulationAuthority);
 
                 hostSync.SendJudgmentSync(42, HitResult.Great);
+                hostSync.SendJudgmentSync(43, HitResult.Ok);
+                hostSync.SendJudgmentSync(44, HitResult.Meh);
+                hostSync.SendJudgmentSync(45, HitResult.Miss);
                 hostSync.SendJudgmentSync(0, HitResult.None);
-                PumpUntil(() => clientJudgments.Count == 1);
-                Assert.That(clientJudgments[0], Is.EqualTo((42, HitResult.Great)));
+                PumpUntil(() => clientJudgments.Count == 4);
+                Assert.That(clientJudgments, Is.EqualTo(new[]
+                {
+                    (42, HitResult.Great),
+                    (43, HitResult.Ok),
+                    (44, HitResult.Meh),
+                    (45, HitResult.Miss),
+                }));
 
                 // TapBias: authority flips to the Tap peer (client).
                 hostSession.SetSyncBias(CoopSyncBias.TapBias);
                 PumpUntil(() => clientSync.IsSimulationAuthority && !hostSync.IsSimulationAuthority);
 
                 clientSync.SendJudgmentSync(7, HitResult.Ok);
+                clientSync.SendJudgmentSync(8, HitResult.Meh);
+                clientSync.SendJudgmentSync(9, HitResult.Miss);
                 hostSync.SendJudgmentSync(9, HitResult.Good);
-                PumpUntil(() => hostJudgments.Count == 1);
-                Assert.That(hostJudgments[0], Is.EqualTo((7, HitResult.Ok)));
+                PumpUntil(() => hostJudgments.Count == 3);
+                Assert.That(hostJudgments, Is.EqualTo(new[]
+                {
+                    (7, HitResult.Ok),
+                    (8, HitResult.Meh),
+                    (9, HitResult.Miss),
+                }));
 
                 // a negative hit index is rejected by the receiver even if it reached the wire.
                 clientSync.ProcessIncomingMessage(CoopProtocol.JudgmentSyncPayload(-1, HitResult.Great));
                 Pump(300);
-                Assert.That(hostJudgments.Count, Is.EqualTo(1), "negative judgment indices are dropped on parse");
+                Assert.That(hostJudgments.Count, Is.EqualTo(3), "negative judgment indices are dropped on parse");
             }
             finally
             {
@@ -2266,6 +2367,12 @@ namespace osu.Game.Tests.Online.Steam
                 small.Cards.Add(BuildViewportCard(0));
                 small.Cards.Add(BuildViewportCard(1));
                 small.Cards.Add(BuildViewportCard(2));
+                small.Cards[0].ItemType = CoopViewportItemType.BeatmapSet;
+                small.Cards[0].BeatmapSetIdentity = "set-0";
+                small.Cards[0].DrawHeight = PanelBeatmapSet.HEIGHT;
+                small.Cards[0].IsExpanded = true;
+                small.Cards[1].BeatmapSetIdentity = "set-0";
+                small.Cards[1].DrawHeight = PanelBeatmap.HEIGHT;
 
                 Assert.That(hostSelect.PushViewport(small), Is.True);
                 PumpUntil(() => received.Count == 1);
@@ -2288,6 +2395,11 @@ namespace osu.Game.Tests.Online.Steam
                 Assert.That(got.Cards[0].Md5Hash, Is.EqualTo("card-md5-0"));
                 Assert.That(got.Cards[2].Title, Is.EqualTo("Card Title 2"));
                 Assert.That(got.Cards[2].ContentTop, Is.EqualTo(2 * 96.5));
+                Assert.That(got.Cards[0].ItemType, Is.EqualTo(CoopViewportItemType.BeatmapSet));
+                Assert.That(got.Cards[0].BeatmapSetIdentity, Is.EqualTo("set-0"));
+                Assert.That(got.Cards[0].DrawHeight, Is.EqualTo(PanelBeatmapSet.HEIGHT));
+                Assert.That(got.Cards[0].IsExpanded, Is.True);
+                Assert.That(got.Cards[1].BeatmapSetIdentity, Is.EqualTo("set-0"));
 
                 // --- stale sequence ID is dropped without disturbing the latest view ---
                 var stale = new CoopSongSelectViewport { SequenceId = 4, SelectedIndex = 0 };
@@ -2313,6 +2425,14 @@ namespace osu.Game.Tests.Online.Steam
                     "the test fixture must actually exceed the single-message budget");
                 Assert.That(CoopProtocol.ViewportChunkCount(payload), Is.GreaterThanOrEqualTo(2),
                     "oversized viewports are split into multiple chunks");
+
+                int chunkCount = CoopProtocol.ViewportChunkCount(payload);
+                for (ushort i = 0; i < chunkCount; i++)
+                {
+                    byte[] envelope = CoopProtocol.ViewportChunkEnvelope(payload, i, (ushort)chunkCount);
+                    Assert.That(envelope.Length, Is.LessThanOrEqualTo(CoopProtocol.TRANSPORT_CHUNK_MAX_BYTES),
+                        "viewport envelopes must fit the transport packet budget without fragmentation");
+                }
 
                 Assert.That(hostSelect.PushViewport(big), Is.True);
                 PumpUntil(() => received.Count == 2);

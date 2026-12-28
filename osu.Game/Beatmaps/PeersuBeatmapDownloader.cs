@@ -15,8 +15,7 @@ namespace osu.Game.Beatmaps
 {
     /// <summary>
     /// Peersu!: beatmap downloader used by co-op sessions. Behaves exactly like the standard
-    /// osu!lazer download pipeline (same request, mirror-chain fallback, import system and
-    /// notifications) with two additions:
+    /// osu!lazer download pipeline (same request, mirror-chain fallback and import system) with two additions:
     /// <list type="number">
     /// <item><description>every successfully downloaded <c>.osz</c> is additionally persisted into the
     /// repository's <see cref="PeersuSongsFolder"/> — the only location co-op downloads write to;</description></item>
@@ -24,7 +23,8 @@ namespace osu.Game.Beatmaps
     /// standard osu! import system on startup, so the game reads beatmaps from both the standard
     /// library and the co-op folder;</description></item>
     /// <item><description><see cref="ImportCompleted"/> is raised after a downloaded <c>.osz</c> finishes
-    /// importing, letting co-op resolve the fresh set back to the host's chosen difficulty before gameplay.</description></item>
+    /// importing, letting co-op resolve the fresh set back to the host's chosen difficulty before gameplay;
+    /// map-request starts can suppress Lazer notifications.</description></item>
     /// </list>
     /// </summary>
     public class PeersuBeatmapDownloader : ModelDownloader<BeatmapSetInfo, IBeatmapSetInfo>
@@ -55,27 +55,28 @@ namespace osu.Game.Beatmaps
         public override ArchiveDownloadRequest<IBeatmapSetInfo>? GetExistingDownload(IBeatmapSetInfo model)
             => CurrentDownloads.Find(r => r.Model.OnlineID == model.OnlineID);
 
-        public void Download(IBeatmapSetInfo model, bool? noVideoOverride = null)
+        public void Download(IBeatmapSetInfo model, bool? noVideoOverride = null, bool showNotifications = true)
         {
             // safety net: never re-download a set that is already usable in the local library.
             if (model.OnlineID > 0
                 && beatmapManager.QueryBeatmapSet(s => s.OnlineID == model.OnlineID && !s.DeletePending) != null)
             {
-                PostNotification?.Invoke(new SimpleNotification
-                {
-                    Text = $@"{model.Metadata.Title} is already installed.",
-                });
+                if (showNotifications)
+                    PostNotification?.Invoke(new SimpleNotification
+                    {
+                        Text = $@"{model.Metadata.Title} is already installed.",
+                    });
                 return;
             }
 
-            startWithMirrorFallback(model, noVideoOverride ?? PreferNoVideo.Value, 0);
+            startWithMirrorFallback(model, noVideoOverride ?? PreferNoVideo.Value, 0, showNotifications);
         }
 
         /// <summary>
         /// Peersu: mirror-chain download identical to <see cref="BeatmapModelDownloader"/> — try each
         /// <see cref="BeatmapMirrorChain"/> mirror in turn until one succeeds.
         /// </summary>
-        private void startWithMirrorFallback(IBeatmapSetInfo model, bool noVideo, int mirrorIndex)
+        private void startWithMirrorFallback(IBeatmapSetInfo model, bool noVideo, int mirrorIndex, bool showNotifications)
         {
             var request = new DownloadBeatmapSetRequest(model, noVideo)
             {
@@ -83,24 +84,24 @@ namespace osu.Game.Beatmaps
             };
 
             if (mirrorIndex + 1 < BeatmapMirrorChain.Mirrors.Length)
-                request.Failure += _ => apiProvider.Schedule(() => startWithMirrorFallback(model, noVideo, mirrorIndex + 1));
+                request.Failure += _ => apiProvider.Schedule(() => startWithMirrorFallback(model, noVideo, mirrorIndex + 1, showNotifications));
 
             // Peersu: persist the archive into the Peersu Songs folder. This handler is subscribed
             // before the base downloader's import handler, so events fire in order: the copy runs
             // while the temp file still exists, then the base importer consumes (and deletes) the
             // temp file — the folder copy survives as the persistent source.
-            request.Success += filename => saveToPeersuSongsFolder(filename, model);
+            request.Success += filename => saveToPeersuSongsFolder(filename, model, showNotifications);
 
-            base.Download(request, null);
+            base.Download(request, null, showNotifications);
         }
 
-        private void saveToPeersuSongsFolder(string tempFile, IBeatmapSetInfo model)
+        private void saveToPeersuSongsFolder(string tempFile, IBeatmapSetInfo model, bool showNotifications)
         {
             try
             {
                 if (!PeersuSongsFolder.EnsureExists())
                 {
-                    Logger.Log("Peersu! could not create the Peersu Songs folder — the downloaded beatmap will not be persisted there.");
+                    Logger.Log("Peersu! could not create the Peersu Songs folder — the downloaded beatmap will not be persisted there.", level: LogLevel.Verbose);
                     return;
                 }
 
@@ -113,11 +114,14 @@ namespace osu.Game.Beatmaps
 
                 File.Copy(tempFile, destination, true);
 
-                Logger.Log($"Peersu! saved downloaded beatmap to {destination}.");
+                Logger.Log($"Peersu! saved downloaded beatmap to {destination}.", level: LogLevel.Verbose);
             }
             catch (Exception ex)
             {
-                Logger.Error(ex, "Peersu! failed to save the downloaded beatmap into the Peersu Songs folder.");
+                if (showNotifications)
+                    Logger.Error(ex, "Peersu! failed to save the downloaded beatmap into the Peersu Songs folder.");
+                else
+                    Logger.Log($"Peersu! failed to save the downloaded beatmap into the Peersu Songs folder: {ex}", LoggingTarget.Network, LogLevel.Error);
             }
         }
 

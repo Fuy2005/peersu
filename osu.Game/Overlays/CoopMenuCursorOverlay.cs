@@ -27,8 +27,8 @@ namespace osu.Game.Overlays
     /// <c>MenuCursorContainer</c> on-screen size (<see cref="peer_cursor_scale"/>) while a co-op session
     /// is live and gameplay is not running (main menu / song select). The local cursor position and
     /// left-button press state are streamed to the peer via <see cref="CoopInputSync.SendMenuCursor"/> at
-    /// ~60 Hz while moving, with a 250 ms keep-alive while stationary and immediate sends on press edges;
-    /// incoming positions are damped toward for smooth tracking. On the peer's press edge a masked
+    /// up to 240 Hz while moving, with a 250 ms keep-alive while stationary and immediate sends on press edges;
+    /// each received position is followed directly, with damping only during packet gaps. On the peer's press edge a masked
     /// inner-only silhouette (<c>peer-cursor-inner.png</c>, yellow outline removed) fades the green arrow
     /// body and dot to blue <c>Color4(0.35f, 0.75f, 1f, 1f)</c> while the yellow outline stays pure
     /// yellow, fading back on release, with a quiet, slightly pitched-up cursor-tap sample (colour-only
@@ -48,14 +48,11 @@ namespace osu.Game.Overlays
     /// </summary>
     public partial class CoopMenuCursorOverlay : Container
     {
-        /// <summary>Minimum spacing between position sends while the cursor is moving (~60 Hz).</summary>
-        private const double send_interval = 16;
+        /// <summary>Minimum spacing between position sends while the cursor is moving (240 Hz).</summary>
+        private const double send_interval = 1000.0 / 240;
 
         /// <summary>Keep-alive send interval while the cursor is stationary.</summary>
         private const double keepalive_interval = 250;
-
-        /// <summary>Normalised movement below this threshold does not trigger an immediate send.</summary>
-        private const float move_threshold = 0.0005f;
 
         /// <summary>Damping applied while tracking the peer's last known position.</summary>
         private const float damp_value = 40;
@@ -90,6 +87,7 @@ namespace osu.Game.Overlays
         private float incomingY;
         private bool incomingPressed;
         private bool hasIncoming;
+        private bool hasNewIncoming;
 
         // Current damped ghost position (normalised 0..1; -1 until the first position snaps).
         private float ghostX = -1;
@@ -185,12 +183,18 @@ namespace osu.Game.Overlays
                 ghostX = incomingX;
                 ghostY = incomingY;
             }
+            else if (hasNewIncoming)
+            {
+                ghostX = incomingX;
+                ghostY = incomingY;
+            }
             else
             {
                 ghostX = (float)Interpolation.DampContinuously(ghostX, incomingX, damp_value, Time.Elapsed);
                 ghostY = (float)Interpolation.DampContinuously(ghostY, incomingY, damp_value, Time.Elapsed);
             }
 
+            hasNewIncoming = false;
             cursorContainer.X = ghostX * DrawWidth;
             cursorContainer.Y = ghostY * DrawHeight;
 
@@ -199,7 +203,7 @@ namespace osu.Game.Overlays
         }
 
         /// <summary>
-        /// Hides the ghost. When <paramref name="resetTracking"/> is true, also resets the damped position and
+        /// Hides the ghost. When <paramref name="resetTracking"/> is true, also resets the tracked position and
         /// press state so a re-show snaps to the peer's latest state instead of resuming a stale ghost.
         /// </summary>
         private void hideGhost(bool resetTracking)
@@ -211,6 +215,7 @@ namespace osu.Game.Overlays
                 return;
 
             hasIncoming = false;
+            hasNewIncoming = false;
             ghostX = -1;
             ghostY = -1;
             incomingPressed = false;
@@ -220,7 +225,7 @@ namespace osu.Game.Overlays
 
         /// <summary>
         /// Sends the local cursor's normalised position and left-button press state to the peer, throttled
-        /// to ~60 Hz while moving and falling back to a keep-alive send every <see cref="keepalive_interval"/>
+        /// to 240 Hz while moving and falling back to a keep-alive send every <see cref="keepalive_interval"/>
         /// while stationary. Press edges bypass the throttle so the peer's click feedback is instant.
         /// </summary>
         private void sendLocalCursor()
@@ -236,14 +241,12 @@ namespace osu.Game.Overlays
             float normY = Math.Clamp(localPosition.Y / DrawHeight, 0f, 1f);
             bool pressed = input.CurrentState.Mouse.IsPressed(MouseButton.Left);
 
-            bool moved = float.IsNaN(lastSentX)
-                         || Math.Abs(normX - lastSentX) > move_threshold
-                         || Math.Abs(normY - lastSentY) > move_threshold;
+            bool moved = float.IsNaN(lastSentX) || normX != lastSentX || normY != lastSentY;
             bool pressChanged = pressed != lastSentPressed;
 
             if (!pressChanged)
             {
-                if (now - lastSendTime < send_interval)
+                if (!float.IsNaN(lastSentX) && now - lastSendTime < send_interval)
                     return;
 
                 if (!moved && now - lastKeepaliveTime < keepalive_interval)
@@ -271,6 +274,7 @@ namespace osu.Game.Overlays
             incomingX = x;
             incomingY = y;
             hasIncoming = true;
+            hasNewIncoming = true;
 
             if (pressed == incomingPressed)
                 return;

@@ -54,6 +54,9 @@ namespace osu.Game.Rulesets.Osu.UI
         /// </summary>
         private const double cursor_keepalive_interval_ms = 250;
 
+        /// <summary>Maximum movement-send rate of 240 Hz.</summary>
+        private const double cursor_min_send_interval_ms = 1000.0 / 240;
+
         /// <summary>
         /// Cap on queued remote taps within one frame. Human double-clicks are ~10/s; anything past this is
         /// abnormal and dropped rather than allowed to grow unbounded.
@@ -349,8 +352,10 @@ namespace osu.Game.Rulesets.Osu.UI
             bool moved = !lastSentCursor.HasValue || lastSentCursor.Value != gamefieldPosition;
             bool keepaliveDue = lastSentCursor.HasValue
                                 && Time.Current - lastCursorSendTime >= cursor_keepalive_interval_ms;
+            bool movementRateLimited = moved
+                                       && Time.Current - lastCursorSendTime < cursor_min_send_interval_ms;
 
-            if (!moved && !keepaliveDue)
+            if ((!moved || movementRateLimited) && !keepaliveDue)
                 return;
 
             if (inputSync.SendCursorMove(sendPosition))

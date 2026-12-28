@@ -857,9 +857,9 @@ namespace osu.Game.Screens.Play
         /// <item><description>while waiting for the peer's ready confirmation ("Waiting for peer..." shown),</description></item>
         /// <item><description>while the bias-aware exit delay is running (see below).</description></item>
         /// </list>
-        /// Once both players are ready, the non-authority side (whose input stream is forwarded to the
-        /// authority) waits one-way latency before releasing, so both gameplay clocks start aligned
-        /// without any post-start clock seeks. Balanced / authority side releases immediately.
+        /// Once both players are ready, the biased score authority waits one-way latency before
+        /// releasing, so the other player's input stream arrives against the authority's beatmap clock.
+        /// Balanced / non-biased side releases immediately.
         /// </summary>
         private bool holdForPeersuReady()
         {

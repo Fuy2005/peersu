@@ -19,18 +19,18 @@ namespace osu.Game.Online.Steam
     {
         /// <summary>
         /// The Aimer runs the authoritative simulation using their live local cursor and the
-        /// incoming tap packets. The Tapper starts their gameplay clock RTT / 2 milliseconds
-        /// earlier so their tap packets land aligned with the Aimer's live beatmap time, and the
-        /// Tapper keeps their own visible cursor 100% aim-packet-driven while locally
+        /// incoming tap packets. The Aimer starts their gameplay clock RTT / 2 milliseconds later,
+        /// giving the biased player score priority while the Tapper's input packets arrive on time.
+        /// The Tapper keeps their own visible cursor 100% aim-packet-driven while locally
         /// auto-judging their key presses (autopilot-style) for zero-latency feedback.
         /// </summary>
         AimBias,
 
         /// <summary>
         /// The Tapper runs the authoritative simulation using their live local taps and the
-        /// incoming aim packets. The Aimer starts their gameplay clock RTT / 2 milliseconds
-        /// earlier so their aim packets land aligned with the Tapper's live beatmap time, and the
-        /// Aimer runs invisible Relax-style hit prediction locally (their cursor auto-judging
+        /// incoming aim packets. The Tapper starts their gameplay clock RTT / 2 milliseconds later,
+        /// giving the biased player score priority while the Aimer's aim packets arrive on time.
+        /// The Aimer runs invisible Relax-style hit prediction locally (their cursor auto-judging
         /// objects it hovers over on beat) for zero-latency hitsounds.
         /// </summary>
         TapBias,
@@ -88,7 +88,9 @@ namespace osu.Game.Online.Steam
         /// Per-object authoritative judgment, sent by the authoritative player (Aimer in
         /// AimBias, Tapper in TapBias) whenever they judge a hit object. The non-authoritative
         /// player applies it only when it differs from its own local prediction (diff-only).
-        /// Wire format: <c>[id][int hitObjectIndex][byte judgment]</c> (6 bytes exactly).
+        /// The index uses judgement-processor order, including nested objects before their parent.
+        /// Packets are sent reliably without Nagle delay. Wire format:
+        /// <c>[id][int hitObjectIndex][byte judgment]</c> (6 bytes exactly).
         /// </summary>
         public const byte MSG_JUDGMENT_SYNC = 0x12;
 

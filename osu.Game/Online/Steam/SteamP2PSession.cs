@@ -179,13 +179,13 @@ namespace osu.Game.Online.Steam
         /// <summary>Raised on the update thread when the sender cancels their pending request; the receiver dismisses the overlay.</summary>
         public event Action MapRequestCancelled;
 
-        /// <summary>Raised on the update thread when the peer accepted this side's request; the sender's toast shows ✓.</summary>
+        /// <summary>Raised on the update thread when the peer accepted this side's request; the sender panel closes.</summary>
         public event Action MapRequestAccepted;
 
-        /// <summary>Raised on the update thread when the peer denied this side's request; the sender's toast shows ✕.</summary>
+        /// <summary>Raised on the update thread when the peer denied this side's request; the sender panel closes.</summary>
         public event Action MapRequestDenied;
 
-        /// <summary>Raised on the update thread when this side sends a map request (GOALS.md Part 2); the sender's toast shows "sent".</summary>
+        /// <summary>Raised on the update thread when this side sends a map request (GOALS.md Part 2); the sender panel appears.</summary>
         public event Action MapRequestSent;
 
         /// <summary>
@@ -247,6 +247,23 @@ namespace osu.Game.Online.Steam
         /// Maintains the last 30 samples. Read by the co-op ping HUD on the update thread.
         /// </summary>
         public IReadOnlyList<double> RecentRttSamples => recentRttSamples;
+
+        /// <summary>Mean absolute change between consecutive one-way latency samples, in milliseconds.</summary>
+        public double SmoothedJitterMs
+        {
+            get
+            {
+                if (recentRttSamples.Count < 2)
+                    return 0;
+
+                double sum = 0;
+
+                for (int i = 1; i < recentRttSamples.Count; i++)
+                    sum += Math.Abs(recentRttSamples[i] - recentRttSamples[i - 1]) / 2;
+
+                return sum / (recentRttSamples.Count - 1);
+            }
+        }
 
         private readonly List<double> recentRttSamples = new List<double>(30);
         private const int maxRttSamples = 30;
@@ -683,8 +700,8 @@ namespace osu.Game.Online.Steam
         /// <para>
         /// GOALS.md Run 7 Part 1: payloads larger than <see cref="CoopProtocol.TRANSPORT_CHUNK_MAX_BYTES"/>
         /// (12 KB) are split into <see cref="CoopProtocol.MSG_TRANSPORT_FRAGMENT"/> frames so they never
-        /// trip the relay's send-buffer budget; frames refused with <see cref="Result.LimitExceeded"/>
-        /// are paced through a retry queue instead of being dropped.
+        /// trip the relay's send-buffer budget. Reliable packets refused with
+        /// <see cref="Result.LimitExceeded"/> are paced through a retry queue instead of being dropped.
         /// </para>
         /// </summary>
         public bool SendMessage(byte[] data, SendType sendType = SendType.Reliable)
@@ -709,6 +726,28 @@ namespace osu.Game.Online.Steam
 
             Result result = activeConnection.SendMessage(data, sendType);
 
+            getViewportCoalesceKey(data, out byte coalesceGroup, out long coalesceKey);
+
+            if (result == Result.OK)
+            {
+                if (coalesceGroup != 0)
+                    sendLanes.DiscardOlderCoalesced(coalesceGroup, coalesceKey);
+
+                return true;
+            }
+
+            if (result == Result.LimitExceeded && (sendType & SendType.Reliable) != 0)
+            {
+                int replaced = sendLanes.Enqueue(data, sendType, data[0],
+                                                 System.Threading.Interlocked.Increment(ref nextFragmentTransferId),
+                                                 coalesceGroup, coalesceKey);
+
+                if (replaced > 0)
+                    Logger.Log($"Peersu!: queued reliable send replaced {replaced} stale packet(s) while the relay send buffer was full.");
+
+                return true;
+            }
+
             if (result != Result.OK)
             {
                 byte messageType = data.Length > 0 ? data[0] : (byte)0;
@@ -719,6 +758,18 @@ namespace osu.Game.Online.Steam
             return true;
         }
 
+        private static void getViewportCoalesceKey(byte[] data, out byte coalesceGroup, out long coalesceKey)
+        {
+            coalesceGroup = 0;
+            coalesceKey = 0;
+
+            if (data.Length < 9 || (data[0] != CoopProtocol.MSG_SONG_SELECT_VIEWPORT && data[0] != CoopProtocol.MSG_VIEWPORT_CHUNK))
+                return;
+
+            coalesceGroup = CoopProtocol.MSG_SONG_SELECT_VIEWPORT;
+            coalesceKey = BitConverter.ToInt64(data, 1);
+        }
+
         /// <summary>
         /// Splits an oversized payload into fragment frames and sends them sequentially. A frame refused
         /// with <see cref="Result.LimitExceeded"/> (or any other non-OK result) is queued for paced retry
@@ -727,6 +778,8 @@ namespace osu.Game.Online.Steam
         /// </summary>
         private bool SendFragmented(byte[] data, SendType sendType)
         {
+            getViewportCoalesceKey(data, out byte coalesceGroup, out long coalesceKey);
+
             int chunkCount = CoopProtocol.TransportFragmentCount(data.Length);
             if (chunkCount < 1)
                 return false;
@@ -760,7 +813,7 @@ namespace osu.Game.Online.Steam
                 {
                     // relay send buffer saturated: pace this frame through the two-lane retry queue and
                     // keep pushing the remaining chunks — the receiver tolerates out-of-order arrival.
-                    int replaced = sendLanes.Enqueue(frame, sendType);
+                    int replaced = sendLanes.Enqueue(frame, sendType, data[0], transferId, coalesceGroup, coalesceKey);
 
                     if (replaced > 0)
                         Logger.Log($"Peersu!: queued bulk backlog exceeds {PeersuSendLaneQueue.HoldThresholdBytes} bytes — replaced {replaced} stale queued frame(s) of the same transfer type.");
@@ -772,6 +825,9 @@ namespace osu.Game.Online.Steam
                 Logger.Log($"Peersu!: relay fragmented send failed with {result} (transfer {transferId}, chunk {chunkIndex}/{totalChunks}, message type 0x{messageType:X2}).");
                 return false;
             }
+
+            if (coalesceGroup != 0)
+                sendLanes.DiscardOlderCoalesced(coalesceGroup, coalesceKey);
 
             return true;
         }
@@ -1046,13 +1102,14 @@ namespace osu.Game.Online.Steam
 
             mapRequestActive = false;
             mapRequestStartAuthority = false;
+            mapRequestGeneration++;
+            Logger.Log("Peersu!: outgoing map request cancelled locally.", LoggingTarget.Network);
             SendMessage(CoopProtocol.MapRequestCancelPayload(), SendType.Reliable);
         }
 
         /// <summary>
-        /// Responds to a received map request (GOALS.md Part 2). <paramref name="accept"/> true sends an
-        /// accept (the peer's toast turns green ✓); false sends a deny (the peer's toast turns red ✕). Either
-        /// way the local request lock clears so a new request can be sent.
+        /// Responds to a received map request (GOALS.md Part 2). Accepting or denying closes the peer's
+        /// sender panel, and either response clears the local incoming request lock.
         /// </summary>
         public void RespondToMapRequest(bool accept)
         {
@@ -1063,6 +1120,8 @@ namespace osu.Game.Online.Steam
                 return;
 
             incomingMapRequestPending = false;
+            incomingMapRequestGeneration++;
+            Logger.Log($"Peersu!: responding {(accept ? "accept" : "deny")} to incoming map request.", LoggingTarget.Network);
             SendMessage(accept ? CoopProtocol.MapRequestAcceptPayload() : CoopProtocol.MapRequestDenyPayload(), SendType.Reliable);
             // GOALS.md Part 2: OsuGame subscribes to apply the requester's mods locally on accept.
             MapRequestResponded?.Invoke(accept);
@@ -1476,6 +1535,8 @@ namespace osu.Game.Online.Steam
                 // flag. Bugfix (free-mode load deadlock): only the incoming flag is touched; the peer's
                 // cancel says nothing about this side's own outgoing request state.
                 incomingMapRequestPending = false;
+                incomingMapRequestGeneration++;
+                Logger.Log("Peersu!: incoming map request cancelled by peer.", LoggingTarget.Network);
                 MapRequestCancelled?.Invoke();
                 return;
             }
@@ -1495,6 +1556,8 @@ namespace osu.Game.Online.Steam
                 }
 
                 mapRequestActive = false;
+                mapRequestGeneration++;
+                Logger.Log("Peersu!: outgoing map request accepted by peer.", LoggingTarget.Network);
                 MapRequestAccepted?.Invoke();
                 return;
             }
@@ -1502,15 +1565,18 @@ namespace osu.Game.Online.Steam
             if (CoopProtocol.TryParseMapRequestDeny(buffer))
             {
                 // GOALS.md Part 2: peer denied our request — free the lock and drop round authority.
-                // Bugfix (stale deny): only notify when a request was actually in flight — a deny that
-                // arrives after we already expired/cancelled is state we cleaned up ourselves; re-firing
-                // the denied event would pop a second toast over the "expired" one.
+                // Bugfix (stale deny): only notify when a request was actually in flight; a deny arriving
+                // after this side already expired or cancelled must not trigger a stale panel transition.
                 bool hadRequestInFlight = mapRequestActive;
                 mapRequestActive = false;
                 mapRequestStartAuthority = false;
+                mapRequestGeneration++;
 
                 if (hadRequestInFlight)
+                {
+                    Logger.Log("Peersu!: outgoing map request denied by peer.", LoggingTarget.Network);
                     MapRequestDenied?.Invoke();
+                }
 
                 return;
             }

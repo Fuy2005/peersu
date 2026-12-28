@@ -22,6 +22,38 @@ using SendType = Steamworks.Data.SendType;
 
 namespace osu.Game.Online.Steam
 {
+    internal sealed class PreviewClipRequestDebouncer
+    {
+        private int generation;
+        private string pendingMd5;
+
+        public int Schedule(string md5Hash)
+        {
+            if (pendingMd5 != md5Hash)
+            {
+                pendingMd5 = md5Hash;
+                generation++;
+            }
+
+            return generation;
+        }
+
+        public bool TryConsume(int requestGeneration, string md5Hash)
+        {
+            if (requestGeneration != generation || pendingMd5 != md5Hash)
+                return false;
+
+            pendingMd5 = null;
+            return true;
+        }
+
+        public void Cancel()
+        {
+            pendingMd5 = null;
+            generation++;
+        }
+    }
+
     /// <summary>
     /// Peersu! beatmap asset relay (GOALS.md Part 6). Serves and receives the two asset kinds a
     /// song-select mirror needs for maps the client does not own locally:
@@ -82,6 +114,7 @@ namespace osu.Game.Online.Steam
         private const long ThumbnailRecentCooldownMs = 120_000;
 
         private const int ClipCacheSize = 8;
+        private const int VersionedClipCacheSize = 32;
         private const int PreviewClipLengthMs = 18000;
 
         /// <summary>
@@ -103,6 +136,12 @@ namespace osu.Game.Online.Steam
         /// <summary>Requests are retried at most every few seconds (a lost request must not block forever).</summary>
         private const long RequestRetryIntervalMs = 5000;
 
+        /// <summary>Retry a preview request if its reliable response never completes.</summary>
+        internal const int PreviewClipResponseTimeoutMs = 10000;
+
+        /// <summary>Wait for mirrored selection to settle before transferring its preview audio.</summary>
+        internal const int PreviewClipRequestDebounceMs = 500;
+
         /// <summary>
         /// Delay between asset (preview-clip / background-thumbnail) request retries. Must be ≥
         /// <see cref="RequestRetryIntervalMs"/> so a retry passes the in-flight throttle of
@@ -120,14 +159,17 @@ namespace osu.Game.Online.Steam
         private readonly SteamP2PSession session;
         private readonly BeatmapManager beatmaps;
         private readonly TextureStore textures;
+        private bool disposed;
 
         private readonly LruDictionary<string, byte[]> thumbnailCache = new LruDictionary<string, byte[]>(ThumbnailCacheSize);
         private readonly LruDictionary<string, CachedClip> clipCache = new LruDictionary<string, CachedClip>(ClipCacheSize);
+        private readonly LruDictionary<string, CachedClip> versionedClipCache = new LruDictionary<string, CachedClip>(VersionedClipCacheSize);
         private readonly ITrackStore clipTrackStore;
 
         private readonly Dictionary<string, long> inFlightThumbnails = new Dictionary<string, long>();
         private readonly Dictionary<string, long> inFlightClips = new Dictionary<string, long>();
         private readonly Dictionary<string, PendingClip> pendingClips = new Dictionary<string, PendingClip>();
+        private readonly PreviewClipRequestDebouncer previewClipRequestDebouncer = new PreviewClipRequestDebouncer();
 
         /// <summary>Per-md5 retry budget for failed preview-clip requests.</summary>
         private readonly Dictionary<string, int> clipRequestRetryCounts = new Dictionary<string, int>();
@@ -185,7 +227,7 @@ namespace osu.Game.Online.Steam
             // relayed thumbnails join the game's large texture store (ref-counted + purged like any other source).
             textures.AddTextureSource(new ThumbnailTextureSource(thumbnailCache));
 
-            clipTrackStore = audio.GetTrackStore(new ClipByteStore(clipCache));
+            clipTrackStore = audio.GetTrackStore(new ClipByteStore(clipCache, versionedClipCache));
 
             previewStreamer = new PeersuPreviewStreamer(session, onPreviewSliceReceived);
 
@@ -202,22 +244,16 @@ namespace osu.Game.Online.Steam
             if (data == null || data.Length == 0)
                 return;
 
-            if (session.IsSongSelectDriver)
-            {
-                if (CoopProtocol.TryParseBeatmapThumbRequest(data, out string thumbRequestHash))
-                    onThumbRequest(thumbRequestHash);
-                else if (CoopProtocol.TryParseBeatmapAudioRequest(data, out string audioRequestHash, out int audioRequestPreviewTime))
-                    onAudioRequest(audioRequestHash, audioRequestPreviewTime);
-                else if (CoopProtocol.TryParsePreviewSliceRequest(data, out string sliceRequestHash, out int sliceRequestPreviewTime, out int sliceRequestIndex))
-                    onPreviewSliceRequest(sliceRequestHash, sliceRequestPreviewTime, sliceRequestIndex);
-            }
-            else
-            {
-                if (CoopProtocol.TryParseBeatmapThumbData(data, out string thumbHash, out bool thumbSuccess, out byte[] thumbData))
-                    onThumbData(thumbHash, thumbSuccess, thumbData);
-                else if (CoopProtocol.TryParseBeatmapAudioChunk(data, out string chunkHash, out int chunkPreviewTime, out ushort chunkIndex, out ushort totalChunks, out bool chunkSuccess, out byte[] chunkData))
-                    onAudioChunk(chunkHash, chunkPreviewTime, chunkIndex, totalChunks, chunkSuccess, chunkData);
-            }
+            if (session.IsCoopSessionActive && CoopProtocol.TryParseBeatmapThumbRequest(data, out string thumbRequestHash))
+                onThumbRequest(thumbRequestHash);
+            else if (session.IsCoopSessionActive && CoopProtocol.TryParseBeatmapAudioRequest(data, out string audioRequestHash, out int audioRequestPreviewTime))
+                onAudioRequest(audioRequestHash, audioRequestPreviewTime);
+            else if (session.IsCoopSessionActive && CoopProtocol.TryParsePreviewSliceRequest(data, out string sliceRequestHash, out int sliceRequestPreviewTime, out int sliceRequestIndex))
+                onPreviewSliceRequest(sliceRequestHash, sliceRequestPreviewTime, sliceRequestIndex);
+            else if (CoopProtocol.TryParseBeatmapThumbData(data, out string thumbHash, out bool thumbSuccess, out byte[] thumbData))
+                onThumbData(thumbHash, thumbSuccess, thumbData);
+            else if (CoopProtocol.TryParseBeatmapAudioChunk(data, out string chunkHash, out int chunkPreviewTime, out ushort chunkIndex, out ushort totalChunks, out bool chunkSuccess, out byte[] chunkData))
+                onAudioChunk(chunkHash, chunkPreviewTime, chunkIndex, totalChunks, chunkSuccess, chunkData);
         }
 
         #endregion
@@ -452,7 +488,7 @@ namespace osu.Game.Online.Steam
             }
 
             // aborted: superseded by a newer request, or the session is no longer hosting.
-            if (generation != audioGeneration || !session.IsSongSelectDriver)
+            if (generation != audioGeneration || !session.IsCoopSessionActive)
                 return;
 
             if (!sendAudioChunk(md5Hash, resumeOffsetMs, 0, 1, true, clip, generation))
@@ -539,7 +575,7 @@ namespace osu.Game.Online.Steam
                 }
 
                 // superseded by a newer slice request, or the session stopped hosting — discard the result.
-                if (!string.Equals(md5Hash, currentSliceMd5, StringComparison.Ordinal) || !session.IsSongSelectDriver)
+                if (!string.Equals(md5Hash, currentSliceMd5, StringComparison.Ordinal) || !session.IsCoopSessionActive)
                     return;
 
                 if (slice == null)
@@ -670,7 +706,9 @@ namespace osu.Game.Online.Steam
             pendingClips.Remove(key);
             clipRequestRetryCounts.Remove(md5Hash);
 
-            var cached = new CachedClip(assembleClip(pending), pending.ResumeOffsetMs, ++nextClipRevision, true);
+            // This legacy transfer is a single bounded clip, not necessarily the complete preview
+            // window. Mark it partial so RequestPreviewStream can continue it with frame-aligned slices.
+            var cached = new CachedClip(assembleClip(pending), pending.ResumeOffsetMs, ++nextClipRevision, false);
             clipCache.Set(key, cached);
 
             Logger.Log($"Peersu!: preview clip for {md5Hash} received ({cached.Data.Length / 1024} KB, resume offset {pending.ResumeOffsetMs} ms).", LoggingTarget.Network);
@@ -714,7 +752,7 @@ namespace osu.Game.Online.Steam
             {
                 var first = new CachedClip(sliceData, sliceResumeOffsetMs, ++nextClipRevision, isLast);
                 clipCache.Set(key, first);
-                clipCache.Set(VersionedClipKey(md5Hash, first.Revision), first);
+                versionedClipCache.Set(VersionedClipKey(md5Hash, first.Revision), first);
 
                 Logger.Log($"Peersu!: preview slice 0 received for {md5Hash} ({sliceData.Length / 1024} KB{(isLast ? ", full window" : "")}).", LoggingTarget.Network);
                 ClipReceived?.Invoke(md5Hash, sliceResumeOffsetMs);
@@ -731,7 +769,7 @@ namespace osu.Game.Online.Steam
 
             var extended = new CachedClip(data, existing.ResumeOffsetMs, ++nextClipRevision, isLast);
             clipCache.Set(key, extended);
-            clipCache.Set(VersionedClipKey(md5Hash, extended.Revision), extended);
+            versionedClipCache.Set(VersionedClipKey(md5Hash, extended.Revision), extended);
 
             Logger.Log($"Peersu!: preview clip for {md5Hash} extended with slice {sliceIndex} (buffered {data.Length / 1024} KB{(isLast ? ", full window" : "")}).", LoggingTarget.Network);
             ClipExtended?.Invoke(md5Hash);
@@ -748,7 +786,16 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public void RequestThumbnail(string md5Hash)
         {
-            if (string.IsNullOrEmpty(md5Hash) || !session.IsSongSelectMirrored || !session.IsCoopSessionActive)
+            if (string.IsNullOrEmpty(md5Hash))
+                return;
+
+            // Panel backgrounds can load on worker threads; serialize request state on the update thread.
+            session.ScheduleDelayed(() => requestThumbnailOnUpdateThread(md5Hash), 0);
+        }
+
+        private void requestThumbnailOnUpdateThread(string md5Hash)
+        {
+            if (!session.IsCoopSessionActive)
                 return;
 
             if (thumbnailCache.ContainsKey(ThumbnailKey(md5Hash)))
@@ -760,36 +807,27 @@ namespace osu.Game.Online.Steam
             if (IsThumbnailRecentlyReceived(thumbnailReceivedAt, md5Hash, Environment.TickCount64))
                 return;
 
-            if (!tryBeginTrackedRequest(inFlightThumbnails, md5Hash))
+            if (!tryBeginTrackedRequest(inFlightThumbnails, md5Hash, out _))
                 return;
 
-            session.ScheduleDelayed(() =>
+            if (!session.SendMessage(CoopProtocol.BeatmapThumbRequestPayload(md5Hash), SendType.NoNagle))
             {
-                if (!session.SendMessage(CoopProtocol.BeatmapThumbRequestPayload(md5Hash), SendType.NoNagle))
-                {
-                    Logger.Log($"Peersu!: background thumbnail request for {md5Hash} could not be sent (relay not ready); will retry.", LoggingTarget.Network);
-                    inFlightThumbnails.Remove(md5Hash);
-                    scheduleThumbRequestRetry(md5Hash);
-                }
-            }, 0);
+                Logger.Log($"Peersu!: background thumbnail request for {md5Hash} could not be sent (relay not ready); will retry.", LoggingTarget.Network);
+                inFlightThumbnails.Remove(md5Hash);
+                scheduleThumbRequestRetry(md5Hash);
+            }
         }
 
         /// <summary>
-        /// Asks the host for a preview clip of <paramref name="md5Hash"/> starting at <paramref name="previewTimeMs"/>.
-        /// No-op when the clip is already cached / mid-reassembly, a request is in flight, or this peer is the host.
+        /// Asks the peer for a preview clip of <paramref name="md5Hash"/> starting at <paramref name="previewTimeMs"/>.
+        /// No-op when the clip is already cached / mid-reassembly or a request is in flight.
         /// </summary>
         public void RequestPreviewClip(string md5Hash, int previewTimeMs)
         {
-            if (string.IsNullOrEmpty(md5Hash) || !session.IsSongSelectMirrored || !session.IsCoopSessionActive)
+            if (string.IsNullOrEmpty(md5Hash) || !session.IsCoopSessionActive)
                 return;
 
             string key = ClipKey(md5Hash);
-
-            if (clipCache.ContainsKey(key) || pendingClips.ContainsKey(key))
-                return;
-
-            if (!tryBeginTrackedRequest(inFlightClips, md5Hash))
-                return;
 
             // beatmap change: the previous map's transfer is now stale — purge its partial assembly
             // state and any queued/partial fragment frames of it, so they cannot collide with or
@@ -797,6 +835,7 @@ namespace osu.Game.Online.Steam
             if (!string.Equals(md5Hash, currentPreviewMd5, StringComparison.Ordinal))
             {
                 currentPreviewMd5 = md5Hash;
+                previewClipRequestDebouncer.Cancel();
 
                 foreach (string staleKey in pendingClips.Keys.ToList())
                 {
@@ -821,8 +860,53 @@ namespace osu.Game.Online.Steam
                 session.DiscardPartialFragmentReassemblies(CoopProtocol.MSG_BEATMAP_AUDIO_DATA);
             }
 
+            if (clipCache.ContainsKey(key) || pendingClips.ContainsKey(key) || inFlightClips.ContainsKey(md5Hash))
+                return;
+
+            if (session.IsSongSelectMirrored)
+            {
+                int requestGeneration = previewClipRequestDebouncer.Schedule(md5Hash);
+
+                session.ScheduleDelayed(() =>
+                {
+                    if (disposed || !session.IsCoopSessionActive
+                        || !string.Equals(md5Hash, currentPreviewMd5, StringComparison.Ordinal)
+                        || !previewClipRequestDebouncer.TryConsume(requestGeneration, md5Hash))
+                        return;
+
+                    requestPreviewClipNow(md5Hash, previewTimeMs);
+                }, PreviewClipRequestDebounceMs);
+
+                return;
+            }
+
+            previewClipRequestDebouncer.Cancel();
+            requestPreviewClipNow(md5Hash, previewTimeMs);
+        }
+
+        private void requestPreviewClipNow(string md5Hash, int previewTimeMs)
+        {
+            string key = ClipKey(md5Hash);
+
+            if (disposed || !session.IsCoopSessionActive
+                || !string.Equals(md5Hash, currentPreviewMd5, StringComparison.Ordinal)
+                || clipCache.ContainsKey(key)
+                || pendingClips.ContainsKey(key)
+                || inFlightClips.ContainsKey(md5Hash))
+                return;
+
+            if (!tryBeginTrackedRequest(inFlightClips, md5Hash, out long requestStartedAt))
+                return;
+
             session.ScheduleDelayed(() =>
             {
+                if (disposed || !session.IsCoopSessionActive
+                    || !string.Equals(md5Hash, currentPreviewMd5, StringComparison.Ordinal))
+                {
+                    inFlightClips.Remove(md5Hash);
+                    return;
+                }
+
                 if (!session.SendMessage(CoopProtocol.BeatmapAudioRequestPayload(md5Hash, previewTimeMs), SendType.NoNagle))
                 {
                     Logger.Log($"Peersu!: preview clip request for {md5Hash} could not be sent (relay not ready); will retry.", LoggingTarget.Network);
@@ -832,6 +916,7 @@ namespace osu.Game.Online.Steam
                 else
                 {
                     Logger.Log($"Peersu!: requested preview clip for {md5Hash} from the host (preview time {previewTimeMs} ms).", LoggingTarget.Network);
+                    scheduleClipResponseTimeout(md5Hash, previewTimeMs, requestStartedAt);
                 }
             }, 0);
         }
@@ -846,7 +931,7 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public void RequestPreviewStream(string md5Hash, int previewTimeMs)
         {
-            if (string.IsNullOrEmpty(md5Hash) || !session.IsSongSelectMirrored || !session.IsCoopSessionActive)
+            if (string.IsNullOrEmpty(md5Hash) || !session.IsCoopSessionActive)
                 return;
 
             // the full window is already buffered — no re-transfer needed (and re-requesting would
@@ -866,6 +951,17 @@ namespace osu.Game.Online.Steam
             }
 
             previewStreamer.RequestStream(md5Hash, previewTimeMs);
+        }
+
+        public void CancelPreviewStream(string md5Hash)
+        {
+            if (string.IsNullOrEmpty(md5Hash) || !string.Equals(md5Hash, currentPreviewMd5, StringComparison.Ordinal))
+                return;
+
+            currentPreviewMd5 = null;
+            previewStreamer.Cancel();
+            session.DiscardPendingFragmentSends(CoopProtocol.MSG_PREVIEW_SLICE_DATA);
+            session.DiscardPartialFragmentReassemblies(CoopProtocol.MSG_PREVIEW_SLICE_DATA);
         }
 
         /// <summary>
@@ -907,6 +1003,26 @@ namespace osu.Game.Online.Steam
             }, AssetRequestRetryDelayMs);
         }
 
+        private void scheduleClipResponseTimeout(string md5Hash, int previewTimeMs, long requestStartedAt)
+        {
+            session.ScheduleDelayed(() =>
+            {
+                if (!session.IsSongSelectMirrored || !session.IsCoopSessionActive
+                    || !string.Equals(md5Hash, currentPreviewMd5, StringComparison.Ordinal)
+                    || !IsPreviewClipRequestTimedOut(inFlightClips, md5Hash, requestStartedAt, Environment.TickCount64, PreviewClipResponseTimeoutMs))
+                    return;
+
+                inFlightClips.Remove(md5Hash);
+
+                string key = ClipKey(md5Hash);
+                if (clipCache.ContainsKey(key) || pendingClips.ContainsKey(key))
+                    return;
+
+                Logger.Log($"Peersu!: preview clip request for {md5Hash} timed out without a complete response; retrying.", LoggingTarget.Network);
+                scheduleClipRequestRetry(md5Hash, previewTimeMs);
+            }, PreviewClipResponseTimeoutMs);
+        }
+
         /// <summary>
         /// Schedules a bounded retry for a failed background-thumbnail request (send failure or
         /// host-reported build failure). Unlike clips, thumbnails are requested per visible card, so
@@ -940,16 +1056,21 @@ namespace osu.Game.Online.Steam
             }, AssetRequestRetryDelayMs);
         }
 
-        private bool tryBeginTrackedRequest(Dictionary<string, long> inFlight, string md5Hash)
+        private bool tryBeginTrackedRequest(Dictionary<string, long> inFlight, string md5Hash, out long requestStartedAt)
         {
-            long now = Environment.TickCount64;
+            requestStartedAt = Environment.TickCount64;
 
-            if (inFlight.TryGetValue(md5Hash, out long lastRequestTime) && now - lastRequestTime < RequestRetryIntervalMs)
+            if (inFlight.TryGetValue(md5Hash, out long lastRequestTime) && requestStartedAt - lastRequestTime < RequestRetryIntervalMs)
                 return false;
 
-            inFlight[md5Hash] = now;
+            inFlight[md5Hash] = requestStartedAt;
             return true;
         }
+
+        internal static bool IsPreviewClipRequestTimedOut(Dictionary<string, long> inFlight, string md5Hash, long requestStartedAt, long nowMs, long timeoutMs)
+            => inFlight.TryGetValue(md5Hash, out long activeRequestStartedAt)
+               && activeRequestStartedAt == requestStartedAt
+               && nowMs - activeRequestStartedAt >= timeoutMs;
 
         #endregion
 
@@ -1007,8 +1128,8 @@ namespace osu.Game.Online.Steam
                 // versioned key so the byte store can resolve it.
                 string trackKey = VersionedClipKey(md5Hash, clip.Revision);
 
-                if (!clipCache.ContainsKey(trackKey))
-                    clipCache.Set(trackKey, clip);
+                if (!versionedClipCache.ContainsKey(trackKey))
+                    versionedClipCache.Set(trackKey, clip);
 
                 return clipTrackStore.Get(trackKey);
             }
@@ -1041,6 +1162,8 @@ namespace osu.Game.Online.Steam
         /// <summary>Unsubscribes from the session message stream; cached assets are released with the game.</summary>
         public void Dispose()
         {
+            disposed = true;
+            previewClipRequestDebouncer.Cancel();
             session.MessageReceived -= onMessageReceived;
         }
 
@@ -1347,6 +1470,24 @@ namespace osu.Game.Online.Steam
 
                 int offset = skipId3v2(data);
 
+                // Scan forward for the first valid MPEG Layer III frame sync (some MP3s carry padding or
+                // junk bytes immediately after the ID3v2 header).
+                while (offset + 4 <= data.Length)
+                {
+                    if (data[offset] == 0xFF && (data[offset + 1] & 0xE0) == 0xE0)
+                    {
+                        int v = (data[offset + 1] >> 3) & 0x03;
+                        int l = (data[offset + 1] >> 1) & 0x03;
+                        int br = (data[offset + 2] >> 4) & 0x0F;
+                        int sr = (data[offset + 2] >> 2) & 0x03;
+
+                        if (v != 1 && l == 1 && br != 0 && br != 15 && sr != 3)
+                            break;
+                    }
+
+                    offset++;
+                }
+
                 while (offset + 4 <= data.Length)
                 {
                     if (data[offset] != 0xFF || (data[offset + 1] & 0xE0) != 0xE0)
@@ -1439,22 +1580,27 @@ namespace osu.Game.Online.Steam
         private class ClipByteStore : IResourceStore<byte[]>
         {
             private readonly LruDictionary<string, CachedClip> cache;
+            private readonly LruDictionary<string, CachedClip> versionedCache;
 
-            public ClipByteStore(LruDictionary<string, CachedClip> cache)
+            public ClipByteStore(LruDictionary<string, CachedClip> cache, LruDictionary<string, CachedClip> versionedCache)
             {
                 this.cache = cache;
+                this.versionedCache = versionedCache;
             }
 
+            private bool tryGetClip(string name, out CachedClip clip)
+                => versionedCache.TryGetValue(name, out clip) || cache.TryGetValue(name, out clip);
+
             public byte[] Get(string name)
-                => cache.TryGetValue(name, out CachedClip clip) && clip.Data.Length > 0 ? clip.Data : null;
+                => tryGetClip(name, out CachedClip clip) && clip.Data.Length > 0 ? clip.Data : null;
 
             public async Task<byte[]> GetAsync(string name, CancellationToken cancellationToken = default)
                 => await Task.Run(() => Get(name), cancellationToken).ConfigureAwait(false);
 
             public Stream GetStream(string name)
-                => cache.TryGetValue(name, out CachedClip clip) && clip.Data.Length > 0 ? new MemoryStream(clip.Data) : null;
+                => tryGetClip(name, out CachedClip clip) && clip.Data.Length > 0 ? new MemoryStream(clip.Data) : null;
 
-            public IEnumerable<string> GetAvailableResources() => cache.Keys.ToArray();
+            public IEnumerable<string> GetAvailableResources() => cache.Keys.Concat(versionedCache.Keys).ToArray();
 
             public void Dispose()
             {

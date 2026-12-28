@@ -82,7 +82,7 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public void RequestStream(string md5Hash, int previewTimeMs)
         {
-            if (string.IsNullOrEmpty(md5Hash) || !session.IsSongSelectMirrored || !session.IsCoopSessionActive)
+            if (string.IsNullOrEmpty(md5Hash) || !session.IsCoopSessionActive)
                 return;
 
             if (!stopped && string.Equals(md5Hash, currentMd5, StringComparison.Ordinal) && previewTimeMs == currentPreviewTimeMs)

@@ -39,7 +39,7 @@ namespace osu.Game.Online.Steam
         /// <summary>Lane 0 — urgent control frames; always drained before lane 1.</summary>
         public const int UrgentLane = 0;
 
-        /// <summary>Lane 1 — bulk asset-streaming frames (thumbnails / preview audio).</summary>
+        /// <summary>Lane 1 — large, replaceable content frames (assets / map manifests / carousel snapshots).</summary>
         public const int BulkLane = 1;
 
         /// <summary>
@@ -58,8 +58,8 @@ namespace osu.Game.Online.Steam
         public const long FirstRetryDelayMs = 25;
 
         /// <summary>
-        /// One fragment frame awaiting send-queue scheduling. <see cref="Packet"/> is the full
-        /// 18-byte-header + payload fragment produced by <see cref="CoopProtocol.TransportFragmentPayload"/>.
+        /// One reliable packet awaiting send-queue scheduling. Packets may be transport fragments or
+        /// ordinary protocol messages refused by Steam's send buffer.
         /// </summary>
         internal class Entry
         {
@@ -68,20 +68,16 @@ namespace osu.Game.Online.Steam
             public int Attempts;
             public long NextAttemptMs;
             public int Lane;
-
-            /// <summary>Original message type recorded in the fragment header (byte 13), or 0 when unknown.</summary>
-            public byte OriginalType => Packet != null && Packet.Length > 13 ? Packet[13] : (byte)0;
-
-            /// <summary>Transfer id from the fragment header (bytes 1-8), or 0 when the packet is too short.</summary>
-            public long TransferId => Packet != null && Packet.Length >= 9
-                ? BitConverter.ToInt64(Packet, 1)
-                : 0;
+            public byte OriginalType;
+            public long TransferId;
+            public byte CoalesceGroup;
+            public long CoalesceKey;
 
             /// <summary>
-            /// True for asset-streaming frames (thumbnail / preview audio), which form the bulk lane;
+            /// True for large, replaceable content frames, which form the bulk lane;
             /// every other original type is urgent control traffic.
             /// </summary>
-            public bool IsBulk => IsBulkFrame(Packet);
+            public bool IsBulk => IsBulkType(OriginalType);
         }
 
         private readonly List<Entry> urgentFrames = new List<Entry>();
@@ -112,7 +108,8 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
-        /// Queue one fragment frame. Bulk frames are subject to the hold/replace gate: when a bulk
+        /// Queue one reliable packet. Viewport packets can replace queued packets from older snapshots.
+        /// Bulk packets are subject to the hold/replace gate: when a bulk
         /// frame starts a transfer that is not already queued (a transfer id unseen for its original
         /// message type) and the queued bulk backlog exceeds <see cref="HoldThresholdBytes"/>, all
         /// queued frames of that original type are discarded first so only the newest transfer survives.
@@ -123,18 +120,36 @@ namespace osu.Game.Online.Steam
             if (frame == null)
                 return 0;
 
+            byte originalType = frame.Length > 13 ? frame[13] : (byte)0;
+            long transferId = frame.Length >= 9 ? BitConverter.ToInt64(frame, 1) : 0;
+            return Enqueue(frame, sendType, originalType, transferId);
+        }
+
+        public int Enqueue(byte[] packet, SendType sendType, byte originalType, long transferId, byte coalesceGroup = 0, long coalesceKey = 0)
+        {
+            if (packet == null)
+                return 0;
+
             lock (queueLock)
             {
                 var entry = new Entry
                 {
-                    Packet = frame,
+                    Packet = packet,
                     SendType = sendType,
                     Attempts = 1,
                     NextAttemptMs = Environment.TickCount64 + FirstRetryDelayMs,
-                    Lane = IsBulkFrame(frame) ? BulkLane : UrgentLane,
+                    OriginalType = originalType,
+                    TransferId = transferId,
+                    CoalesceGroup = coalesceGroup,
+                    CoalesceKey = coalesceKey,
+                    Lane = IsBulkType(originalType) ? BulkLane : UrgentLane,
                 };
 
                 int replaced = 0;
+
+                if (coalesceGroup != 0)
+                    replaced += urgentFrames.RemoveAll(e => e.CoalesceGroup == coalesceGroup && e.CoalesceKey != coalesceKey)
+                                + bulkFrames.RemoveAll(e => e.CoalesceGroup == coalesceGroup && e.CoalesceKey != coalesceKey);
 
                 if (entry.IsBulk && PendingReliableBytesUnlocked() > HoldThresholdBytes)
                 {
@@ -156,6 +171,14 @@ namespace osu.Game.Online.Steam
 
                 return replaced;
             }
+        }
+
+        /// <summary>Discard queued snapshots in a coalescing group that are older than the successfully sent snapshot.</summary>
+        public int DiscardOlderCoalesced(byte coalesceGroup, long coalesceKey)
+        {
+            lock (queueLock)
+                return urgentFrames.RemoveAll(e => e.CoalesceGroup == coalesceGroup && e.CoalesceKey != coalesceKey)
+                    + bulkFrames.RemoveAll(e => e.CoalesceGroup == coalesceGroup && e.CoalesceKey != coalesceKey);
         }
 
         /// <summary>
@@ -247,10 +270,13 @@ namespace osu.Game.Online.Steam
             }
         }
 
-        /// <summary>True when the fragment's original message type (header byte 13) is an asset-streaming type (0x14 / 0x16).</summary>
-        private static bool IsBulkFrame(byte[] frame)
-            => frame != null && frame.Length > 13
-            && (frame[13] == CoopProtocol.MSG_BEATMAP_THUMB_DATA || frame[13] == CoopProtocol.MSG_BEATMAP_AUDIO_DATA);
+        /// <summary>True when the original message is large content rather than time-sensitive control data.</summary>
+        private static bool IsBulkType(byte originalType)
+            => originalType == CoopProtocol.MSG_BEATMAP_THUMB_DATA
+               || originalType == CoopProtocol.MSG_BEATMAP_AUDIO_DATA
+               || originalType == CoopProtocol.MSG_INSTALLED_MANIFEST
+               || originalType == CoopProtocol.MSG_SONG_SELECT_VIEWPORT
+               || originalType == CoopProtocol.MSG_VIEWPORT_CHUNK;
 
         private static void TrimLane(List<Entry> lane)
         {

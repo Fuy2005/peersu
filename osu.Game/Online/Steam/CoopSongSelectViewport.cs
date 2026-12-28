@@ -10,17 +10,32 @@ using System.Text;
 
 namespace osu.Game.Online.Steam
 {
+    public enum CoopViewportItemType : byte
+    {
+        Difficulty,
+        BeatmapSet,
+    }
+
     /// <summary>
-    /// One beatmap-set card inside a song-select viewport snapshot (mirrors a <c>PanelBeatmapSet</c> in the
-    /// host's carousel). All fields are wire-safe (no Realm/API object references).
+    /// One display item inside a song-select viewport snapshot. All fields are wire-safe
+    /// (no Realm/API object references).
     /// </summary>
     public class CoopViewportCard
     {
         /// <summary>Index of the set within the host's filtered carousel list (ordering/identity aid).</summary>
         public int CardIndex { get; set; } = -1;
 
+        public CoopViewportItemType ItemType { get; set; }
+
+        /// <summary>Stable identity shared by every difficulty belonging to the same set.</summary>
+        public string BeatmapSetIdentity { get; set; } = string.Empty;
+
         /// <summary>Vertical offset (px) of the card within the host's carousel scroll content.</summary>
         public double ContentTop { get; set; }
+
+        public float DrawHeight { get; set; }
+
+        public bool IsExpanded { get; set; }
 
         /// <summary>Online beatmap set ID, -1 for local-only sets.</summary>
         public int BeatmapSetOnlineId { get; set; } = -1;
@@ -209,6 +224,18 @@ namespace osu.Game.Online.Steam
                     // Run 6 Part 3 addition (appended after RulesetId to keep the existing layout stable).
                     writer.Write(card.ModAdjustedStarRating);
                 }
+
+                // Run 8 additions are kept in a trailing extension block so older snapshots remain parseable.
+                writer.Write((byte)0xA1);
+                writer.Write(cards.Count);
+
+                foreach (var card in cards)
+                {
+                    writer.Write((byte)card.ItemType);
+                    writer.Write(card.BeatmapSetIdentity ?? string.Empty);
+                    writer.Write(card.DrawHeight);
+                    writer.Write(card.IsExpanded);
+                }
             }
 
             return stream.ToArray();
@@ -297,6 +324,33 @@ namespace osu.Game.Online.Steam
                     cards.Add(card);
                 }
 
+                if (stream.Position < stream.Length)
+                {
+                    if (reader.ReadByte() != 0xA1)
+                        return false;
+
+                    int extensionCount = reader.ReadInt32();
+
+                    if (extensionCount != cards.Count)
+                        return false;
+
+                    foreach (var card in cards)
+                    {
+                        byte itemType = reader.ReadByte();
+
+                        if (!Enum.IsDefined(typeof(CoopViewportItemType), itemType))
+                            return false;
+
+                        card.ItemType = (CoopViewportItemType)itemType;
+                        card.BeatmapSetIdentity = reader.ReadString();
+                        card.DrawHeight = reader.ReadSingle();
+                        card.IsExpanded = reader.ReadBoolean();
+
+                        if (float.IsNaN(card.DrawHeight) || float.IsInfinity(card.DrawHeight) || card.DrawHeight < 0)
+                            return false;
+                    }
+                }
+
                 viewport.Cards = cards;
                 return true;
             }
@@ -314,11 +368,11 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public const byte MSG_VIEWPORT_CHUNK = 0x1A;
 
-        /// <summary>Maximum payload bytes per <see cref="MSG_VIEWPORT_CHUNK"/> chunk.</summary>
-        public const int VIEWPORT_CHUNK_MAX_BYTES = 12 * 1024;
-
         /// <summary>Header size of a chunk envelope: message id (1) + sequence id (8) + chunk index (2) + chunk count (2).</summary>
         private const int VIEWPORT_CHUNK_HEADER_BYTES = 13;
+
+        /// <summary>Maximum data bytes per envelope while keeping the complete packet within the transport limit.</summary>
+        public const int VIEWPORT_CHUNK_MAX_BYTES = TRANSPORT_CHUNK_MAX_BYTES - VIEWPORT_CHUNK_HEADER_BYTES;
 
         /// <summary>Number of chunk envelopes needed to carry the given serialized viewport payload.</summary>
         public static int ViewportChunkCount(byte[] viewportPayload)

@@ -4,110 +4,199 @@
 #nullable disable
 
 using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using osu.Framework.Allocation;
+using osu.Framework.Bindables;
+using osu.Framework.Extensions;
 using osu.Framework.Graphics;
 using osu.Framework.Graphics.Containers;
+using osu.Framework.Graphics.Shapes;
+using osu.Framework.Audio;
 using osu.Framework.Graphics.Sprites;
+using osu.Framework.Graphics.Textures;
 using osu.Framework.Logging;
-using osuTK;
-using osuTK.Graphics;
+using osu.Game.Beatmaps;
 using osu.Game.Graphics.Sprites;
 using osu.Game.Graphics.UserInterface;
 using osu.Game.Graphics.UserInterfaceV2;
 using osu.Game.Online.Steam;
+using osu.Game.Rulesets;
+using osu.Game.Rulesets.Mods;
+using osu.Game.Utils;
+using osuTK;
+using osuTK.Graphics;
 
 namespace osu.Game.Overlays
 {
     /// <summary>
-    /// Recipient-side prompt for a free-mode map request (GOALS.md Part 2): when the peer asks this
-    /// player to join the map they just selected, a centred panel appears with the map's metadata
-    /// (title / artist / stars / length / mods) and Accept / Deny buttons. Accepting tells the session
-    /// (which then triggers the mod-sync + download for that round); denying simply declines.
+    /// Recipient-side prompt for a free-mode map request.
     /// </summary>
     public partial class CoopMapRequestOverlay : Container
     {
+        private const float panel_width = 360;
+        private const float header_height = 100;
+
         private readonly SteamP2PSession session;
 
-        private Container background;
+        [Resolved(canBeNull: true)]
+        private PeersuAssetRelay assetRelay { get; set; }
+
+        [Resolved]
+        private AudioManager audio { get; set; }
+
+        [Resolved]
+        private LargeTextureStore textures { get; set; }
+
+        [Resolved(canBeNull: true)]
+        private BeatmapManager beatmaps { get; set; }
+
+        [Resolved(canBeNull: true)]
+        private BeatmapDifficultyCache difficultyCache { get; set; }
+
+        [Resolved(canBeNull: true)]
+        private IBindable<RulesetInfo> ruleset { get; set; }
+
+        private Sprite headerBackground;
+        private FillFlowContainer modRows;
         private OsuSpriteText titleText;
         private OsuSpriteText artistText;
         private OsuSpriteText metaText;
-        private RoundedButton acceptButton;
-        private DangerousRoundedButton denyButton;
-
-        // Bugfix (overlay never appeared): Drawable.IsPresent is alpha-based, and UpdateSubTree() skips both
-        // Scheduler tasks AND Update() while a drawable is invisible (Alpha <= ~0.0001). This component starts
-        // at Alpha = 0, so the original Schedule(ShowRequest)-style show path could never run. Transforms still
-        // process while invisible and session events fire on the update thread, so Show/Hide are invoked
-        // directly from the event handlers below (no latching, no Update() override).
+        private string displayedMd5 = string.Empty;
+        private CoopMapRequestInfo currentRequest;
+        private RemoteCoopWorkingBeatmap requestBackgroundBeatmap;
+        private CancellationTokenSource starDifficultyCancellationSource;
 
         public CoopMapRequestOverlay(SteamP2PSession session)
         {
             this.session = session ?? throw new ArgumentNullException(nameof(session));
 
-            Anchor = Anchor.Centre;
-            Origin = Anchor.Centre;
+            Anchor = Anchor.TopRight;
+            Origin = Anchor.TopRight;
+            Width = panel_width;
+            AutoSizeAxes = Axes.Y;
+            X = Width;
             Alpha = 0;
         }
 
         [BackgroundDependencyLoader]
         private void load()
         {
-            Child = background = new Container
+            CornerRadius = 8;
+            Masking = true;
+
+            InternalChildren = new Drawable[]
             {
-                AutoSizeAxes = Axes.Both,
-                CornerRadius = 12,
-                Masking = true,
-                Colour = new Color4(20, 20, 30, 245),
-                Child = new FillFlowContainer
+                new Box
                 {
-                    AutoSizeAxes = Axes.Both,
+                    RelativeSizeAxes = Axes.Both,
+                    Colour = new Color4(48, 48, 54, 248),
+                },
+                new FillFlowContainer
+                {
+                    RelativeSizeAxes = Axes.X,
+                    AutoSizeAxes = Axes.Y,
                     Direction = FillDirection.Vertical,
-                    Spacing = new Vector2(0, 6),
-                    Padding = new MarginPadding(20),
                     Children = new Drawable[]
                     {
-                        new OsuSpriteText
+                        new Container
                         {
-                            Text = "Map Request",
-                            Font = new FontUsage("trebuchetms", 12, "Bold"),
-                            Colour = Color4.Gray,
-                        },
-                        titleText = new OsuSpriteText
-                        {
-                            Font = new FontUsage("trebuchetms", 20, "Bold"),
-                            Colour = Color4.White,
-                            MaxWidth = 420,
-                        },
-                        artistText = new OsuSpriteText
-                        {
-                            Font = new FontUsage("trebuchetms", 14),
-                            Colour = Color4.LightGray,
-                            MaxWidth = 420,
-                        },
-                        metaText = new OsuSpriteText
-                        {
-                            Font = new FontUsage("trebuchetms", 13),
-                            Colour = new Color4(0.85f, 0.85f, 0.85f, 1f),
-                            MaxWidth = 420,
+                            RelativeSizeAxes = Axes.X,
+                            Height = header_height,
+                            Children = new Drawable[]
+                            {
+                                headerBackground = new Sprite
+                                {
+                                    RelativeSizeAxes = Axes.Both,
+                                    FillMode = FillMode.Fill,
+                                    Colour = new Color4(0.45f, 0.45f, 0.45f, 1),
+                                },
+                                new OsuSpriteText
+                                {
+                                    Text = "Map request",
+                                    Font = new FontUsage("trebuchetms", 11, "Bold"),
+                                    Colour = new Color4(0.85f, 0.85f, 0.85f, 1),
+                                    Margin = new MarginPadding(10),
+                                },
+                                new FillFlowContainer
+                                {
+                                    Anchor = Anchor.BottomLeft,
+                                    Origin = Anchor.BottomLeft,
+                                    RelativeSizeAxes = Axes.X,
+                                    AutoSizeAxes = Axes.Y,
+                                    Direction = FillDirection.Vertical,
+                                    Spacing = new Vector2(0, 2),
+                                    Padding = new MarginPadding { Horizontal = 10, Bottom = 16 },
+                                    Children = new Drawable[]
+                                    {
+                                        titleText = new OsuSpriteText
+                                        {
+                                            Font = new FontUsage("trebuchetms", 19.8f, "Bold"),
+                                            Colour = Color4.White,
+                                            ShadowColour = Color4.Black,
+                                            ShadowOffset = new Vector2(0, 0.08f),
+                                            MaxWidth = panel_width - 20,
+                                        },
+                                        artistText = new OsuSpriteText
+                                        {
+                                            Font = new FontUsage("trebuchetms", 13.2f),
+                                            Colour = new Color4(0.9f, 0.9f, 0.9f, 1),
+                                            ShadowColour = Color4.Black,
+                                            ShadowOffset = new Vector2(0, 0.08f),
+                                            MaxWidth = panel_width - 20,
+                                        },
+                                    },
+                                },
+                            },
                         },
                         new FillFlowContainer
                         {
-                            Direction = FillDirection.Horizontal,
-                            Spacing = new Vector2(10, 0),
-                            Margin = new MarginPadding { Top = 10 },
+                            RelativeSizeAxes = Axes.X,
+                            AutoSizeAxes = Axes.Y,
+                            Direction = FillDirection.Vertical,
+                            Spacing = new Vector2(0, 6),
+                            Padding = new MarginPadding(10),
                             Children = new Drawable[]
                             {
-                                acceptButton = new RoundedButton
+                                metaText = new OsuSpriteText
                                 {
-                                    Text = "Accept",
-                                    // Button actions fire from input on the update thread — invoke directly (no Schedule).
-                                    Action = onAccept,
+                                    Font = new FontUsage("trebuchetms", 12),
+                                    Colour = new Color4(0.9f, 0.9f, 0.9f, 1),
+                                    MaxWidth = panel_width - 20,
                                 },
-                                denyButton = new DangerousRoundedButton
+                                modRows = new FillFlowContainer
                                 {
-                                    Text = "Deny",
-                                    Action = onDeny,
+                                    RelativeSizeAxes = Axes.X,
+                                    AutoSizeAxes = Axes.Y,
+                                    Direction = FillDirection.Vertical,
+                                    Spacing = new Vector2(0, 3),
+                                },
+                                new FillFlowContainer
+                                {
+                                    RelativeSizeAxes = Axes.X,
+                                    AutoSizeAxes = Axes.Y,
+                                    Direction = FillDirection.Horizontal,
+                                    Spacing = new Vector2(8, 0),
+                                    Margin = new MarginPadding { Top = 2 },
+                                    Children = new Drawable[]
+                                    {
+                                        new RoundedButton
+                                        {
+                                            Text = "Accept",
+                                            Width = 100,
+                                            Height = 34,
+                                            Action = onAccept,
+                                        },
+                                        new DangerousRoundedButton
+                                        {
+                                            Text = "Deny",
+                                            Width = 100,
+                                            Height = 34,
+                                            Action = onDeny,
+                                        },
+                                    },
                                 },
                             },
                         },
@@ -118,19 +207,27 @@ namespace osu.Game.Overlays
             session.MapRequestReceived += onMapRequestReceived;
             session.MapRequestCancelled += onMapRequestCancelled;
             session.MapRequestDismissed += onMapRequestDismissed;
+
+            if (assetRelay != null)
+                assetRelay.ThumbnailReceived += onThumbnailReceived;
         }
 
         protected override void Dispose(bool isDisposing)
         {
             base.Dispose(isDisposing);
 
+            starDifficultyCancellationSource?.Cancel();
+            starDifficultyCancellationSource?.Dispose();
+            starDifficultyCancellationSource = null;
+
             session.MapRequestReceived -= onMapRequestReceived;
             session.MapRequestCancelled -= onMapRequestCancelled;
             session.MapRequestDismissed -= onMapRequestDismissed;
+
+            if (assetRelay != null)
+                assetRelay.ThumbnailReceived -= onThumbnailReceived;
         }
 
-        // Diagnostic logs stay Verbose: OsuGame.forwardGeneralLogToNotifications posts every Important-level
-        // entry as an on-screen error notification, which would double up over this overlay.
         private void onMapRequestReceived(CoopMapRequestInfo info)
         {
             Logger.Log($"Peersu!: overlay event MapRequestReceived fired for '{info?.Title ?? "(null)"}' — showing prompt.", level: LogLevel.Verbose);
@@ -143,8 +240,6 @@ namespace osu.Game.Overlays
             HideOverlay();
         }
 
-        // Bugfix (free-mode load deadlock): an unanswered prompt self-dismisses after the session's
-        // incoming timeout — close the overlay so the player isn't left staring at a dead prompt.
         private void onMapRequestDismissed()
         {
             Logger.Log("Peersu!: overlay event MapRequestDismissed fired — hiding prompt.", level: LogLevel.Verbose);
@@ -153,36 +248,76 @@ namespace osu.Game.Overlays
 
         private void ShowRequest(CoopMapRequestInfo info)
         {
+            if (info == null)
+                return;
+
+            currentRequest = info;
             titleText.Text = string.IsNullOrEmpty(info.Title) ? "(unknown title)" : info.Title;
-            artistText.Text = info.Artist;
+            artistText.Text = info.Artist ?? string.Empty;
 
-            var meta = string.Empty;
+            updateMetaText(info, info.StarRating);
+            requestModAdjustedStarRating(info);
 
-            if (!string.IsNullOrEmpty(info.DifficultyName))
-                meta += info.DifficultyName;
+            modRows.Clear();
 
-            if (info.StarRating > 0)
-                meta += string.IsNullOrEmpty(meta) ? $"★ {info.StarRating:0.00}" : $"  •  ★ {info.StarRating:0.00}";
-
-            if (info.DurationMs > 0)
+            if (info.ModTypes != null)
             {
-                var ts = TimeSpan.FromMilliseconds(info.DurationMs);
-                meta += string.IsNullOrEmpty(meta)
-                    ? $"{ts.Minutes}:{ts.Seconds:00}"
-                    : $"  •  {ts.Minutes}:{ts.Seconds:00}";
+                for (int i = 0; i < info.ModTypes.Count; i += 3)
+                {
+                    modRows.Add(new OsuSpriteText
+                    {
+                        Text = string.Join(" + ", info.ModTypes.Skip(i).Take(3)),
+                        Font = new FontUsage("trebuchetms", 12, "Bold"),
+                        Colour = Color4.White,
+                    });
+                }
             }
 
-            if (info.ModTypes != null && info.ModTypes.Count > 0)
-            {
-                var modNames = string.Join(" + ", info.ModTypes);
-                meta += string.IsNullOrEmpty(meta) ? modNames : $"  •  {modNames}";
-            }
+            displayedMd5 = info.BeatmapMD5Hash ?? string.Empty;
+            updateHeaderBackground();
 
-            metaText.Text = meta;
-
-            this.FadeIn(200, Easing.Out);
+            this.MoveToX(Width, 0)
+                .FadeIn(200, Easing.Out)
+                .MoveToX(0, 350, Easing.Out);
 
             Logger.Log($"Peersu!: recipient prompt is now SHOWING ('{info.Title}' — FadeIn started).", level: LogLevel.Verbose);
+        }
+
+        private void onThumbnailReceived(string md5Hash)
+        {
+            if (md5Hash == displayedMd5)
+                updateHeaderBackground();
+        }
+
+        private void updateHeaderBackground()
+        {
+            if (requestBackgroundBeatmap == null || requestBackgroundBeatmap.Md5Hash != displayedMd5)
+                requestBackgroundBeatmap = new RemoteCoopWorkingBeatmap(createBackgroundBeatmapInfo(), audio, textures, assetRelay);
+
+            headerBackground.Texture = requestBackgroundBeatmap.GetBackground();
+        }
+
+        private BeatmapInfo createBackgroundBeatmapInfo()
+        {
+            var info = currentRequest;
+
+            return new BeatmapInfo
+            {
+                MD5Hash = displayedMd5,
+                OnlineID = info?.BeatmapId ?? -1,
+                DifficultyName = info?.DifficultyName ?? string.Empty,
+                StarRating = info?.StarRating ?? 0,
+                BeatmapSet = new BeatmapSetInfo
+                {
+                    OnlineID = info?.SetOrderId ?? -1,
+                },
+                Metadata = new BeatmapMetadata
+                {
+                    Title = info?.Title ?? string.Empty,
+                    Artist = info?.Artist ?? string.Empty,
+                    PreviewTime = Math.Max(0, info?.PreviewTimeMs ?? 0),
+                },
+            };
         }
 
         private void onAccept()
@@ -199,9 +334,109 @@ namespace osu.Game.Overlays
             HideOverlay();
         }
 
+        private void updateMetaText(CoopMapRequestInfo info, double starRating)
+        {
+            var meta = string.IsNullOrEmpty(info.DifficultyName) ? string.Empty : info.DifficultyName;
+
+            if (starRating > 0)
+                meta += string.IsNullOrEmpty(meta) ? $"★ {starRating:0.00}" : $"  •  ★ {starRating:0.00}";
+
+            if (info.DurationMs > 0)
+            {
+                var ts = TimeSpan.FromMilliseconds(info.DurationMs);
+                meta += string.IsNullOrEmpty(meta)
+                    ? $"{(int)ts.TotalMinutes}:{ts.Seconds:00}"
+                    : $"  •  {(int)ts.TotalMinutes}:{ts.Seconds:00}";
+            }
+
+            metaText.Text = meta;
+        }
+
+        private void requestModAdjustedStarRating(CoopMapRequestInfo info)
+        {
+            starDifficultyCancellationSource?.Cancel();
+            starDifficultyCancellationSource?.Dispose();
+            starDifficultyCancellationSource = null;
+
+            if (beatmaps == null || difficultyCache == null || ruleset?.Value == null)
+                return;
+
+            BeatmapInfo localBeatmap = null;
+
+            if (!string.IsNullOrEmpty(info.BeatmapMD5Hash))
+                localBeatmap = beatmaps.QueryBeatmap(b => b.MD5Hash == info.BeatmapMD5Hash);
+
+            if (localBeatmap == null && info.BeatmapId > 0)
+                localBeatmap = beatmaps.QueryBeatmap(b => b.OnlineID == info.BeatmapId);
+
+            if (localBeatmap == null)
+                return;
+
+            var rulesetInstance = ruleset.Value.CreateInstance();
+
+            if (rulesetInstance == null)
+                return;
+
+            var mods = new List<Mod>();
+
+            foreach (var acronym in info.ModTypes ?? new List<string>())
+            {
+                var mod = rulesetInstance.CreateModFromAcronym(acronym);
+
+                if (mod == null)
+                    continue;
+
+                var candidate = mods.Append(mod).ToArray();
+
+                if (!ModUtils.CheckCompatibleSet(candidate, out var incompatible))
+                    candidate = candidate.Except(incompatible).ToArray();
+
+                mods = candidate.ToList();
+            }
+
+            if (info.DaActive)
+            {
+                var da = mods.OfType<ModDifficultyAdjust>().FirstOrDefault();
+
+                if (da != null)
+                {
+                    da.ExtendedLimits.Value = info.DaExtendedLimits;
+
+                    if (info.DaCircleSize != null && da.CircleSize != null)
+                        da.CircleSize.Value = info.DaCircleSize.Value;
+
+                    if (info.DaOverallDifficulty != null)
+                        da.OverallDifficulty.Value = info.DaOverallDifficulty.Value;
+
+                    if (info.DaDrainRate != null)
+                        da.DrainRate.Value = info.DaDrainRate.Value;
+                }
+            }
+
+            var cts = new CancellationTokenSource();
+            starDifficultyCancellationSource = cts;
+
+            difficultyCache.GetDifficultyAsync(localBeatmap, ruleset.Value, mods, cts.Token)
+                           .ContinueWith(task =>
+                           {
+                               Schedule(() =>
+                               {
+                                   if (cts.IsCancellationRequested || currentRequest != info || !task.IsCompletedSuccessfully)
+                                       return;
+
+                                   var result = task.GetResultSafely();
+
+                                   if (result != null && result.Value.Stars >= 0)
+                                       updateMetaText(info, result.Value.Stars);
+                               });
+                           }, TaskScheduler.Default);
+        }
+
         private void HideOverlay()
         {
-            this.FadeOut(200, Easing.Out);
+            starDifficultyCancellationSource?.Cancel();
+            this.MoveToX(Width, 350, Easing.Out)
+                .FadeOut(200, Easing.Out);
             Logger.Log("Peersu!: recipient prompt hidden (FadeOut started).", level: LogLevel.Verbose);
         }
     }

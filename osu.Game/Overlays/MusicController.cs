@@ -120,8 +120,47 @@ namespace osu.Game.Overlays
             if (current == null)
                 return;
 
+            temporaryTrack = null;
             changeTrack();
             TrackChanged?.Invoke(current, TrackChangeDirection.None);
+        }
+
+        /// <summary>
+        /// Plays an audio preview without changing the globally selected beatmap.
+        /// </summary>
+        public void PlayTemporaryTrack(WorkingBeatmap workingBeatmap)
+        {
+            if (workingBeatmap == null)
+                return;
+
+            temporaryTrack = workingBeatmap;
+            changeTrack(workingBeatmap.LoadTrack());
+            ResetTrackAdjustments();
+            TrackChanged?.Invoke(workingBeatmap, TrackChangeDirection.None);
+        }
+
+        /// <summary>
+        /// Reloads the current temporary preview after its streamed audio buffer changes.
+        /// </summary>
+        public void ReloadTemporaryTrack(WorkingBeatmap workingBeatmap)
+        {
+            if (temporaryTrack != workingBeatmap)
+                return;
+
+            changeTrack(workingBeatmap.LoadTrack());
+            ResetTrackAdjustments();
+        }
+
+        public bool IsTemporaryTrack(WorkingBeatmap workingBeatmap) => temporaryTrack == workingBeatmap;
+
+        public bool RestoreTemporaryTrack(WorkingBeatmap workingBeatmap)
+        {
+            if (temporaryTrack != workingBeatmap)
+                return false;
+
+            ReloadCurrentTrack();
+            Play(restart: true, requestedByUser: false);
+            return true;
         }
 
         /// <summary>
@@ -473,6 +512,7 @@ namespace osu.Game.Overlays
         }
 
         private WorkingBeatmap? current;
+        private WorkingBeatmap? temporaryTrack;
 
         private TrackChangeDirection? queuedDirection;
 
@@ -489,6 +529,9 @@ namespace osu.Game.Overlays
             // (changeBeatmap must be called before consumers receive the bindable changed event, which is not the case when the local beatmap bindable is updated directly).
             if (newWorking == current)
                 return;
+
+            bool wasPlayingTemporaryTrack = temporaryTrack != null;
+            temporaryTrack = null;
 
             var lastWorking = current;
 
@@ -517,7 +560,7 @@ namespace osu.Game.Overlays
 
             current = newWorking;
 
-            if (lastWorking == null || !lastWorking.TryTransferTrack(current))
+            if (wasPlayingTemporaryTrack || lastWorking == null || !lastWorking.TryTransferTrack(current))
                 changeTrack();
 
             TrackChanged?.Invoke(current, direction);
@@ -533,13 +576,17 @@ namespace osu.Game.Overlays
         }
 
         private void changeTrack()
+            => changeTrack(current!.LoadTrack());
+
+        private void changeTrack(Track track)
         {
             Debug.Assert(ThreadSafety.IsUpdateThread);
 
             const double track_fade_in_time = 220;
             const double track_fade_out_time = 150;
 
-            var queuedTrack = getQueuedTrack();
+            var queuedTrack = new DrawableTrack(track);
+            queuedTrack.Completed += onTrackCompleted;
             var lastTrack = CurrentTrack;
 
             lastTrack.Completed -= onTrackCompleted;
@@ -550,15 +597,6 @@ namespace osu.Game.Overlays
             queuedTrack.Volume.Value = 0;
             AddInternal(queuedTrack);
             queuedTrack.Delay(DELAY_BEFORE_FADE).VolumeTo(1, track_fade_in_time);
-        }
-
-        private DrawableTrack getQueuedTrack()
-        {
-            // Important to keep this in its own method to avoid inadvertently capturing unnecessary variables in the callback.
-            // Can lead to leaks.
-            var queuedTrack = new DrawableTrack(current!.LoadTrack());
-            queuedTrack.Completed += onTrackCompleted;
-            return queuedTrack;
         }
 
         private void onTrackCompleted()

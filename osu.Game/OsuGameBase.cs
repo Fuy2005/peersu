@@ -815,7 +815,11 @@ namespace osu.Game
                         return;
 
                     if (peersuSession.IsSongSelectDriver)
+                    {
                         schedulePeersuDaPush();
+                        PeersuAdjustedStarRatingUpdated?.Invoke();
+                        onPeersuLocalSelectionChanged();
+                    }
                     else
                         revert();
                 }
@@ -1055,7 +1059,7 @@ namespace osu.Game
         }
 
         private static string getPeersuModsSignature(IReadOnlyList<Mod> mods)
-            => string.Join(",", mods.Select(m => m.Acronym).OrderBy(a => a, StringComparer.Ordinal));
+            => string.Join(",", mods.Select(m => new APIMod(m).ToString()).OrderBy(signature => signature, StringComparer.Ordinal));
 
         private void requestPeersuAdjustedStarRating(BeatmapInfo beatmap, IReadOnlyList<Mod> mods, string key)
         {
@@ -1266,15 +1270,81 @@ namespace osu.Game
             if (target != null)
             {
                 setPeersuGlobalBeatmap(BeatmapManager.GetWorkingBeatmap(target));
-                Logger.Log($"Peersu!: accepted map request — playing locally owned \"{target.Metadata?.Title}\" ({target.MD5Hash}).");
+                Logger.Log($"Peersu!: accepted map request — playing locally owned \"{target.Metadata?.Title}\" ({target.MD5Hash}).", level: LogLevel.Verbose);
                 return;
             }
 
             // not owned: install a remote preview so the start path downloads the real .osz on demand
             // (same acquisition policy as the Mirrored flow — no download before start).
             var preview = new RemoteCoopWorkingBeatmap(createPeersuFreeModePreviewBeatmapInfo(info), Audio, dependencies.Get<LargeTextureStore>(), peersuAssetRelay);
+            string cacheKey = info.SetOrderId > 0 ? $"online:{info.SetOrderId}" : $"local:{info.BeatmapMD5Hash}";
+            peersuRemotePreviewBeatmaps[cacheKey] = preview;
             setPeersuGlobalBeatmap(preview);
-            Logger.Log($"Peersu!: accepted map request — \"{info.Title}\" isn't owned locally; installed a remote preview, the .osz will download on start.");
+            requestPeersuPreviewStream(info.BeatmapMD5Hash, Math.Max(0, info.PreviewTimeMs));
+            Logger.Log($"Peersu!: accepted map request — \"{info.Title}\" isn't owned locally; installed a remote preview, the .osz will download on start.", level: LogLevel.Verbose);
+        }
+
+        private WorkingBeatmap peersuMapRequestAudioBeatmap;
+        private RemoteCoopWorkingBeatmap peersuMapRequestAudioPreview;
+
+        /// <summary>
+        /// Plays the requested map's preview audio without changing the receiver's selected beatmap.
+        /// </summary>
+        public void startPeersuMapRequestPreviewAudio(CoopMapRequestInfo info)
+        {
+            if (info == null)
+                return;
+
+            BeatmapInfo target = null;
+
+            if (!string.IsNullOrEmpty(info.BeatmapMD5Hash))
+                target = BeatmapManager.QueryBeatmap(b => b.MD5Hash == info.BeatmapMD5Hash);
+
+            if (target == null && info.BeatmapId > 0)
+                target = BeatmapManager.QueryBeatmap(b => b.OnlineID == info.BeatmapId);
+
+            if (target != null)
+                peersuMapRequestAudioBeatmap = BeatmapManager.GetWorkingBeatmap(target);
+            else
+            {
+                peersuMapRequestAudioPreview = new RemoteCoopWorkingBeatmap(
+                    createPeersuFreeModePreviewBeatmapInfo(info),
+                    Audio,
+                    dependencies.Get<LargeTextureStore>(),
+                    peersuAssetRelay);
+                peersuMapRequestAudioBeatmap = peersuMapRequestAudioPreview;
+            }
+
+            MusicController.PlayTemporaryTrack(peersuMapRequestAudioBeatmap);
+
+            if (peersuMapRequestAudioPreview != null)
+            {
+                if (peersuAssetRelay?.HasCachedClip(info.BeatmapMD5Hash) == true)
+                    applyPeersuPreviewRestartPoint(peersuMapRequestAudioPreview, peersuAssetRelay.GetCachedClipResumeOffset(info.BeatmapMD5Hash));
+
+                requestPeersuPreviewStream(info.BeatmapMD5Hash, Math.Max(0, info.PreviewTimeMs));
+            }
+            else if (peersuMapRequestAudioBeatmap.TrackLoaded)
+            {
+                peersuMapRequestAudioBeatmap.PrepareTrackForPreview(looping: true);
+            }
+
+            MusicController.Play(restart: true, requestedByUser: false);
+        }
+
+        public void stopPeersuMapRequestPreviewAudio(bool restoreTrack, bool cancelStream)
+        {
+            var audioBeatmap = peersuMapRequestAudioBeatmap;
+            var remotePreview = peersuMapRequestAudioPreview;
+
+            peersuMapRequestAudioBeatmap = null;
+            peersuMapRequestAudioPreview = null;
+
+            if (cancelStream && remotePreview != null)
+                peersuAssetRelay?.CancelPreviewStream(remotePreview.Md5Hash);
+
+            if (restoreTrack && audioBeatmap != null)
+                MusicController.RestoreTemporaryTrack(audioBeatmap);
         }
 
         /// <summary>
@@ -1331,6 +1401,7 @@ namespace osu.Game
                 {
                     Title = info.Title ?? string.Empty,
                     Artist = info.Artist ?? string.Empty,
+                    PreviewTime = Math.Max(0, info.PreviewTimeMs),
                 },
                 // stable per-set audio identity, matching the online-preview convention.
                 OnlineMD5Hash = info.SetOrderId > 0 ? $"peersu-online-{info.SetOrderId}" : info.BeatmapMD5Hash ?? string.Empty,
@@ -1468,21 +1539,27 @@ namespace osu.Game
             // previous difficulty's clip. When the new difficulty's clip is already cached, swap the
             // audio source now; otherwise the request below swaps it in when the clip arrives (no
             // ClipReceived event fires for cached clips).
-            if (md5Changed && peersuAssetRelay?.HasCachedClip(state.BeatmapMD5Hash) == true)
+            bool needsCachedTrackSwap = (md5Changed || MusicController.CurrentTrack.IsDummyDevice)
+                                        && peersuAssetRelay?.HasCachedClip(state.BeatmapMD5Hash) == true;
+
+            if (needsCachedTrackSwap)
             {
                 // keep the preview offset in sync with the host's clip cut point.
                 preview.Metadata.PreviewTime = state.PreviewTime;
+                setPeersuGlobalBeatmap(preview);
                 MusicController.ReloadCurrentTrack();
                 applyPeersuPreviewRestartPoint(preview, peersuAssetRelay.GetCachedClipResumeOffset(state.BeatmapMD5Hash));
                 MusicController.Play(restart: true, requestedByUser: false);
 
                 Logger.Log($"Peersu!: preview clip for {state.BeatmapMD5Hash} already cached — hot-swapped without re-transferring.");
             }
-
-            setPeersuGlobalBeatmap(preview);
+            else
+            {
+                setPeersuGlobalBeatmap(preview);
+            }
 
             // ask the host for the preview clip immediately (no-op when already cached/in-flight).
-            requestPeersuPreviewClip(state.BeatmapMD5Hash, state.PreviewTime);
+            requestPeersuPreviewStream(state.BeatmapMD5Hash, state.PreviewTime);
         }
 
         /// <summary>
@@ -1506,15 +1583,9 @@ namespace osu.Game
         }
 
         /// <summary>
-        /// Peersu!: request the host's preview stream for a selected map. The request fires immediately
-        /// when a selection is applied so audio starts as soon as the relay allows: slice 0 arrives first
-        /// (instant playback), and subsequent slices stream in the background until the full track window
-        /// is buffered. The relay side is safe to call repeatedly:
-        /// <see cref="PeersuAssetRelay.RequestPreviewStream"/> is a no-op for the map/window already
-        /// streaming or fully buffered, and a request for a different map cancels the previous stream,
-        /// so rapid scrolling can't stack transfers.
+        /// Peersu!: stream the preview window for the selected map in bounded, frame-aligned slices.
         /// </summary>
-        private void requestPeersuPreviewClip(string md5Hash, int previewTimeMs)
+        private void requestPeersuPreviewStream(string md5Hash, int previewTimeMs)
         {
             if (string.IsNullOrEmpty(md5Hash))
                 return;
@@ -1529,6 +1600,21 @@ namespace osu.Game
         /// </summary>
         private void onPeersuPreviewClipReceived(string md5Hash, int resumeOffsetMs)
         {
+            var requestPreview = peersuMapRequestAudioPreview;
+
+            if (requestPreview != null
+                && requestPreview.Md5Hash == md5Hash
+                && MusicController.IsTemporaryTrack(requestPreview))
+            {
+                requestPreview.Metadata.PreviewTime = resumeOffsetMs;
+                MusicController.ReloadTemporaryTrack(requestPreview);
+                applyPeersuPreviewRestartPoint(requestPreview, resumeOffsetMs);
+                MusicController.Play(restart: true, requestedByUser: false);
+
+                Logger.Log($"Peersu!: hot-swapped map-request preview audio for {md5Hash}; restarting from {resumeOffsetMs} ms.");
+                return;
+            }
+
             var preview = peersuRemotePreviewBeatmaps.Values.FirstOrDefault(p => p.Md5Hash == md5Hash);
 
             if (preview == null || Beatmap.Value != preview)
@@ -1560,18 +1646,36 @@ namespace osu.Game
         /// </summary>
         private void onPeersuPreviewClipExtended(string md5Hash)
         {
+            var requestPreview = peersuMapRequestAudioPreview;
+
+            if (requestPreview != null
+                && requestPreview.Md5Hash == md5Hash
+                && MusicController.IsTemporaryTrack(requestPreview))
+            {
+                extendPeersuPreviewTrack(requestPreview, true, md5Hash);
+                return;
+            }
+
             var preview = peersuRemotePreviewBeatmaps.Values.FirstOrDefault(p => p.Md5Hash == md5Hash);
 
             if (preview == null || Beatmap.Value != preview)
                 return;
 
+            extendPeersuPreviewTrack(preview, false, md5Hash);
+        }
+
+        private void extendPeersuPreviewTrack(RemoteCoopWorkingBeatmap preview, bool temporary, string md5Hash)
+        {
             // carry the position across the swap: the extended clip's timeline is identical up to the
             // old buffer end, so the same position is valid on the new track.
             double currentTime = preview.TrackLoaded ? preview.Track.CurrentTime : 0;
             bool wasPlaying = MusicController.IsPlaying;
 
             // reload resolves the clip's latest revision (fresh track over the extended buffer)…
-            MusicController.ReloadCurrentTrack();
+            if (temporary)
+                MusicController.ReloadTemporaryTrack(preview);
+            else
+                MusicController.ReloadCurrentTrack();
 
             if (!preview.TrackLoaded)
                 return;

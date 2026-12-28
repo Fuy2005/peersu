@@ -40,6 +40,8 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public string BeatmapMD5Hash { get; set; } = string.Empty;
 
+        public int PreviewTimeMs { get; set; }
+
         /// <summary>
         /// The requester's Difficulty Adjust parameters (GOALS.md Part 4), so the recipient can adopt the
         /// exact same CS / OD / HP / ExtendedLimits on accept. ApproachRate is intentionally not carried —
@@ -117,6 +119,7 @@ namespace osu.Game.Online.Steam
             // carry no online ids). Appended after the DA block so every legacy payload layout keeps
             // parsing — see the matching optional read below.
             w.Write(info.BeatmapMD5Hash ?? string.Empty);
+            w.Write(info.PreviewTimeMs);
 
             w.Flush();
             return ms.ToArray();
@@ -177,6 +180,15 @@ namespace osu.Game.Online.Steam
                 catch (EndOfStreamException)
                 {
                     // legacy payload without the md5 field.
+                }
+
+                try
+                {
+                    parsed.PreviewTimeMs = r.ReadInt32();
+                }
+                catch (EndOfStreamException)
+                {
+                    // Legacy payload without the preview offset.
                 }
 
                 info = parsed;

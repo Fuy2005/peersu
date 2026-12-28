@@ -7,12 +7,14 @@ using System.Diagnostics;
 using System.Linq;
 using System.Threading.Tasks;
 using osu.Framework.Allocation;
+using osu.Framework.Audio;
 using osu.Framework.Bindables;
 using osu.Framework.Extensions.LocalisationExtensions;
 using osu.Framework.Graphics;
 using osu.Framework.Graphics.Containers;
 using osu.Framework.Graphics.Shapes;
 using osu.Framework.Graphics.Sprites;
+using osu.Framework.Graphics.Textures;
 using osu.Framework.Graphics.UserInterface;
 using osu.Framework.Localisation;
 using osu.Framework.Threading;
@@ -27,6 +29,7 @@ using osu.Game.Graphics.UserInterface;
 using osu.Game.Localisation;
 using osu.Game.Online.API;
 using osu.Game.Overlays;
+using osu.Game.Online.Steam;
 using osu.Game.Rulesets;
 using osuTK;
 using osuTK.Graphics;
@@ -59,6 +62,18 @@ namespace osu.Game.Screens.Select
 
         [Resolved]
         private BeatmapManager beatmaps { get; set; } = null!;
+
+        [Resolved]
+        private AudioManager audio { get; set; } = null!;
+
+        [Resolved]
+        private LargeTextureStore textures { get; set; } = null!;
+
+        [Resolved]
+        private SteamP2PSession? session { get; set; }
+
+        [Resolved]
+        private PeersuAssetRelay? assetRelay { get; set; }
 
         [Resolved]
         private ISongSelect? songSelect { get; set; }
@@ -170,6 +185,9 @@ namespace osu.Game.Screens.Select
         {
             base.LoadComplete();
 
+            if (assetRelay != null)
+                assetRelay.ThumbnailReceived += onRelayThumbnailReceived;
+
             Expanded.BindValueChanged(_ => onExpanded(), true);
             KeyboardSelected.BindValueChanged(k => KeyboardSelected.Value = k.NewValue, true);
         }
@@ -199,7 +217,7 @@ namespace osu.Game.Screens.Select
             var beatmapSet = groupedBeatmapSet.BeatmapSet;
 
             // Choice of background image matches BSS implementation (always uses the lowest `beatmap_id` from the set).
-            scheduledBackgroundRetrieval = Scheduler.AddDelayed(s => setBackground.Beatmap = beatmaps.GetWorkingBeatmap(s.Beatmaps.MinBy(b => b.OnlineID)), beatmapSet, 50);
+            scheduledBackgroundRetrieval = Scheduler.AddDelayed(s => setBackground.Beatmap = createPanelBackground(s.Beatmaps.MinBy(b => b.OnlineID)), beatmapSet, 50);
 
             titleText.Text = new RomanisableString(beatmapSet.Metadata.TitleUnicode, beatmapSet.Metadata.Title);
             artistText.Text = new RomanisableString(beatmapSet.Metadata.ArtistUnicode, beatmapSet.Metadata.Artist);
@@ -217,6 +235,37 @@ namespace osu.Game.Screens.Select
             setBackground.Beatmap = null;
             updateButton.BeatmapSet = null;
             spreadDisplay.BeatmapSet.Value = null;
+        }
+
+        protected override void Dispose(bool isDisposing)
+        {
+            base.Dispose(isDisposing);
+
+            if (assetRelay != null)
+                assetRelay.ThumbnailReceived -= onRelayThumbnailReceived;
+        }
+
+        private WorkingBeatmap? createPanelBackground(BeatmapInfo? beatmap)
+        {
+            if (beatmap == null)
+                return null;
+
+            var localBeatmap = beatmaps.QueryBeatmap(b => b.MD5Hash == beatmap.MD5Hash);
+
+            if (session?.IsCoopSessionActive == true && session.IsSongSelectMirrored)
+            {
+                return localBeatmap != null
+                    ? beatmaps.GetWorkingBeatmap(localBeatmap)
+                    : new RemoteCoopWorkingBeatmap(beatmap, audio, textures, assetRelay);
+            }
+
+            return beatmaps.GetWorkingBeatmap(localBeatmap ?? beatmap);
+        }
+
+        private void onRelayThumbnailReceived(string md5Hash)
+        {
+            if (setBackground.Beatmap is RemoteCoopWorkingBeatmap remote && remote.Md5Hash == md5Hash)
+                setBackground.ForceReload();
         }
 
         [Resolved]

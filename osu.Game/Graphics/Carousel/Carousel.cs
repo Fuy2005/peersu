@@ -337,6 +337,32 @@ namespace osu.Game.Graphics.Carousel
         /// <param name="item">The carousel item which was activated.</param>
         protected virtual void HandleItemActivated(CarouselItem item) { }
 
+        /// <summary>
+        /// Applies a newly received co-op drive to the current carousel without starting a filter task.
+        /// Existing panels are reconciled against the updated visible range on the next update.
+        /// </summary>
+        protected void RefreshPeersuCoopDrive()
+        {
+            if (PeersuCoopDrive is not CoopCarouselDrive drive)
+                return;
+
+            if (carouselItems == null)
+            {
+                if (!IsFiltering)
+                    FilterAsync();
+
+                return;
+            }
+
+            carouselItems = new List<CarouselItem>(drive.Items);
+
+            if (drive.SelectionModel != null && !CheckModelEquality(CurrentSelection, drive.SelectionModel))
+                PeersuApplyCoopSelection(drive);
+
+            refreshAfterSelection();
+            NewItemsPresented?.Invoke(carouselItems);
+        }
+
         #endregion
 
         #region Initialisation
