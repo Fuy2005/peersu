@@ -929,6 +929,7 @@ namespace osu.Game.Screens.Select
         private double nextPeersuViewportPushTime;
         private double lastPeersuScrollOffset = double.NaN;
         private int? lastPeersuSelectionIndex;
+        private double lastPeersuContentHeight = double.NaN;
         private bool peersuViewportDirty;
         private long peersuViewportSequenceId;
 
@@ -988,6 +989,12 @@ namespace osu.Game.Screens.Select
             if (carousel.PeersuScrollOffset != lastPeersuScrollOffset || carousel.PeersuSelectionIndex != lastPeersuSelectionIndex)
                 peersuViewportDirty = true;
 
+            // The filtered item list rebuilds asynchronously — its scroll extent changes whenever the result set or
+            // row layout changes, so treat that as a dirty signal too. Without it a filter change that leaves scroll
+            // and selection untouched (e.g. switching to a flat difficulty grouping) never re-pushes the mirror.
+            if (!EqualityComparer<double>.Default.Equals(carousel.PeersuContentHeight, lastPeersuContentHeight))
+                peersuViewportDirty = true;
+
             if (!peersuViewportDirty || !canStreamPeersuViewport() || Time.Current < nextPeersuViewportPushTime)
                 return;
 
@@ -997,6 +1004,7 @@ namespace osu.Game.Screens.Select
             {
                 lastPeersuScrollOffset = carousel.PeersuScrollOffset;
                 lastPeersuSelectionIndex = carousel.PeersuSelectionIndex;
+                lastPeersuContentHeight = carousel.PeersuContentHeight;
                 peersuViewportDirty = false;
             }
         }
@@ -1005,7 +1013,14 @@ namespace osu.Game.Screens.Select
             => peersuSession?.State.Value == SteamSessionState.Connected && peersuSession.IsSongSelectDriver;
 
         private void onPeersuFilterCriteriaChanged(FilterCriteria criteria)
-            => peersuViewportDirty = true;
+        {
+            peersuViewportDirty = true;
+
+            // The filtered item list rebuilds asynchronously — the immediate push above can still see the pre-filter
+            // items, and if scroll/selection never move afterwards no further dirty fires. Re-dirty once after the
+            // rebuild settles so the mirror can never stay stuck on a stale slice (e.g. only the selected map).
+            Scheduler.AddDelayed(() => peersuViewportDirty = true, 300);
+        }
 
         private bool pushPeersuViewport()
         {
@@ -1032,8 +1047,6 @@ namespace osu.Game.Screens.Select
 
             double scrollOffset = carousel.PeersuScrollOffset;
             double viewportHeight = carousel.PeersuViewportHeight;
-            double visibleBottom = scrollOffset + viewportHeight;
-            double streamedBottom = visibleBottom + PanelBeatmapStandalone.HEIGHT * 2;
 
             var viewport = new CoopSongSelectViewport
             {
@@ -1049,19 +1062,50 @@ namespace osu.Game.Screens.Select
                 Mods = Mods.Value?.Select(m => m.Acronym).ToArray() ?? Array.Empty<string>(),
             };
 
-            double visibleTop = scrollOffset;
-
-            string? selectedSetIdentity = null;
-
-            if (carousel.PeersuSelectionIndex is int selectedIndex && selectedIndex >= 0 && selectedIndex < items.Count)
+            foreach (int i in selectPeersuViewportItemIndices(items, scrollOffset, viewportHeight, carousel.PeersuSelectionIndex ?? -1))
             {
-                selectedSetIdentity = items[selectedIndex].Model switch
+                var item = items[i];
+
+                BeatmapInfo? beatmap = item.Model switch
                 {
-                    GroupedBeatmapSet groupedSet => groupedSet.BeatmapSet.ID.ToString("N"),
-                    GroupedBeatmap groupedBeatmap => groupedBeatmap.Beatmap.BeatmapSet?.ID.ToString("N"),
+                    GroupedBeatmapSet grouped => getDisplayedBeatmap(grouped.BeatmapSet),
+                    GroupedBeatmap grouped => grouped.Beatmap,
                     _ => null,
                 };
+
+                if (beatmap == null)
+                    continue;
+
+                viewport.Cards.Add(buildPeersuCard(beatmap, item, i, item.CarouselYPosition));
             }
+
+            populatePeersuLocalGrades(viewport);
+
+            return viewport;
+        }
+
+        /// <summary>
+        /// Pure card-selection logic for viewport streaming (extracted so focused tests can exercise it): which
+        /// carousel items become mirrored cards. Grouped lists render only the selected set's difficulties as rows,
+        /// so those stream alongside the headers of sets with visible difficulties. Flat difficulty lists (Sort or
+        /// Group = Difficulty, Group = RankAchieved, Sort+Group = LastPlayed) carry no set panels at all — every
+        /// in-range difficulty row is a real visible card and must stream; restricting to the selected set there
+        /// collapsed the mirror down to a single map after a filter change.
+        /// </summary>
+        internal static List<int> selectPeersuViewportItemIndices(IList<CarouselItem> items, double scrollOffset, double viewportHeight, int selectedIndex)
+        {
+            var indices = new List<int>();
+
+            if (items == null || items.Count == 0)
+                return indices;
+
+            double visibleTop = scrollOffset;
+            double streamedBottom = scrollOffset + viewportHeight + PanelBeatmapStandalone.HEIGHT * 2;
+            bool flatDifficultyList = !items.Any(item => item.Model is GroupedBeatmapSet);
+
+            string? selectedSetIdentity = selectedIndex >= 0 && selectedIndex < items.Count
+                ? getPeersuSetIdentityKey(items[selectedIndex].Model)
+                : null;
 
             var representedSetIdentities = items
                 .Where(item => item.Model is GroupedBeatmap grouped
@@ -1077,37 +1121,43 @@ namespace osu.Game.Screens.Select
             {
                 var item = items[i];
 
-                BeatmapInfo? beatmap = item.Model switch
-                {
-                    GroupedBeatmapSet grouped => getDisplayedBeatmap(grouped.BeatmapSet),
-                    GroupedBeatmap grouped => grouped.Beatmap,
-                    _ => null,
-                };
-
-                if (beatmap == null)
+                // group definitions and any other model never become cards.
+                if (item.Model is not GroupedBeatmapSet && item.Model is not GroupedBeatmap)
                     continue;
 
                 double itemTop = item.CarouselYPosition;
-                double itemBottom = itemTop + item.DrawHeight;
-                bool inStreamedRange = itemBottom > visibleTop && itemTop < streamedBottom;
+                bool inStreamedRange = itemTop + item.DrawHeight > visibleTop && itemTop < streamedBottom;
                 bool isDifficulty = item.Model is GroupedBeatmap;
-                bool isSelectedSetDifficulty = isDifficulty && beatmap.BeatmapSet?.ID.ToString("N") == selectedSetIdentity;
+                bool isSelectedSetDifficulty = isDifficulty && getPeersuItemSetIdentityKey(item) == selectedSetIdentity;
                 bool setHeaderForVisibleDifficulty = item.Model is GroupedBeatmapSet groupedSet
                                                      && representedSetIdentities.Contains(groupedSet.BeatmapSet.ID.ToString("N"));
 
-                if (isDifficulty && !isSelectedSetDifficulty)
+                if (isDifficulty && !isSelectedSetDifficulty && !flatDifficultyList)
                     continue;
 
                 if (!inStreamedRange && !setHeaderForVisibleDifficulty)
                     continue;
 
-                viewport.Cards.Add(buildPeersuCard(beatmap, item, i, itemTop));
+                indices.Add(i);
             }
 
-            populatePeersuLocalGrades(viewport);
-
-            return viewport;
+            return indices;
         }
+
+        private static string? getPeersuItemSetIdentityKey(CarouselItem item)
+            => item.Model switch
+            {
+                GroupedBeatmap grouped => grouped.Beatmap.BeatmapSet?.ID.ToString("N"),
+                _ => null,
+            };
+
+        private static string? getPeersuSetIdentityKey(object model)
+            => model switch
+            {
+                GroupedBeatmapSet groupedSet => groupedSet.BeatmapSet.ID.ToString("N"),
+                GroupedBeatmap groupedBeatmap => groupedBeatmap.Beatmap.BeatmapSet?.ID.ToString("N"),
+                _ => null,
+            };
 
         /// <summary>
         /// A set panel shows its difficulties as separate entries; the card represents the set, so it

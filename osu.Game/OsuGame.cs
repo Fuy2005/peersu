@@ -725,15 +725,16 @@ namespace osu.Game
         }
 
         /// <summary>
-        /// Peersu! bugfix: our Free-mode map request went unanswered for the expiry window (the peer
-        /// never saw it or never responded). The session already freed the request lock; the sender panel
-        /// closes from the same event.
+        /// Peersu! timeout rule: a map request went unanswered for 15 s and timed out — raised on BOTH sides
+        /// (sender's own watchdog, receiver's timeout message). Both panels switch to the compact "Request
+        /// timed out" display; the session keeps the request active during its short grace window before
+        /// closing it. Clears any pending sender state here so a deferred start can never leak into a later round.
         /// </summary>
-        private void onPeersuMapRequestExpired()
+        private void onPeersuMapRequestTimedOut()
         {
             onPeersuMapRequestTerminated();
 
-            Logger.Log("Peersu!: outgoing map request expired; sender panel dismissed.", level: LogLevel.Verbose);
+            Logger.Log("Peersu!: map request timed out; both panels show the compact timed-out display during the grace window.", level: LogLevel.Verbose);
         }
 
         private void onPeersuMapRequestTerminated()
@@ -1435,7 +1436,7 @@ namespace osu.Game
             PeersuSession.MapRequestReceived += onPeersuMapRequestReceived;
             PeersuSession.MapRequestResponded += onPeersuMapRequestResponded;
             PeersuSession.MapRequestAccepted += onPeersuMapRequestAccepted;
-            PeersuSession.MapRequestExpired += onPeersuMapRequestExpired;
+            PeersuSession.MapRequestTimedOut += onPeersuMapRequestTimedOut;
             PeersuSession.MapRequestCancelled += onPeersuMapRequestTerminated;
             PeersuSession.MapRequestDenied += onPeersuMapRequestTerminated;
             PeersuSession.MapRequestDismissed += onPeersuMapRequestTerminated;

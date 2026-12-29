@@ -283,13 +283,14 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
-        /// Bugfix regression (free-mode start silently swallowed): a map request the peer never answers
-        /// must expire after the timeout window and release the single-active-request lock, so the
-        /// requester can ask again instead of every later start attempt being refused forever. An
-        /// answered request must NOT fire the expiry.
+        /// Timeout-rule journey: a map request the peer never answers must time out after
+        /// <see cref="SteamP2PSession.MapRequestTimeoutMs"/> — BOTH sides switch to their compact timed-out
+        /// display, and during the short grace window the request still counts as ACTIVE (locks held, new
+        /// requests refused). After the grace expires both panels close, locks release, and the requester can
+        /// ask again. A cancelled request must never fire the timeout.
         /// </summary>
         [Test]
-        public void Test_MapRequestExpiryReleasesLockWhenPeerNeverResponds()
+        public void Test_MapRequestTimeoutHoldsActiveThenReleasesAndAllowsRetry()
         {
             var request = new CoopMapRequestInfo
             {
@@ -298,36 +299,41 @@ namespace osu.Game.Tests.Online.Steam
                 Title = "Unanswered Map",
             };
 
-            // shrink the expiry window so the test verifies the release without waiting the full window
+            // shrink the window so the test exercises timeout + grace without waiting real durations
             hostSession.MapRequestTimeoutMs = 200;
+            hostSession.MapRequestTimeoutGraceMs = 300;
 
-            bool expiredNotified = false;
-            hostSession.MapRequestExpired += () => expiredNotified = true;
+            int hostTimedOutCount = 0;
+            int clientTimedOutCount = 0;
+            hostSession.MapRequestTimedOut += () => hostTimedOutCount++;
+            clientSession.MapRequestTimedOut += () => clientTimedOutCount++;
 
             Assert.That(hostSession.SendMapRequest(request), Is.True);
-            Assert.That(hostSession.MapRequestActive, Is.True);
+            PumpUntil(() => clientSession.IncomingMapRequestPending);
 
-            // the peer never responds — the watchdog must release the lock and notify the requester
-            Pump(600);
+            // neither side answers — the requester's watchdog fires and notifies the peer via the timeout message
+            PumpUntil(() => hostTimedOutCount > 0 && clientTimedOutCount > 0);
 
-            Assert.That(expiredNotified, Is.True, "unanswered request must fire MapRequestExpired");
-            Assert.That(hostSession.MapRequestActive, Is.False, "expiry must release the single-active-request lock");
-            // Bugfix (free-mode load deadlock): expiry must also unblock the PEER. The session sends a
-            // cancel that clears the peer's pending prompt, so the peer is never left holding a lock it
-            // can't clear — under the old shared-lock model the peer stayed stuck here forever.
-            PumpUntil(() => !clientSession.IncomingMapRequestPending);
-            Assert.That(clientSession.IncomingMapRequestPending, Is.False, "expiry cancel must clear the peer's pending prompt");
-            Assert.That(clientSession.MapRequestActive, Is.False);
+            Assert.That(hostTimedOutCount, Is.EqualTo(1), "unanswered request must fire MapRequestTimedOut exactly once on the requester");
+            Assert.That(clientTimedOutCount, Is.EqualTo(1), "the peer must also switch to its timed-out display");
 
-            // with the lock released the requester can ask again
-            Assert.That(hostSession.SendMapRequest(request), Is.True, "expiry must unblock a follow-up request");
+            // grace window: the request still counts as ACTIVE on both sides
+            Assert.That(hostSession.MapRequestActive, Is.True, "a timed-out request stays active during its grace window");
+            Assert.That(clientSession.IncomingMapRequestPending, Is.True, "the peer's prompt also stays active during its grace window");
+            Assert.That(hostSession.SendMapRequest(request), Is.False, "no new request may start while a timed-out request is still active");
 
-            // an answered request must not fire the expiry (cancel clears the lock immediately)
-            expiredNotified = false;
+            // after the grace both panels close and the locks release
+            PumpUntil(() => !hostSession.MapRequestActive && !clientSession.IncomingMapRequestPending);
+            Assert.That(hostSession.SendMapRequest(request), Is.True, "timeout must unblock a follow-up request");
+
+            // a cancelled request must not fire the timeout (cancel bumps the generation, disarming finalizers)
+            hostTimedOutCount = 0;
+            clientTimedOutCount = 0;
             hostSession.CancelMapRequest();
             Pump(600);
 
-            Assert.That(expiredNotified, Is.False, "a cancelled/answered request must not fire MapRequestExpired");
+            Assert.That(hostTimedOutCount, Is.EqualTo(0), "a cancelled request must not fire MapRequestTimedOut");
+            Assert.That(clientTimedOutCount, Is.EqualTo(0), "the peer of a cancelled request must not switch to the timed-out display");
         }
 
         /// <summary>
@@ -410,13 +416,13 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
-        /// Bugfix (late accept after expiry): when the requester's request already expired but the
-        /// peer's cancel was lost, a late accept must be dropped — the round-start authority is gone,
-        /// so starting a round now could never be announced and would desync both players. The
-        /// requester replies with a cancel so the peer's stale prompt closes.
+        /// Timeout rule (late response): while a timed-out request is inside its grace window, the peer's
+        /// accept/deny must be ignored — the request is already decided and starting a round now could never
+        /// be announced. After the grace expires both sides release their locks with no stale state leaking
+        /// into later rounds.
         /// </summary>
         [Test]
-        public void Test_LateAcceptAfterExpiryIsDroppedAndPeerPromptCancelled()
+        public void Test_LateResponseDuringTimeoutGraceNeverStartsRound()
         {
             var request = new CoopMapRequestInfo
             {
@@ -426,45 +432,43 @@ namespace osu.Game.Tests.Online.Steam
             };
 
             hostSession.MapRequestTimeoutMs = 200;
+            hostSession.MapRequestTimeoutGraceMs = 600;
 
             bool acceptedNotified = false;
-            bool expiredNotified = false;
+            int hostTimedOutCount = 0;
+            int clientTimedOutCount = 0;
             int clientCancelCount = 0;
             hostSession.MapRequestAccepted += () => acceptedNotified = true;
-            hostSession.MapRequestExpired += () => expiredNotified = true;
+            hostSession.MapRequestTimedOut += () => hostTimedOutCount++;
+            clientSession.MapRequestTimedOut += () => clientTimedOutCount++;
             clientSession.MapRequestCancelled += () => clientCancelCount++;
 
             Assert.That(hostSession.SendMapRequest(request), Is.True);
-
-            // let the client receive the request, then stop pumping it: the expiry cancel is in
-            // flight but unprocessed, mirroring a lost cancel — the client still holds its prompt.
             PumpUntil(() => clientSession.IncomingMapRequestPending);
 
-            // host-only pump so the client never processes the in-flight cancel.
-            int hostWaitedMs = 0;
-            while (hostWaitedMs < 400)
-            {
-                hostScheduler.Update();
-                Thread.Sleep(5);
-                hostWaitedMs += 5;
-            }
+            // the requester times out; the timeout message switches the peer to its own timed-out display.
+            PumpUntil(() => hostTimedOutCount > 0 && clientTimedOutCount > 0);
+            Assert.That(hostSession.MapRequestActive, Is.True, "timed-out request stays active on the requester during grace");
 
-            Assert.That(expiredNotified, Is.True, "requester watchdog must expire the unanswered request");
-            Assert.That(hostSession.MapRequestActive, Is.False);
-            Assert.That(clientSession.IncomingMapRequestPending, Is.True, "client prompt still open (cancel unprocessed)");
-
-            // the client accepts a request that already expired on the requester — the late accept
-            // must be dropped, never starting a round that can't be announced.
+            // the peer tries to accept while its prompt is in timed-out state — it must be ignored locally:
+            // nothing goes out on the wire and the round-start path never sees it.
             clientSession.RespondToMapRequest(accept: true);
+            Pump(100);
 
-            // both cancels arrive: the expiry cancel (queued during the host-only pump) and the
-            // requester's reply telling the client its prompt is stale.
-            PumpUntil(() => clientCancelCount >= 2);
+            Assert.That(acceptedNotified, Is.False, "a response during the grace window must never reach the requester");
+            Assert.That(hostSession.MapRequestActive, Is.True, "requester stays active until its own grace expires");
+            Assert.That(clientSession.IncomingMapRequestPending, Is.True, "peer's prompt also stays active until its grace expires");
 
+            // the grace expires on both sides: locks release with no cancel traffic (timeout is not a cancel)
+            PumpUntil(() => !hostSession.MapRequestActive && !clientSession.IncomingMapRequestPending);
             Assert.That(acceptedNotified, Is.False, "late accept must never reach the round-start path");
-            Assert.That(hostSession.MapRequestActive, Is.False, "requester state stays clean after dropping the late accept");
-            Assert.That(clientCancelCount, Is.GreaterThanOrEqualTo(2), "stale prompt cancelled by both the expiry and the late-accept reply");
-            Assert.That(clientSession.IncomingMapRequestPending, Is.False);
+            Assert.That(clientCancelCount, Is.EqualTo(0), "a timed-out request must not generate cancel traffic");
+
+            // a response after everything settled is a harmless no-op (prompt already closed)
+            clientSession.RespondToMapRequest(accept: false);
+            Pump(100);
+            Assert.That(acceptedNotified, Is.False);
+            Assert.That(hostSession.MapRequestActive, Is.False, "requester state stays clean after the late response");
         }
 
         /// <summary>

@@ -86,6 +86,13 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public const byte MSG_MAP_REQUEST_DENY = 0x20;
 
+        /// <summary>
+        /// Map request timed out unanswered (sender's 15 s expiry fired). Sender -> recipient: both sides
+        /// switch their panel to the compact "Request timed out" display for a short grace window while the
+        /// request still counts as active, then close it. Wire format: <c>[id]</c>.
+        /// </summary>
+        public const byte MSG_MAP_REQUEST_TIMEOUT = 0x24;
+
         public static byte[] MapRequestPayload(CoopMapRequestInfo info)
         {
             using var ms = new MemoryStream();
@@ -223,5 +230,13 @@ namespace osu.Game.Online.Steam
 
         public static bool TryParseMapRequestDeny(byte[] data)
             => data != null && data.Length == 1 && data[0] == MSG_MAP_REQUEST_DENY;
+
+        public static byte[] MapRequestTimeoutPayload()
+        {
+            return new[] { MSG_MAP_REQUEST_TIMEOUT };
+        }
+
+        public static bool TryParseMapRequestTimeout(byte[] data)
+            => data != null && data.Length == 1 && data[0] == MSG_MAP_REQUEST_TIMEOUT;
     }
 }

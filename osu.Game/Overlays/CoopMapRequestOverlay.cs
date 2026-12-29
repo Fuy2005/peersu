@@ -207,6 +207,7 @@ namespace osu.Game.Overlays
             session.MapRequestReceived += onMapRequestReceived;
             session.MapRequestCancelled += onMapRequestCancelled;
             session.MapRequestDismissed += onMapRequestDismissed;
+            session.MapRequestTimedOut += onMapRequestTimedOut;
 
             if (assetRelay != null)
                 assetRelay.ThumbnailReceived += onThumbnailReceived;
@@ -223,6 +224,7 @@ namespace osu.Game.Overlays
             session.MapRequestReceived -= onMapRequestReceived;
             session.MapRequestCancelled -= onMapRequestCancelled;
             session.MapRequestDismissed -= onMapRequestDismissed;
+            session.MapRequestTimedOut -= onMapRequestTimedOut;
 
             if (assetRelay != null)
                 assetRelay.ThumbnailReceived -= onThumbnailReceived;
@@ -243,6 +245,17 @@ namespace osu.Game.Overlays
         private void onMapRequestDismissed()
         {
             Logger.Log("Peersu!: overlay event MapRequestDismissed fired — hiding prompt.", level: LogLevel.Verbose);
+            HideOverlay();
+        }
+
+        /// <summary>
+        /// Timeout rule: the request went unanswered for 15 s. The big prompt hides here; both players' compact
+        /// "Request timed out" panels (the sender-style toast, shown on this side too) take over the slot for
+        /// the grace window while the session still counts the request as active.
+        /// </summary>
+        private void onMapRequestTimedOut()
+        {
+            Logger.Log("Peersu!: overlay event MapRequestTimedOut fired — hiding prompt; compact timed-out panel takes over.", level: LogLevel.Verbose);
             HideOverlay();
         }
 

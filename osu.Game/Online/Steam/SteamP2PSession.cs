@@ -156,7 +156,8 @@ namespace osu.Game.Online.Steam
         /// <summary>
         /// Window an incoming map request stays unanswered before it self-dismisses (fires
         /// <see cref="MapRequestDismissed"/>). Generous on purpose: the outgoing side runs its own shorter
-        /// expiry (<see cref="MapRequestTimeoutMs"/>) and sends a cancel long before this backstop fires.
+        /// timeout (<see cref="MapRequestTimeoutMs"/>) and notifies this side with a timeout message long
+        /// before this backstop fires.
         /// </summary>
         public int IncomingMapRequestTimeoutMs { get; set; } = 30000;
 
@@ -189,12 +190,14 @@ namespace osu.Game.Online.Steam
         public event Action MapRequestSent;
 
         /// <summary>
-        /// Raised on the update thread when this side's outgoing map request goes unanswered for
-        /// <see cref="MapRequestTimeoutMs"/> (bugfix: a peer that never saw / ignored the prompt would
-        /// otherwise keep the single-active-request lock stuck forever, silently swallowing every later
-        /// start attempt). The lock and round authority are cleared before the event fires.
+        /// Raised on the update thread when a map request goes unanswered for <see cref="MapRequestTimeoutMs"/>:
+        /// on the SENDER side this is its own outgoing expiry watchdog; on the RECEIVER side it arrives with the
+        /// peer's timeout message. Both sides switch their panel to the compact "Request timed out" display and
+        /// hold it for <see cref="MapRequestTimeoutGraceMs"/> — during that grace window the request still counts
+        /// as active (locks stay held, no new request can be sent) — after which both panels close and the locks
+        /// release. A request may only ever end via sender-cancel, receiver-deny, or this timeout.
         /// </summary>
-        public event Action MapRequestExpired;
+        public event Action MapRequestTimedOut;
 
         /// <summary>
         /// Bugfix (free-mode load deadlock): raised on the update thread when an INCOMING map request
@@ -206,11 +209,24 @@ namespace osu.Game.Online.Steam
         public event Action MapRequestDismissed;
 
         /// <summary>
-        /// An outgoing map request expires (releasing the single-active-request lock and firing
-        /// <see cref="MapRequestExpired"/>) when the peer has not answered within this window. Settable
-        /// so the headless loopback tests can verify the release without waiting the full window.
+        /// An outgoing map request times out (fires <see cref="MapRequestTimedOut"/>, then releases the
+        /// single-active-request lock after the grace window) when the peer has not answered within this
+        /// window. Settable so the headless loopback tests can verify the timeout without waiting the full
+        /// window.
         /// </summary>
-        public int MapRequestTimeoutMs { get; set; } = 20000;
+        public int MapRequestTimeoutMs { get; set; } = 15000;
+
+        /// <summary>
+        /// Grace window after a map request times out: both sides keep the request active (locks held, panels
+        /// showing the compact timed-out display) for this long before closing it. Settable for tests.
+        /// </summary>
+        public int MapRequestTimeoutGraceMs { get; set; } = 1500;
+
+        /// <summary>true while a timed-out outgoing request is inside its grace window (still counts as active).</summary>
+        private bool mapRequestTimedOut;
+
+        /// <summary>true while an incoming request that timed out on the peer side is inside its grace window.</summary>
+        private bool incomingMapRequestTimedOut;
 
         /// <summary>
         /// Bumped every time an outgoing map request is sent; pending expiry watchdogs carry the
@@ -1048,26 +1064,45 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
-        /// Bugfix watchdog: frees the outgoing request lock when an outgoing map request went unanswered
-        /// for <see cref="MapRequestTimeoutMs"/>. No-ops when the request was already answered /
-        /// cancelled, a newer request superseded this generation, or the session dropped.
+        /// Timeout watchdog: when an outgoing map request went unanswered for <see cref="MapRequestTimeoutMs"/>
+        /// this side switches to the timed-out compact display (the request STILL counts as active) and tells
+        /// the peer, which does the same. No-ops when the request was already answered / cancelled, a newer
+        /// request superseded this generation, or the session dropped.
         /// </summary>
         private void expireMapRequestIfUnanswered(int generation)
         {
             if (disposed || generation != mapRequestGeneration || !mapRequestActive || !IsCoopSessionActive)
                 return;
 
+            // Timed-out state: both panels switch to the compact "Request timed out" display and hold it for
+            // MapRequestTimeoutGraceMs. The locks stay held during that window — a timed-out request still
+            // counts as active, so no new request can slip in mid-display. finalizeExpiredMapRequest then frees
+            // everything; a sender cancel during the grace bumps the generation and cancels this finalizer.
+            mapRequestTimedOut = true;
+
+            SendMessage(CoopProtocol.MapRequestTimeoutPayload(), SendType.Reliable);
+
+            Logger.Log($"Peersu!: outgoing map request timed out — no answer within {MapRequestTimeoutMs} ms; both panels show the timed-out display for {MapRequestTimeoutGraceMs} ms (request stays active during it).", LoggingTarget.Network);
+            MapRequestTimedOut?.Invoke();
+
+            ScheduleDelayed(() => finalizeExpiredMapRequest(generation), MapRequestTimeoutGraceMs);
+        }
+
+        /// <summary>
+        /// Closes a timed-out outgoing request once the grace window elapsed: frees the single-active-request
+        /// lock and round authority. No-ops when superseded by a newer generation (including a sender cancel
+        /// during the grace window), or when the session dropped.
+        /// </summary>
+        private void finalizeExpiredMapRequest(int generation)
+        {
+            if (disposed || generation != mapRequestGeneration || !mapRequestActive || !IsCoopSessionActive)
+                return;
+
             mapRequestActive = false;
             mapRequestStartAuthority = false;
+            mapRequestTimedOut = false;
 
-            // Bugfix (late accept after expiry): tell the peer their prompt is stale so their overlay
-            // closes and a late accept can never reach the round-start path below (the authority is gone;
-            // an unannounced "accepted" state would desync both players). The peer's cancel parse clears
-            // its incoming pending flag, unblocking its own start attempts immediately.
-            SendMessage(CoopProtocol.MapRequestCancelPayload(), SendType.Reliable);
-
-            Logger.Log($"Peersu!: outgoing map request expired — no answer within {MapRequestTimeoutMs} ms; request lock freed and peer prompt cancelled.", LoggingTarget.Network);
-            MapRequestExpired?.Invoke();
+            Logger.Log("Peersu!: timed-out map request grace elapsed — sender panel closed and the single-active-request lock freed.", LoggingTarget.Network);
         }
 
         /// <summary>
@@ -1093,6 +1128,22 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
+        /// Closes an incoming request that timed out on the requester's side once this side's grace window
+        /// elapsed: clears the pending flag (the compact timed-out panel closes with it) so the player can
+        /// start maps again. No-ops when superseded by a newer incoming generation or when the session dropped.
+        /// </summary>
+        private void finalizeIncomingMapRequestTimeout(int generation)
+        {
+            if (disposed || generation != incomingMapRequestGeneration || !incomingMapRequestPending || !IsCoopSessionActive)
+                return;
+
+            incomingMapRequestPending = false;
+            incomingMapRequestTimedOut = false;
+
+            Logger.Log("Peersu!: timed-out incoming map request grace elapsed — prompt closed and the player can start maps again.", LoggingTarget.Network);
+        }
+
+        /// <summary>
         /// Cancels this side's pending outgoing map request (GOALS.md Part 2). The peer dismisses its overlay.
         /// </summary>
         public void CancelMapRequest()
@@ -1102,6 +1153,7 @@ namespace osu.Game.Online.Steam
 
             mapRequestActive = false;
             mapRequestStartAuthority = false;
+            mapRequestTimedOut = false;
             mapRequestGeneration++;
             Logger.Log("Peersu!: outgoing map request cancelled locally.", LoggingTarget.Network);
             SendMessage(CoopProtocol.MapRequestCancelPayload(), SendType.Reliable);
@@ -1116,7 +1168,9 @@ namespace osu.Game.Online.Steam
             // Bugfix (free-mode load deadlock): answer clears the INCOMING pending flag, never the
             // outgoing request lock — responding to the peer's prompt must not touch this side's own
             // outgoing request state (the two directions have separate flags since the deadlock fix).
-            if (disposed || !IsCoopSessionActive || !incomingMapRequestPending)
+            // A timed-out prompt (already showing its compact display) ignores responses: the request is
+            // decided and only closes via its grace-window finalizer.
+            if (disposed || !IsCoopSessionActive || !incomingMapRequestPending || incomingMapRequestTimedOut)
                 return;
 
             incomingMapRequestPending = false;
@@ -1155,7 +1209,9 @@ namespace osu.Game.Online.Steam
             // (or a dropped peer) can never leave a stale prompt blocking this side's own start attempts.
             mapRequestActive = false;
             mapRequestStartAuthority = false;
+            mapRequestTimedOut = false;
             incomingMapRequestPending = false;
+            incomingMapRequestTimedOut = false;
         }
 
         /// <summary>
@@ -1516,6 +1572,7 @@ namespace osu.Game.Online.Steam
                 if (!mapRequestActive && !incomingMapRequestPending)
                 {
                     incomingMapRequestPending = true;
+                    incomingMapRequestTimedOut = false;
                     ScheduleDelayed(() => expireIncomingMapRequestIfUnanswered(++incomingMapRequestGeneration), IncomingMapRequestTimeoutMs);
                     MapRequestReceived?.Invoke(incomingMapRequest);
                 }
@@ -1533,8 +1590,10 @@ namespace osu.Game.Online.Steam
             {
                 // GOALS.md Part 2: sender cancelled — dismiss the overlay and free the incoming pending
                 // flag. Bugfix (free-mode load deadlock): only the incoming flag is touched; the peer's
-                // cancel says nothing about this side's own outgoing request state.
+                // cancel says nothing about this side's own outgoing request state. The generation bump also
+                // invalidates any in-flight timed-out grace finalizer for this prompt.
                 incomingMapRequestPending = false;
+                incomingMapRequestTimedOut = false;
                 incomingMapRequestGeneration++;
                 Logger.Log("Peersu!: incoming map request cancelled by peer.", LoggingTarget.Network);
                 MapRequestCancelled?.Invoke();
@@ -1544,6 +1603,15 @@ namespace osu.Game.Online.Steam
             if (CoopProtocol.TryParseMapRequestAccept(buffer))
             {
                 // GOALS.md Part 2: peer accepted our request — free the lock so we can request again.
+                // Bugfix (late accept after timeout): a timed-out request is already decided and inside its
+                // grace display window — drop the accept silently WITHOUT replying with a cancel; both sides
+                // close their panels on their own grace timers and the round-start path never sees it.
+                if (mapRequestTimedOut)
+                {
+                    Logger.Log("Peersu!: late map-request accept dropped — the request had already timed out; no reply sent, both sides close on their grace timers.", LoggingTarget.Network);
+                    return;
+                }
+
                 // Bugfix (late accept after expiry): if this request already expired (or was cancelled /
                 // denied), the round-start authority is gone — firing the accepted path now would start a
                 // round that can never be announced, desyncing both players. Tell the peer their prompt is
@@ -1565,11 +1633,20 @@ namespace osu.Game.Online.Steam
             if (CoopProtocol.TryParseMapRequestDeny(buffer))
             {
                 // GOALS.md Part 2: peer denied our request — free the lock and drop round authority.
+                // A deny arriving while this side's request is already timed out must not fire a stale
+                // denial transition or cut the grace display short — drop it silently.
+                if (mapRequestTimedOut)
+                {
+                    Logger.Log("Peersu!: late map-request deny dropped — the request had already timed out.", LoggingTarget.Network);
+                    return;
+                }
+
                 // Bugfix (stale deny): only notify when a request was actually in flight; a deny arriving
                 // after this side already expired or cancelled must not trigger a stale panel transition.
                 bool hadRequestInFlight = mapRequestActive;
                 mapRequestActive = false;
                 mapRequestStartAuthority = false;
+                mapRequestTimedOut = false;
                 mapRequestGeneration++;
 
                 if (hadRequestInFlight)
@@ -1578,6 +1655,27 @@ namespace osu.Game.Online.Steam
                     MapRequestDenied?.Invoke();
                 }
 
+                return;
+            }
+
+            if (CoopProtocol.TryParseMapRequestTimeout(buffer))
+            {
+                // The requester's expiry fired on their side: this prompt timed out too. Switch to the compact
+                // "Request timed out" display and hold it for MapRequestTimeoutGraceMs — the request still
+                // counts as active during that window (the pending flag stays held), then closes via the
+                // finalizer below. Duplicate/stale timeouts after a cancel are ignored by the guards.
+                if (!incomingMapRequestPending || incomingMapRequestTimedOut)
+                    return;
+
+                incomingMapRequestTimedOut = true;
+
+                // disarm the self-dismiss backstop watchdog — this prompt is already transitioning to its timed-out display.
+                int generation = ++incomingMapRequestGeneration;
+
+                Logger.Log($"Peersu!: peer's map request timed out unanswered — switching prompt to the timed-out display for {MapRequestTimeoutGraceMs} ms (request stays active during it).", LoggingTarget.Network);
+                MapRequestTimedOut?.Invoke();
+
+                ScheduleDelayed(() => finalizeIncomingMapRequestTimeout(generation), MapRequestTimeoutGraceMs);
                 return;
             }
 
