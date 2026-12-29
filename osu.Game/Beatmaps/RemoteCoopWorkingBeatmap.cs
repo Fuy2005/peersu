@@ -233,7 +233,13 @@ namespace osu.Game.Beatmaps
 
                 if (clip != null)
                 {
-                    clip.Looping = true;
+                    // Peersu!: streamed clips must NOT loop inside BASS — playing to the true end lets
+                    // the client-side preview-loop watchdog run its full cycle (fade out over the final
+                    // 500 ms → 1 s of silence → restart from the preview point with a 500 ms fade-in),
+                    // so the preview loops back to its first slice instead of wrapping mid-clip. The
+                    // MusicController auto-skip guard keeps a completed mirror from being replaced by a
+                    // local track while that cycle runs.
+                    clip.Looping = false;
                     return clip;
                 }
             }
@@ -246,6 +252,25 @@ namespace osu.Game.Beatmaps
             var fallback = GetVirtualTrack(1000);
             fallback.Looping = true;
             return fallback;
+        }
+
+        /// <summary>
+        /// Peersu!: song select re-applies <see cref="PrepareTrackForPreview"/> (looping: true) on every
+        /// track change via its TrackChanged hook, which would flip the streamed clip back to BASS-looped.
+        /// Keep the relayed clip unlooped so it always plays to its end and the preview-loop watchdog's
+        /// fade-out → pause → restart cycle stays in charge; the silent virtual fallback keeps looping.
+        /// </summary>
+        public override void PrepareTrackForPreview(bool looping, double? offsetFromPreviewPoint = null)
+        {
+            base.PrepareTrackForPreview(looping, offsetFromPreviewPoint);
+
+            if (relay != null && !string.IsNullOrEmpty(md5Hash))
+            {
+                var clip = relay.GetCachedClipTrack(md5Hash);
+
+                if (clip != null && ReferenceEquals(Track, clip))
+                    clip.Looping = false;
+            }
         }
 
         /// <summary>

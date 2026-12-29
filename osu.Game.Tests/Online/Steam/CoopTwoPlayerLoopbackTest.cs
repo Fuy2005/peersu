@@ -1635,6 +1635,104 @@ namespace osu.Game.Tests.Online.Steam
             Assert.That(denseSlice.IsLast, Is.False, "a budget-capped slice is not the end of the track");
         }
 
+        /// <summary>
+        /// GOALS.md fade/loop pass unit gate: cumulative slice packing tiles the preview window exactly —
+        /// consecutive slices are byte-contiguous (no gaps even when high-bitrate files hit the message
+        /// budget cap mid-window, which fixed-grid windows used to leave), every slice respects both caps,
+        /// and the walk always terminates on an isLast slice at true EOF. Verified from frame 0 and from a
+        /// mid-file preview cut (the tiling then covers exactly [preview point's frame, EOF)).
+        /// </summary>
+        [Test]
+        public void Test_ExtractSliceTilesWindowContiguouslyToEof()
+        {
+            // 500 frames @ 320 kbps ≈ 13.06 s — the 160 KB message budget cuts slices short of a full
+            // 10 s window, exactly the high-bitrate case where fixed-grid windows left holes between slices.
+            byte[] denseMp3 = BuildFakeMp3Frames(500, 320);
+            var denseSource = new PeersuAssetRelay.HostAudioSource(denseMp3);
+
+            var slices = new List<PeersuAssetRelay.PreviewSlice>();
+
+            for (int i = 0; ; i++)
+            {
+                var slice = PeersuAssetRelay.extractSlice(denseSource, 0, i);
+
+                Assert.That(slice, Is.Not.Null, $"slice {i} must exist until the stream reports isLast");
+                Assert.That(slice.Data.Length, Is.LessThanOrEqualTo(PeersuAssetRelay.PreviewMaxBytes),
+                    "every tiled slice must respect the single-message budget");
+                Assert.That(slice.DurationMs, Is.LessThanOrEqualTo(PeersuAssetRelay.PreviewSliceLengthMs + 30),
+                    "every tiled slice must respect the duration cap (± one frame of packing granularity)");
+
+                if (i > 0)
+                    Assert.That(Math.Abs(slice.StartMs - (slices[i - 1].StartMs + slices[i - 1].DurationMs)), Is.LessThanOrEqualTo(1),
+                        "each slice must start where the previous one ended (±1 ms frame rounding)");
+
+                slices.Add(slice);
+
+                if (slice.IsLast)
+                    break;
+
+                Assert.That(i, Is.LessThan(20), "the tiling walk must terminate");
+            }
+
+            Assert.That(slices.Count, Is.GreaterThan(1),
+                "a 13 s window at 320 kbps must span multiple budget-capped slices");
+
+            // byte contiguity: concatenating every slice reproduces the source region frame 0..EOF — no gaps
+            // and no overlaps anywhere in the tiled window.
+            var concatenated = new MemoryStream();
+
+            foreach (var slice in slices)
+                concatenated.Write(slice.Data, 0, slice.Data.Length);
+
+            Assert.That(concatenated.ToArray().SequenceEqual(denseMp3), Is.True,
+                "the tiled slices must reproduce the window bytes exactly — no gaps, no overlaps");
+
+            // mid-file preview cut: walk the frame table to the frame containing the preview time (an
+            // independent re-derivation of the host's boundary rule), then tile from there to EOF.
+            int previewMs = 5000;
+            double walkMs = 0;
+            int firstFrame = denseSource.FrameCount - 1;
+
+            for (int i = 0; i < denseSource.FrameCount; i++)
+            {
+                if (walkMs + denseSource.FrameDurationsMs[i] > previewMs)
+                {
+                    firstFrame = i;
+                    break;
+                }
+
+                walkMs += denseSource.FrameDurationsMs[i];
+            }
+
+            var cutSlices = new List<PeersuAssetRelay.PreviewSlice>();
+
+            for (int i = 0; ; i++)
+            {
+                var slice = PeersuAssetRelay.extractSlice(denseSource, previewMs, i);
+
+                Assert.That(slice, Is.Not.Null, $"cut slice {i} must exist until the stream reports isLast");
+                cutSlices.Add(slice);
+
+                if (slice.IsLast)
+                    break;
+
+                Assert.That(i, Is.LessThan(20), "the cut tiling walk must terminate");
+            }
+
+            Assert.That(cutSlices[0].StartMs, Is.EqualTo(0),
+                "the first slice of a cut window starts at 0 inside the window");
+
+            var cutConcat = new MemoryStream();
+
+            foreach (var slice in cutSlices)
+                cutConcat.Write(slice.Data, 0, slice.Data.Length);
+
+            int expectedLength = denseSource.FrameEnds[denseSource.FrameCount - 1] - denseSource.FrameOffsets[firstFrame];
+
+            Assert.That(cutConcat.Length, Is.EqualTo(expectedLength),
+                "the cut tiling must cover exactly [preview point's frame, EOF)");
+        }
+
         // ================================================================================
         // Exhaustive protocol coverage (input streaming, playback controls, completion
         // outcomes, score/break/judgment/HUD sync, carousel mirroring and both free/mirrored

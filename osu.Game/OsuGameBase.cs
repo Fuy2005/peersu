@@ -20,6 +20,7 @@ using osu.Framework.Configuration;
 using osu.Framework.Development;
 using osu.Framework.Extensions;
 using osu.Framework.Graphics;
+using osu.Framework.Graphics.Audio;
 using osu.Framework.Graphics.Containers;
 using osu.Framework.Graphics.Textures;
 using osu.Framework.Input;
@@ -307,6 +308,21 @@ namespace osu.Game
         private string peersuHandoffMd5Hash;
         private long peersuHandoffStartTick;
         private bool peersuHandoffStallWarned;
+
+        // Peersu! streamed-preview fade/loop cycle: relayed clips play to their true end (BASS looping is
+        // off — see RemoteCoopWorkingBeatmap), then this watchdog runs the loop cycle — fade out over the
+        // clip's final 500 ms, wait 1 s of silence, restart from the preview point and fade back in over
+        // 500 ms — so the preview loops back to its first slice instead of wrapping mid-clip. The initial
+        // start fade-in is handed to MusicController via PeersuNextFadeInOverrideMs (the track change's
+        // built-in crossfade ramps it), while loop restarts reuse the same DrawableTrack and ramp here.
+        private const double peersu_preview_fade_ms = 500;
+        private const double peersu_loop_pause_ms = 1000;
+
+        private ScheduledDelegate peersuPreviewLoopWatchdog;
+        private ScheduledDelegate peersuLoopRestartWait;
+        private ScheduledDelegate peersuLoopVolumeRamp;
+        private bool peersuLoopFadingOut;
+        private long peersuLoopLastRestartTick;
 
         private CoopInputSync peersuInputSync;
 
@@ -1326,6 +1342,9 @@ namespace osu.Game
                 peersuMapRequestAudioBeatmap = peersuMapRequestAudioPreview;
             }
 
+            // streamed (and local) request previews fade in over 500 ms; the override is consumed by the
+            // track change below or, when no clip is cached yet, by the hot-swap in onPeersuPreviewClipReceived.
+            MusicController.PeersuNextFadeInOverrideMs = peersu_preview_fade_ms;
             MusicController.PlayTemporaryTrack(peersuMapRequestAudioBeatmap);
 
             if (peersuMapRequestAudioPreview != null)
@@ -1334,6 +1353,7 @@ namespace osu.Game
                     applyPeersuPreviewRestartPoint(peersuMapRequestAudioPreview, peersuAssetRelay.GetCachedClipResumeOffset(info.BeatmapMD5Hash));
 
                 requestPeersuPreviewStream(info.BeatmapMD5Hash, Math.Max(0, info.PreviewTimeMs));
+                ensurePeersuPreviewLoopWatchdog();
             }
             else if (peersuMapRequestAudioBeatmap.TrackLoaded)
             {
@@ -1350,6 +1370,9 @@ namespace osu.Game
 
             peersuMapRequestAudioBeatmap = null;
             peersuMapRequestAudioPreview = null;
+
+            // any loop-cycle state belonged to the request preview's clip — drop it before the restore swap.
+            resetPeersuPreviewLoopState();
 
             if (cancelStream && remotePreview != null)
                 peersuAssetRelay?.CancelPreviewStream(remotePreview.Md5Hash);
@@ -1558,9 +1581,13 @@ namespace osu.Game
                 // keep the preview offset in sync with the host's clip cut point.
                 preview.Metadata.PreviewTime = state.PreviewTime;
                 setPeersuGlobalBeatmap(preview);
+
+                // cached-clip starts fade in over 500 ms like any other streamed-preview start.
+                MusicController.PeersuNextFadeInOverrideMs = peersu_preview_fade_ms;
                 MusicController.ReloadCurrentTrack();
                 applyPeersuPreviewRestartPoint(preview, peersuAssetRelay.GetCachedClipResumeOffset(state.BeatmapMD5Hash));
                 MusicController.Play(restart: true, requestedByUser: false);
+                ensurePeersuPreviewLoopWatchdog();
 
                 Logger.Log($"Peersu!: preview clip for {state.BeatmapMD5Hash} already cached — hot-swapped without re-transferring.");
             }
@@ -1621,9 +1648,13 @@ namespace osu.Game
                 && MusicController.IsTemporaryTrack(requestPreview))
             {
                 requestPreview.Metadata.PreviewTime = resumeOffsetMs;
+
+                // first streamed slice fades in over 500 ms (the reload's crossfade consumes the override).
+                MusicController.PeersuNextFadeInOverrideMs = peersu_preview_fade_ms;
                 MusicController.ReloadTemporaryTrack(requestPreview);
                 applyPeersuPreviewRestartPoint(requestPreview, resumeOffsetMs);
                 MusicController.Play(restart: true, requestedByUser: false);
+                ensurePeersuPreviewLoopWatchdog();
 
                 Logger.Log($"Peersu!: hot-swapped map-request preview audio for {md5Hash}; restarting from {resumeOffsetMs} ms.");
                 return;
@@ -1639,6 +1670,9 @@ namespace osu.Game
             // into the clip's own timeline via the track's RestartPoint.
             preview.Metadata.PreviewTime = resumeOffsetMs;
 
+            // first streamed slice fades in over 500 ms (the reload's crossfade consumes the override).
+            MusicController.PeersuNextFadeInOverrideMs = peersu_preview_fade_ms;
+
             // rebuild the audio source (virtual → clip)…
             MusicController.ReloadCurrentTrack();
 
@@ -1648,6 +1682,7 @@ namespace osu.Game
             applyPeersuPreviewRestartPoint(preview, resumeOffsetMs);
 
             MusicController.Play(restart: true, requestedByUser: false);
+            ensurePeersuPreviewLoopWatchdog();
 
             Logger.Log($"Peersu!: hot-swapped preview track for {md5Hash}; restarting playback from {resumeOffsetMs} ms.");
         }
@@ -1785,6 +1820,147 @@ namespace osu.Game
             peersuHandoffTask = null;
             peersuHandoffTrack = null;
             peersuHandoffMd5Hash = null;
+
+            // any track swap cancels the in-flight fade state: a reload installs a fresh DrawableTrack whose
+            // volume is owned by MusicController's crossfade again, so the loop watchdog must re-detect the
+            // final-500 ms window on the new instance instead of keeping stale fade-out bookkeeping.
+            peersuLoopFadingOut = false;
+        }
+
+        /// <summary>
+        /// Peersu!: starts the streamed-preview fade/loop watchdog if it isn't running yet. The watchdog owns
+        /// the end-of-track cycle for remote co-op previews (song-select mirror and map-request preview):
+        /// fade out over the clip's final 500 ms, wait 1 s of silence, then restart from the preview point
+        /// with a 500 ms fade-in. Called from every entry point that starts streamed-preview playback; the
+        /// first start fades in through MusicController (PeersuNextFadeInOverrideMs), loop restarts ramp here.
+        /// </summary>
+        private void ensurePeersuPreviewLoopWatchdog()
+        {
+            peersuPreviewLoopWatchdog ??= Scheduler.AddDelayed(peersuPreviewLoopWatchdogTick, 100, true);
+        }
+
+        /// <summary>
+        /// Peersu! watchdog tick (update thread): drives the preview loop cycle on whatever streamed clip is
+        /// currently playing. Completion is position-based so it also works when track control is disabled,
+        /// and a user pause mid-clip never triggers it. The silent virtual fallback and owned-map request
+        /// previews are skipped — only relayed clips participate.
+        /// </summary>
+        private void peersuPreviewLoopWatchdogTick()
+        {
+            // an owned-map request preview plays the full local track with vanilla BASS looping — no cycle.
+            if (peersuMapRequestAudioBeatmap != null && peersuMapRequestAudioPreview == null
+                && MusicController.IsTemporaryTrack(peersuMapRequestAudioBeatmap))
+            {
+                resetPeersuPreviewLoopState();
+                return;
+            }
+
+            var activeRemote = peersuMapRequestAudioPreview != null && MusicController.IsTemporaryTrack(peersuMapRequestAudioPreview)
+                ? peersuMapRequestAudioPreview
+                : Beatmap.Value as RemoteCoopWorkingBeatmap;
+
+            // no streamed clip for the active preview yet (virtual-fallback phase or selection moved on).
+            if (activeRemote == null || !peersuAssetRelay.HasCachedClip(activeRemote.Md5Hash))
+            {
+                resetPeersuPreviewLoopState();
+                return;
+            }
+
+            var track = MusicController.CurrentTrack;
+
+            if (track == null || !track.TrackLoaded || track.Length <= 0)
+                return;
+
+            double remainingMs = track.Length - track.CurrentTime;
+
+            // fade out over the clip's final 500 ms so the loop restart never clicks or cuts abruptly.
+            if (!peersuLoopFadingOut && track.IsRunning && remainingMs <= peersu_preview_fade_ms)
+            {
+                peersuLoopFadingOut = true;
+                startPeersuPreviewVolumeRamp(track, 0, Math.Max(50, remainingMs));
+                Logger.Log($"Peersu!: preview reached its final {peersu_preview_fade_ms} ms ({Math.Max(0, remainingMs) / 1000:F2}s left) — fading out before the loop pause.");
+            }
+
+            // completion: the unlooped clip stopped at its end. The guard window keeps a restart we just
+            // issued from re-firing inside RestartAsync's brief stopped window (the track is running again
+            // well before it elapses; streamed clips are never shorter than this).
+            if (!track.IsRunning && remainingMs <= 1 && !MusicController.UserPauseRequested
+                && Environment.TickCount64 - peersuLoopLastRestartTick > peersu_loop_pause_ms + peersu_preview_fade_ms)
+            {
+                string md5 = activeRemote.Md5Hash;
+
+                Logger.Log($"Peersu!: preview for {md5} reached the end of its streamed clip — pausing {(peersu_loop_pause_ms / 1000):F0}s before looping back to the preview point.");
+
+                peersuLoopRestartWait = Scheduler.AddDelayed(() =>
+                {
+                    peersuLoopRestartWait = null;
+
+                    // selection moved on or a handoff swapped the clip while waiting — the new cycle takes over.
+                    if (!ReferenceEquals(MusicController.CurrentTrack, track))
+                        return;
+
+                    if (MusicController.UserPauseRequested)
+                    {
+                        // user paused during the loop pause: park at the preview point at full volume instead
+                        // of yanking playback back on — resuming then restarts the preview cleanly.
+                        track.Seek(track.RestartPoint);
+                        track.Volume.Value = 1;
+                        peersuLoopFadingOut = false;
+                        Logger.Log("Peersu!: preview loop held by user pause — rewound to the preview point without restarting.");
+                        return;
+                    }
+
+                    MusicController.Play(restart: true, requestedByUser: false);
+                    startPeersuPreviewVolumeRamp(track, 1, peersu_preview_fade_ms);
+                    peersuLoopLastRestartTick = Environment.TickCount64;
+
+                    Logger.Log($"Peersu!: preview for {md5} looped back to the preview point with a {peersu_preview_fade_ms / 1000:F1}s fade-in.");
+                }, peersu_loop_pause_ms);
+            }
+        }
+
+        /// <summary>
+        /// Peersu!: linearly ramps the track's volume to <paramref name="target"/> over
+        /// <paramref name="durationMs"/> — update-thread scheduler ticks writing the bindable directly (no
+        /// framework transform, so it can never fight MusicController's own crossfades). Any previous ramp is
+        /// cancelled first; every tick re-checks that the track is still the current one.
+        /// </summary>
+        private void startPeersuPreviewVolumeRamp(DrawableTrack track, double target, double durationMs)
+        {
+            cancelPeersuPreviewLoopRamp();
+
+            double start = track.Volume.Value;
+            long startedAt = Environment.TickCount64;
+
+            peersuLoopVolumeRamp = Scheduler.AddDelayed(() =>
+            {
+                // a swap (selection change, handoff reload) orphans this ramp — drop it.
+                if (!ReferenceEquals(MusicController.CurrentTrack, track))
+                {
+                    cancelPeersuPreviewLoopRamp();
+                    return;
+                }
+
+                double progress = Math.Min(1, (double)(Environment.TickCount64 - startedAt) / durationMs);
+                track.Volume.Value = start + (target - start) * progress;
+
+                if (progress >= 1)
+                    cancelPeersuPreviewLoopRamp();
+            }, 16, true);
+        }
+
+        private void cancelPeersuPreviewLoopRamp()
+        {
+            peersuLoopVolumeRamp?.Cancel();
+            peersuLoopVolumeRamp = null;
+        }
+
+        private void resetPeersuPreviewLoopState()
+        {
+            cancelPeersuPreviewLoopRamp();
+            peersuLoopRestartWait?.Cancel();
+            peersuLoopRestartWait = null;
+            peersuLoopFadingOut = false;
         }
 
         /// <summary>
@@ -2368,6 +2544,11 @@ namespace osu.Game
             peersuGameplaySync?.Dispose();
             peersuInputSync?.Dispose();
             peersuSongSelectSync?.Dispose();
+
+            // Peersu!: stop the streamed-preview fade/loop watchdog and any in-flight ramp/pause delegate.
+            peersuPreviewLoopWatchdog?.Cancel();
+            peersuPreviewLoopWatchdog = null;
+            resetPeersuPreviewLoopState();
 
             // GOALS.md Part 4: stop watching the DA mod and drop any pending sync broadcast.
             peersuDaPushHandle?.Cancel();

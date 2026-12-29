@@ -42,6 +42,14 @@ namespace osu.Game.Overlays
         public const double DELAY_BEFORE_FADE = 30;
 
         /// <summary>
+        /// Peersu!: when set, the next track change fades its track in over this many milliseconds instead
+        /// of the built-in fade time — used for streamed preview starts, which fade in over 500 ms. The
+        /// value is consumed (and cleared) by the next <see cref="changeTrack(Track)"/>, so a reload that
+        /// never happens falls back to the default fade on some later change instead of sticking silent.
+        /// </summary>
+        public double? PeersuNextFadeInOverrideMs { get; set; }
+
+        /// <summary>
         /// Whether the user has requested the track to be paused. Use <see cref="IsPlaying"/> to determine whether the track is still playing.
         /// </summary>
         public bool UserPauseRequested { get; private set; }
@@ -585,6 +593,10 @@ namespace osu.Game.Overlays
             const double track_fade_in_time = 220;
             const double track_fade_out_time = 150;
 
+            // Peersu!: streamed preview starts request a longer (500 ms) fade-in; handoffs keep the default.
+            double fade_in_time = PeersuNextFadeInOverrideMs ?? track_fade_in_time;
+            PeersuNextFadeInOverrideMs = null;
+
             var queuedTrack = new DrawableTrack(track);
             queuedTrack.Completed += onTrackCompleted;
             var lastTrack = CurrentTrack;
@@ -596,7 +608,7 @@ namespace osu.Game.Overlays
 
             queuedTrack.Volume.Value = 0;
             AddInternal(queuedTrack);
-            queuedTrack.Delay(DELAY_BEFORE_FADE).VolumeTo(1, track_fade_in_time);
+            queuedTrack.Delay(DELAY_BEFORE_FADE).VolumeTo(1, fade_in_time);
         }
 
         private void onTrackCompleted()
@@ -604,15 +616,14 @@ namespace osu.Game.Overlays
             if (!CurrentTrack.Looping && !beatmap.Disabled && AllowTrackControl.Value)
             {
                 // Peersu!: while mirroring a co-op host, the auto-skip must never replace the host's
-                // selection with a random local track — restart the remote preview's track from its
-                // restart point instead (the relayed clip is meant to loop; the virtual fallback just
-                // continues silently until the clip hot-swaps in). Without this guard a completed
-                // unlooped preview track silently overwrote the mirror, which is why the mirrored
-                // preview audio could stop mid-session.
+                // selection with a random local track. Do NOT restart here either — the OsuGameBase
+                // preview-loop watchdog owns the end-of-track cycle (fade out over the final 500 ms →
+                // 1 s of silence → restart from the preview point with a 500 ms fade-in), so restarting
+                // immediately would cut the pause short and skip the fade-in. Without this guard a
+                // completed unlooped preview track silently overwrote the mirror instead.
                 if (peersuSession?.IsCoopSessionActive == true && beatmap.Value is RemoteCoopWorkingBeatmap)
                 {
-                    Logger.Log($"{nameof(MusicController)} remote preview track completed while mirroring — restarting it instead of skipping to a local track.");
-                    CurrentTrack.RestartAsync();
+                    Logger.Log($"{nameof(MusicController)} remote preview track reached its end while mirroring — leaving the loop restart to the peersu! preview-loop watchdog.");
                     return;
                 }
 

@@ -1111,7 +1111,7 @@ namespace osu.Game.Online.Steam
         internal static bool IsThumbnailRecentlyReceived(Dictionary<string, long> receivedAt, string md5Hash, long nowMs)
             => receivedAt.TryGetValue(md5Hash, out long received) && nowMs - received < ThumbnailRecentCooldownMs;
 
-        /// <summary>Returns a fresh loopable track for the cached relayed clip of <paramref name="md5Hash"/>, or null when not cached.</summary>
+        /// <summary>Returns the cached relayed clip track for <paramref name="md5Hash"/>, or null when not cached.</summary>
         public Track GetCachedClipTrack(string md5Hash)
         {
             if (string.IsNullOrEmpty(md5Hash))
@@ -1323,68 +1323,102 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
-        /// Cuts slice <paramref name="sliceIndex"/> of the preview window of <paramref name="source"/>: the
-        /// frame-aligned audio window <c>[previewTimeMs + sliceIndex * PreviewSliceLengthMs,
-        /// previewTimeMs + (sliceIndex + 1) * PreviewSliceLengthMs)</c>, never exceeding
-        /// <see cref="PreviewMaxBytes"/> bytes (whole trailing frames are dropped until it fits). The same
-        /// (file, preview time, slice index) always yields the same slice, so retries and duplicate requests
-        /// stay consistent. Returns null when the slice index is past the end of the audio, or the file
-        /// cannot be frame-parsed — the caller then serves the whole-file fallback slice instead.
+        /// Cuts slice <paramref name="sliceIndex"/> of the preview window of <paramref name="source"/> using
+        /// deterministic cumulative packing: slices 0..N greedily take whole MP3 frames while the packed
+        /// duration stays within <see cref="PreviewSliceLengthMs"/> and the packed bytes stay within
+        /// <see cref="PreviewMaxBytes"/> (a slice always keeps at least one frame, so even a single oversized
+        /// frame ships on its own). Because every slice is capped independently instead of being cut from a
+        /// fixed grid window, the concatenated slices tile the window [previewTimeMs, EOF) exactly — no gaps
+        /// even when high-bitrate files hit the byte cap mid-window. The same (file, preview time, slice
+        /// index) always yields the same slice, so retries and duplicate requests stay consistent. Returns
+        /// null when the slice index is past the end of the audio, or the file cannot be frame-parsed — the
+        /// caller then serves the whole-file fallback slice instead.
         /// </summary>
         internal static PreviewSlice extractSlice(HostAudioSource source, int previewTimeMs, int sliceIndex)
         {
             if (source.FrameCount == 0 || sliceIndex < 0)
                 return null;
 
-            double windowStartMs = Math.Max(0, previewTimeMs) + (double)sliceIndex * PreviewSliceLengthMs;
-            double windowEndMs = windowStartMs + PreviewSliceLengthMs;
+            double windowStartMs = Math.Max(0, previewTimeMs);
 
+            // the window starts inside this frame — cut at its boundary so slices never overlap.
             int startFrame = -1;
-            int endFrameExclusive = -1;
-            double frameStartMs = 0;
-
-            for (int i = 0; i < source.FrameCount; i++)
             {
-                double frameEndMs = frameStartMs + source.FrameDurationsMs[i];
+                double frameStartMs = 0;
 
-                // the window starts inside this frame — cut at its boundary so slices never overlap.
-                if (startFrame < 0 && frameEndMs > windowStartMs)
-                    startFrame = i;
-
-                if (startFrame >= 0)
+                for (int i = 0; i < source.FrameCount; i++)
                 {
-                    endFrameExclusive = i + 1;
-
-                    if (frameEndMs >= windowEndMs)
+                    if (frameStartMs + source.FrameDurationsMs[i] > windowStartMs)
+                    {
+                        startFrame = i;
                         break;
+                    }
+
+                    frameStartMs += source.FrameDurationsMs[i];
+                }
+            }
+
+            if (startFrame < 0)
+                return null; // the preview point is past the end of the audio.
+
+            // replay every slice from the window start up to (and including) the requested one, packing
+            // frames greedily under both caps — pure function of the frame table, so it stays deterministic.
+            int currentSlice = 0;
+            int requestedStartFrame = -1;
+            int requestedEndFrameExclusive = -1;
+            double msInSlice = 0;
+            long bytesInSlice = 0;
+
+            for (int i = startFrame; i < source.FrameCount; i++)
+            {
+                double frameDur = source.FrameDurationsMs[i];
+                long frameBytes = source.FrameEnds[i] - source.FrameOffsets[i];
+
+                bool wouldOverflow = msInSlice > 0
+                                     && (msInSlice + frameDur > PreviewSliceLengthMs || bytesInSlice + frameBytes > PreviewMaxBytes);
+
+                if (wouldOverflow)
+                {
+                    if (currentSlice == sliceIndex)
+                    {
+                        requestedEndFrameExclusive = i; // this frame belongs to the next slice.
+                        break;
+                    }
+
+                    currentSlice++;
+                    msInSlice = 0;
+                    bytesInSlice = 0;
                 }
 
-                frameStartMs = frameEndMs;
+                if (requestedStartFrame < 0 && currentSlice == sliceIndex)
+                    requestedStartFrame = i;
+
+                msInSlice += frameDur;
+                bytesInSlice += frameBytes;
             }
 
-            if (startFrame < 0 || endFrameExclusive <= startFrame)
-                return null; // slice window is past the end of the audio.
+            if (requestedStartFrame < 0)
+                return null; // the slice index is past the end of the audio.
 
-            // cap the slice at the single-message transfer budget: drop whole trailing frames until it fits.
-            int sliceEnd = source.FrameEnds[endFrameExclusive - 1];
+            if (requestedEndFrameExclusive < 0)
+                requestedEndFrameExclusive = source.FrameCount; // ran to EOF without overflowing → last slice.
 
-            while (sliceEnd - source.FrameOffsets[startFrame] > PreviewMaxBytes && endFrameExclusive > startFrame + 1)
-            {
-                endFrameExclusive--;
-                sliceEnd = source.FrameEnds[endFrameExclusive - 1];
-            }
+            double startMsInWindow = 0;
+
+            for (int i = startFrame; i < requestedStartFrame; i++)
+                startMsInWindow += source.FrameDurationsMs[i];
 
             double sliceDurationMs = 0;
 
-            for (int i = startFrame; i < endFrameExclusive; i++)
+            for (int i = requestedStartFrame; i < requestedEndFrameExclusive; i++)
                 sliceDurationMs += source.FrameDurationsMs[i];
 
-            var data = new byte[sliceEnd - source.FrameOffsets[startFrame]];
-            Buffer.BlockCopy(source.Data, source.FrameOffsets[startFrame], data, 0, data.Length);
+            var data = new byte[source.FrameEnds[requestedEndFrameExclusive - 1] - source.FrameOffsets[requestedStartFrame]];
+            Buffer.BlockCopy(source.Data, source.FrameOffsets[requestedStartFrame], data, 0, data.Length);
 
-            // window-cut slices start at the window start (clip sample 0 == original preview time for slice 0);
-            // resume offset is 0 because the streamer concatenates slices from the window start.
-            return new PreviewSlice(sliceIndex, data, (int)windowStartMs - Math.Max(0, previewTimeMs), (int)sliceDurationMs, 0, endFrameExclusive >= source.FrameCount);
+            // window-cut slices concatenate from the window start (clip sample 0 == original preview time for
+            // slice 0), so the resume offset stays 0 and StartMs is the slice's true cumulative position.
+            return new PreviewSlice(sliceIndex, data, (int)Math.Round(startMsInWindow), (int)sliceDurationMs, 0, requestedEndFrameExclusive >= source.FrameCount);
         }
 
         #endregion
@@ -1417,7 +1451,7 @@ namespace osu.Game.Online.Steam
             public readonly int Index;
             public readonly byte[] Data;
 
-            /// <summary>Offset (ms) of the slice inside the preview window (slice 0 starts at 0).</summary>
+            /// <summary>Cumulative offset (ms) of the slice inside the preview window — the summed duration of all preceding slices (slice 0 starts at 0).</summary>
             public readonly int StartMs;
 
             /// <summary>Duration (ms) of the audio contained in the slice.</summary>
