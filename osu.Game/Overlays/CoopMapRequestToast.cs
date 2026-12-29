@@ -130,6 +130,7 @@ namespace osu.Game.Overlays
             session.MapRequestAccepted += onMapRequestAccepted;
             session.MapRequestDenied += onMapRequestDenied;
             session.MapRequestTimedOut += onMapRequestTimedOut;
+            session.PeerConnectionLost += onPeerConnectionLost;
         }
 
         protected override void Update()
@@ -149,6 +150,7 @@ namespace osu.Game.Overlays
             session.MapRequestAccepted -= onMapRequestAccepted;
             session.MapRequestDenied -= onMapRequestDenied;
             session.MapRequestTimedOut -= onMapRequestTimedOut;
+            session.PeerConnectionLost -= onPeerConnectionLost;
         }
 
         // Session events fire on the update thread; invoke directly so transforms can show this hidden panel.
@@ -158,7 +160,11 @@ namespace osu.Game.Overlays
 
         private void onMapRequestDenied() => ShowResult(false);
 
-        private void onMapRequestTimedOut() => ShowTimedOut();
+        private void onMapRequestTimedOut() => ShowCompactNotice("Request timed out", 1500);
+
+        // Disconnect safety net: the connection dropped (or this side left) — overwrite whatever request
+        // UI is showing with a compact "Peer disconnected"/"Disconnected" notice held for 3 s.
+        private void onPeerConnectionLost(bool isLocal) => ShowCompactNotice(isLocal ? "Disconnected" : "Peer disconnected", 3000);
 
         private void onCancelClicked()
         {
@@ -202,33 +208,37 @@ namespace osu.Game.Overlays
         }
 
         /// <summary>
-        /// Timeout rule: the request went unanswered for 15 s. Both players' panels switch to this compact
-        /// sender-style display — "Request timed out" with an orange exclamation point (same styling as the
-        /// accept/deny icons) — held for 1.5 s while the session still counts the request as active, then closed.
+        /// Compact notice display shared by the timeout rule and the disconnect safety net: an orange
+        /// exclamation beside a short message, held for holdMs while the session still counts any request
+        /// as active. When this side's panel was hidden (the receiver's request UI is the big overlay) it
+        /// slides in from the right edge and rests at exactly the sender panel's coordinates — the old
+        /// entrance faded the panel in while parked off-screen, so the receiver never saw it properly;
+        /// when already showing (sender) it just switches content in place.
         /// </summary>
-        private void ShowTimedOut()
+        private void ShowCompactNotice(string text, int holdMs)
         {
             bool wasHidden = state == ToastState.Hidden;
 
+            autoHideTask?.Cancel();
             state = ToastState.Result;
             spinner.Alpha = 0;
             cancelButton.Alpha = 0;
             resultIcon.Icon = FontAwesome.Solid.Exclamation;
             resultIcon.Colour = Color4.Orange;
             resultIcon.Alpha = 1;
-            statusText.Text = "Request timed out";
+            statusText.Text = text;
+            cancelButton.Width = statusText.DrawWidth + 23;
 
-            // the receiver's toast never slid in (its prompt was the big overlay) — bring it on-screen so the
-            // timed-out display is actually visible; the sender's panel is already showing and just switches.
+            // same entrance as ShowPending: teleport off-screen, fade in while sliding to the resting X=0
+            // anchor — identical final coordinates on both players.
             if (wasHidden)
-                this.MoveToX(Width, 0).FadeIn(150, Easing.Out);
+                this.MoveToX(Width, 0).FadeIn(150, Easing.Out).MoveToX(0, 300, Easing.Out);
 
-            autoHideTask?.Cancel();
             autoHideTask = Scheduler.AddDelayed(() =>
             {
                 if (state == ToastState.Result)
                     HideToast();
-            }, 1500);
+            }, holdMs);
         }
 
         private void HideToast()

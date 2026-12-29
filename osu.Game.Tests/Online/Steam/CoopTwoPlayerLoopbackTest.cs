@@ -36,9 +36,10 @@ namespace osu.Game.Tests.Online.Steam
     /// <item>orphaned-round prevention: pre-gameplay abort notification and completion-watchdog
     ///       self-heal so a round can never stay stuck active (stuck-round regression),</item>
     /// <item>free-mode map-request lifecycle: md5 beatmap identity round-trips for recipient
-    ///       adoption, unanswered incoming prompts self-dismiss and free both sides, late accepts
-    ///       after expiry are dropped, and only the requester may broadcast the round start
-    ///       (free-mode load chain),</item>
+    ///       adoption, unanswered prompts end only via sender-cancel/deny/timeout (no stray self-dismiss
+    ///       deny), late accepts after expiry are dropped, a dropped connection ends any in-flight request
+    ///       on both sides with local-vs-remote disconnect notices, and only the requester may broadcast
+    ///       the round start (free-mode load chain),</item>
     /// <item>steam startup-watchdog safety: the process probe never throws and session
     ///       re-initialisation is idempotent (GOALS.md Part 3).</item>
     /// </list>
@@ -366,14 +367,15 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
-        /// Bugfix (free-mode load deadlock): an incoming prompt the player never answers self-dismisses
-        /// after <see cref="SteamP2PSession.IncomingMapRequestTimeoutMs"/> — it fires
-        /// <see cref="SteamP2PSession.MapRequestDismissed"/>, notifies the requester (which is freed
-        /// immediately instead of waiting out its own watchdog), and the dismissing side stays fully
-        /// unblocked: it can send its own map request right away and the peer accepts it.
+        /// Cancel whitelist regression: an unanswered incoming prompt must never end the request early. The
+        /// old receiver-side self-dismiss backstop sent a DENY while the requester was still waiting, which
+        /// surfaced on the sender as a stray red X next to "Map request sent" for prompts the receiver never
+        /// even answered in time. Now the prompt stays up until answered, cancelled by the peer, timed out
+        /// by the peer's expiry message, or dropped with the connection — and after a sender cancel both
+        /// sides are freed so a follow-up request flows.
         /// </summary>
         [Test]
-        public void Test_IncomingPromptSelfDismissFreesBothSides()
+        public void Test_UnansweredIncomingPromptNeverEndsRequestEarly()
         {
             var request = new CoopMapRequestInfo
             {
@@ -382,37 +384,92 @@ namespace osu.Game.Tests.Online.Steam
                 Title = "Ignored Prompt",
             };
 
-            // shrink the receiver-side watchdog; the requester's own watchdog stays long so this test
-            // proves the self-dismiss deny frees the requester early rather than via expiry.
-            clientSession.IncomingMapRequestTimeoutMs = 200;
-
-            bool dismissedNotified = false;
             bool hostDeniedNotified = false;
-            clientSession.MapRequestDismissed += () => dismissedNotified = true;
+            bool clientDismissedNotified = false;
             hostSession.MapRequestDenied += () => hostDeniedNotified = true;
+            clientSession.MapRequestDismissed += () => clientDismissedNotified = true;
 
             Assert.That(hostSession.SendMapRequest(request), Is.True);
             PumpUntil(() => clientSession.IncomingMapRequestPending);
 
-            // the client never answers — its watchdog must self-dismiss the prompt.
-            Pump(600);
+            // the client never answers — pump well past any former backstop window: nothing may end.
+            Pump(2000);
 
-            Assert.That(dismissedNotified, Is.True, "unanswered incoming prompt must self-dismiss");
-            Assert.That(clientSession.IncomingMapRequestPending, Is.False, "self-dismiss frees the receiver's prompt flag");
+            Assert.That(hostDeniedNotified, Is.False, "an unanswered prompt must never send a stray deny");
+            Assert.That(clientDismissedNotified, Is.False, "an unanswered prompt must not self-dismiss");
+            Assert.That(hostSession.MapRequestActive, Is.True, "request stays active until cancel/deny/timeout");
+            Assert.That(clientSession.IncomingMapRequestPending, Is.True, "prompt stays up until answered or cancelled");
 
-            // the self-dismiss notifies the requester, which is freed immediately (no expiry wait).
-            PumpUntil(() => hostDeniedNotified);
-            Assert.That(hostDeniedNotified, Is.True, "self-dismiss must notify the requester");
-            Assert.That(hostSession.MapRequestActive, Is.False, "requester lock freed by the self-dismiss notify");
+            // sender cancel frees both sides and a follow-up request flows.
+            hostSession.CancelMapRequest();
+            PumpUntil(() => !clientSession.IncomingMapRequestPending);
+            Assert.That(clientSession.IncomingMapRequestPending, Is.False, "cancel must free the receiver's prompt flag");
 
-            // the dismissing side is fully unblocked: a fresh request from it is accepted by the peer.
             var followUp = new CoopMapRequestInfo { BeatmapId = 556, SetOrderId = 5560, Title = "Follow-Up" };
             CoopMapRequestInfo? followUpReceived = null;
             hostSession.MapRequestReceived += info => followUpReceived = info;
 
-            Assert.That(clientSession.SendMapRequest(followUp), Is.True, "self-dismissed side must not stay locked");
+            Assert.That(clientSession.SendMapRequest(followUp), Is.True, "cancelled side must not stay locked");
             PumpUntil(() => followUpReceived != null);
-            Assert.That(followUpReceived, Is.Not.Null, "peer must accept the follow-up request after self-dismiss");
+            Assert.That(followUpReceived, Is.Not.Null, "peer must accept the follow-up request after cancel");
+        }
+
+        /// <summary>
+        /// Disconnect safety net: when a player leaves mid-request, any in-flight map request ends early on
+        /// both sides. The leaving side raises PeerConnectionLost(true) locally (its panel shows
+        /// "Disconnected"); the surviving side raises PeerConnectionLost(false) ("Peer disconnected") plus a
+        /// MapRequestDismissed that hides its prompt and frees its locks — a dropped peer can never leave
+        /// either side stuck holding a request.
+        /// </summary>
+        [Test]
+        public void Test_PeerDisconnectEndsInFlightMapRequestOnBothSides()
+        {
+            var request = new CoopMapRequestInfo
+            {
+                BeatmapId = 888,
+                SetOrderId = 8880,
+                Title = "Dropped Request",
+            };
+
+            bool? hostLostFlag = null;
+            bool? clientLostFlag = null;
+            bool hostDismissedNotified = false;
+            hostSession.PeerConnectionLost += isLocal => hostLostFlag = isLocal;
+            clientSession.PeerConnectionLost += isLocal => clientLostFlag = isLocal;
+            hostSession.MapRequestDismissed += () => hostDismissedNotified = true;
+
+            Assert.That(hostSession.SendMapRequest(request), Is.True);
+            PumpUntil(() => clientSession.IncomingMapRequestPending);
+
+            // the client player leaves — its side notices locally, the host notices as a peer drop.
+            clientSession.Leave();
+            PumpUntil(() => hostLostFlag != null && clientLostFlag != null);
+
+            Assert.That(hostLostFlag, Is.EqualTo(false), "surviving side must see a remote disconnect");
+            Assert.That(clientLostFlag, Is.EqualTo(true), "leaving side must see its own teardown as local");
+            Assert.That(hostDismissedNotified, Is.True, "host's in-flight request ends with the drop");
+            Assert.That(hostSession.MapRequestActive, Is.False, "dropped peer frees the sender lock");
+            Assert.That(clientSession.IncomingMapRequestPending, Is.False, "leaving side clears its prompt flag");
+        }
+
+        /// <summary>
+        /// Disconnect safety net with no active request: the notice still fires on both sides (the compact
+        /// "Peer disconnected"/"Disconnected" panels appear whenever a peer disconnects) and no stale
+        /// dismiss event is raised for a request that never existed.
+        /// </summary>
+        [Test]
+        public void Test_PeerDisconnectWithoutActiveRequestStillNotifiesBothSides()
+        {
+            bool? hostLostFlag = null;
+            bool dismissedNotified = false;
+            hostSession.PeerConnectionLost += isLocal => hostLostFlag = isLocal;
+            hostSession.MapRequestDismissed += () => dismissedNotified = true;
+
+            clientSession.Leave();
+            PumpUntil(() => hostLostFlag != null);
+
+            Assert.That(hostLostFlag, Is.EqualTo(false), "surviving side must see a remote disconnect");
+            Assert.That(dismissedNotified, Is.False, "no request in flight — nothing to dismiss");
         }
 
         /// <summary>

@@ -65,6 +65,7 @@ namespace osu.Game.Overlays
         private OsuSpriteText artistText;
         private OsuSpriteText metaText;
         private string displayedMd5 = string.Empty;
+        private bool promptShowing;
         private CoopMapRequestInfo currentRequest;
         private RemoteCoopWorkingBeatmap requestBackgroundBeatmap;
         private CancellationTokenSource starDifficultyCancellationSource;
@@ -208,6 +209,7 @@ namespace osu.Game.Overlays
             session.MapRequestCancelled += onMapRequestCancelled;
             session.MapRequestDismissed += onMapRequestDismissed;
             session.MapRequestTimedOut += onMapRequestTimedOut;
+            session.PeerConnectionLost += onPeerConnectionLost;
 
             if (assetRelay != null)
                 assetRelay.ThumbnailReceived += onThumbnailReceived;
@@ -225,6 +227,7 @@ namespace osu.Game.Overlays
             session.MapRequestCancelled -= onMapRequestCancelled;
             session.MapRequestDismissed -= onMapRequestDismissed;
             session.MapRequestTimedOut -= onMapRequestTimedOut;
+            session.PeerConnectionLost -= onPeerConnectionLost;
 
             if (assetRelay != null)
                 assetRelay.ThumbnailReceived -= onThumbnailReceived;
@@ -256,6 +259,19 @@ namespace osu.Game.Overlays
         private void onMapRequestTimedOut()
         {
             Logger.Log("Peersu!: overlay event MapRequestTimedOut fired — hiding prompt; compact timed-out panel takes over.", level: LogLevel.Verbose);
+            HideOverlay();
+        }
+
+        /// <summary>
+        /// Disconnect safety net: the connection dropped (or this side left) — hide the recipient prompt so
+        /// it can never outlive the peer it was asked about; the compact toast shows the disconnect notice.
+        /// </summary>
+        private void onPeerConnectionLost(bool isLocal)
+        {
+            if (!promptShowing)
+                return;
+
+            Logger.Log("Peersu!: peer connection lost — recipient prompt hidden (disconnect notice takes over).", level: LogLevel.Verbose);
             HideOverlay();
         }
 
@@ -293,6 +309,7 @@ namespace osu.Game.Overlays
                 .FadeIn(200, Easing.Out)
                 .MoveToX(0, 350, Easing.Out);
 
+            promptShowing = true;
             Logger.Log($"Peersu!: recipient prompt is now SHOWING ('{info.Title}' — FadeIn started).", level: LogLevel.Verbose);
         }
 
@@ -447,6 +464,7 @@ namespace osu.Game.Overlays
 
         private void HideOverlay()
         {
+            promptShowing = false;
             starDifficultyCancellationSource?.Cancel();
             this.MoveToX(Width, 350, Easing.Out)
                 .FadeOut(200, Easing.Out);

@@ -27,9 +27,9 @@ for ($i = $headerIdx + 1; $i -lt $lines.Count; $i++) {
 
 if ($entryIndices.Count -lt 10) { exit 0 }
 
-# Archive oldest 8 entries to PROGRESS.md and keep newest 2 in AGENTS.md
-$toArchive = $entryIndices[0..7] | ForEach-Object { $lines[$_] }
-$toRemoveSet = [System.Collections.Generic.HashSet[int]]::new([int[]]$entryIndices[0..7])
+# Archive the oldest 8 entries (last 8 bullets - this file is newest-first) to PROGRESS.md and keep the newest 2 in AGENTS.md
+$toArchive = $entryIndices[-8..-1] | ForEach-Object { $lines[$_] }
+$toRemoveSet = [System.Collections.Generic.HashSet[int]]::new([int[]]$entryIndices[-8..-1])
 
 if (-not (Test-Path $progressPath)) {
     Set-Content -Path $progressPath -Value "# PROGRESS.md - Archived Log Entries`n" -Encoding UTF8

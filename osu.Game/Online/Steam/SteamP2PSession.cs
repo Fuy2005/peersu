@@ -148,18 +148,10 @@ namespace osu.Game.Online.Steam
         /// side's answer. Kept separate from the outgoing <see cref="MapRequestActive"/> lock so an
         /// unanswered incoming prompt can never block this side's own outgoing map requests — the old
         /// shared flag meant a prompt the player never answered left every later local start attempt
-        /// rejected for the rest of the session. Cleared by answering, by the peer's cancel/expiry, or by
-        /// <see cref="IncomingMapRequestTimeoutMs"/> passing without an answer.
+        /// rejected for the rest of the session. Cleared by answering, by the peer's cancel/timeout
+        /// message, or when the connection drops (a dropped peer never leaves a stale prompt behind).
         /// </summary>
         public bool IncomingMapRequestPending => incomingMapRequestPending;
-
-        /// <summary>
-        /// Window an incoming map request stays unanswered before it self-dismisses (fires
-        /// <see cref="MapRequestDismissed"/>). Generous on purpose: the outgoing side runs its own shorter
-        /// timeout (<see cref="MapRequestTimeoutMs"/>) and notifies this side with a timeout message long
-        /// before this backstop fires.
-        /// </summary>
-        public int IncomingMapRequestTimeoutMs { get; set; } = 30000;
 
         private bool incomingMapRequestPending;
         private int incomingMapRequestGeneration;
@@ -200,13 +192,20 @@ namespace osu.Game.Online.Steam
         public event Action MapRequestTimedOut;
 
         /// <summary>
-        /// Bugfix (free-mode load deadlock): raised on the update thread when an INCOMING map request
-        /// this side never answered self-dismisses after <see cref="IncomingMapRequestTimeoutMs"/>. The
-        /// recipient-side overlay hides and the incoming pending flag clears — the old shared outgoing
-        /// lock meant an unanswered prompt blocked every later local start attempt for the rest of the
-        /// session.
+        /// Raised on the update thread when an in-flight map request is ended by a session-level drop
+        /// (see <see cref="PeerConnectionLost"/>): the recipient-side overlay hides and the incoming
+        /// pending flag clears. Never raised for normal play — a request may only end via sender-cancel,
+        /// receiver-deny or the timeout rule; this event exists so a dropped peer can never leave a
+        /// stale prompt blocking either side's locks.
         /// </summary>
         public event Action MapRequestDismissed;
+
+        /// <summary>
+        /// Raised on the update thread when the connection to the peer drops, ending any in-flight map
+        /// request early (whitelist safety net). The bool is true when THIS side initiated the teardown
+        /// (its panel shows "Disconnected"); false when the PEER dropped first ("Peer disconnected").
+        /// </summary>
+        public event Action<bool> PeerConnectionLost;
 
         /// <summary>
         /// An outgoing map request times out (fires <see cref="MapRequestTimedOut"/>, then releases the
@@ -686,6 +685,21 @@ namespace osu.Game.Online.Steam
                 // GOALS.md Run 7 Part 1: dropping the session drops any paced fragment frames too.
                 clearPendingFragmentSends();
 
+                // Whitelist safety net: THIS side initiated the teardown — end any in-flight map request
+                // early and show the local "Disconnected" notice before the transport goes away. The peer's
+                // own side raises PeerConnectionLost(false) when it notices the drop.
+                bool wasConnected = LoopbackEnabled ? loopbackConnected : hasActiveConnection;
+                bool hadActiveMapRequest = mapRequestActive || incomingMapRequestPending;
+
+                if (wasConnected)
+                {
+                    Logger.Log("Peersu!: local side leaving — ending any in-flight map request and raising the disconnect notice.", LoggingTarget.Network);
+                    PeerConnectionLost?.Invoke(true);
+
+                    if (hadActiveMapRequest)
+                        MapRequestDismissed?.Invoke();
+                }
+
                 if (LoopbackEnabled)
                 {
                     loopback?.Dispose();
@@ -1044,9 +1058,10 @@ namespace osu.Game.Online.Steam
 
             // single-active-request lock (GOALS.md Part 2): at most one pending request at a time in
             // either direction. Bugfix (free-mode load deadlock): the incoming prompt now has its own
-            // watchdog (<see cref="IncomingMapRequestTimeoutMs"/>) and the peer's expiry/cancel clears it,
-            // so this refusal can never become permanent — an unanswered prompt used to leave the shared
-            // flag stuck and every later local start attempt rejected for the rest of the session.
+            // `incomingMapRequestPending` flag, cleared by answering, by the peer's cancel/timeout message,
+            // or when the connection drops — so this refusal can never become permanent: an unanswered
+            // prompt used to leave the shared flag stuck and every later local start attempt rejected for
+            // the rest of the session.
             if (mapRequestActive || incomingMapRequestPending)
                 return false;
 
@@ -1103,28 +1118,6 @@ namespace osu.Game.Online.Steam
             mapRequestTimedOut = false;
 
             Logger.Log("Peersu!: timed-out map request grace elapsed — sender panel closed and the single-active-request lock freed.", LoggingTarget.Network);
-        }
-
-        /// <summary>
-        /// Bugfix watchdog (free-mode load deadlock): self-dismisses an incoming map request this side
-        /// never answered after <see cref="IncomingMapRequestTimeoutMs"/>. Backstop for a lost peer
-        /// cancel — normally the requester's own expiry cancels the prompt long before this fires.
-        /// No-ops once answered, superseded by a newer incoming generation, or the session dropped.
-        /// </summary>
-        private void expireIncomingMapRequestIfUnanswered(int generation)
-        {
-            if (disposed || generation != incomingMapRequestGeneration || !incomingMapRequestPending || !IsCoopSessionActive)
-                return;
-
-            incomingMapRequestPending = false;
-
-            // Bugfix (free-mode load deadlock): notify the requester so it is freed immediately instead
-            // of waiting out its own expiry watchdog — this fires when the requester's expiry cancel was
-            // lost or never arrived. The requester's deny parse is a no-op once it already expired.
-            SendMessage(CoopProtocol.MapRequestDenyPayload(), SendType.Reliable);
-
-            Logger.Log($"Peersu!: incoming map request self-dismissed — unanswered for {IncomingMapRequestTimeoutMs} ms; the player can start maps again.", LoggingTarget.Network);
-            MapRequestDismissed?.Invoke();
         }
 
         /// <summary>
@@ -1387,11 +1380,19 @@ namespace osu.Game.Online.Steam
                         activeConnection = default;
                         // GOALS.md Run 7 Part 1: the peer is gone — drop any paced fragment frames.
                         clearPendingFragmentSends();
+                        // Whitelist safety net: capture the request state before the reset clears it, so a
+                        // dropped peer ends any in-flight map request early instead of leaving stale locks.
+                        bool hadActiveMapRequest = mapRequestActive || incomingMapRequestPending;
                         // GOALS.md Part 1: the peer is gone — drop back to Free song-select mode so this
                         // side is never left stuck mirroring a peer that no longer exists.
                         resetSongSelectModes();
                         State.Value = hasLobby ? SteamSessionState.Hosting : SteamSessionState.Idle;
                         PeerDisconnected?.Invoke();
+                        Logger.Log("Peersu!: peer connection dropped — ending any in-flight map request and raising the disconnect notice.", LoggingTarget.Network);
+                        PeerConnectionLost?.Invoke(false);
+
+                        if (hadActiveMapRequest)
+                            MapRequestDismissed?.Invoke();
                     }
 
                     break;
@@ -1566,14 +1567,15 @@ namespace osu.Game.Online.Steam
                 // GOALS.md Part 2: peer requests a map. Ignore while this side already holds a request in
                 // flight (single-active-request lock, GOALS semantics) so two overlays never stack.
                 // Bugfix (free-mode load deadlock): incoming prompts now track on their own
-                // `incomingMapRequestPending` flag with a self-dismiss watchdog — the old code set the
-                // shared outgoing lock here, so a prompt the player never answered blocked every later
-                // local start attempt for the rest of the session.
+                // `incomingMapRequestPending` flag — the old code set the shared outgoing lock here, so a
+                // prompt the player never answered blocked every later local start attempt for the rest of
+                // the session. The prompt stays up until answered, cancelled by the peer, timed out by the
+                // peer's expiry message, or dropped with the connection (PeerConnectionLost) — it is never
+                // self-dismissed into a deny, so only an explicit decline can end a request early.
                 if (!mapRequestActive && !incomingMapRequestPending)
                 {
                     incomingMapRequestPending = true;
                     incomingMapRequestTimedOut = false;
-                    ScheduleDelayed(() => expireIncomingMapRequestIfUnanswered(++incomingMapRequestGeneration), IncomingMapRequestTimeoutMs);
                     MapRequestReceived?.Invoke(incomingMapRequest);
                 }
                 else
@@ -1775,10 +1777,18 @@ namespace osu.Game.Online.Steam
 
             loopbackConnected = false;
             PeerCount.Value = 0;
+            // Whitelist safety net: capture the request state before the reset clears it, so a dropped
+            // peer ends any in-flight map request early instead of leaving stale locks.
+            bool hadActiveMapRequest = mapRequestActive || incomingMapRequestPending;
             // GOALS.md Part 1: the peer is gone — drop back to Free song-select mode.
             resetSongSelectModes();
             State.Value = isHost ? SteamSessionState.Hosting : SteamSessionState.Idle;
             PeerDisconnected?.Invoke();
+            Logger.Log("Peersu!: loopback peer disconnected — raising the disconnect notice.", LoggingTarget.Network);
+            PeerConnectionLost?.Invoke(false);
+
+            if (hadActiveMapRequest)
+                MapRequestDismissed?.Invoke();
 
             Logger.Log("Peersu!: loopback peer disconnected.");
         });
