@@ -1026,7 +1026,55 @@ namespace osu.Game.Screens.Select
         {
             var viewport = buildPeersuViewport();
 
-            return viewport != null && peersuSongSelectSync.PushViewport(viewport);
+            if (viewport == null)
+                return false;
+
+            bool pushed = peersuSongSelectSync.PushViewport(viewport);
+
+            // Star-rating audit trail: log only when a card's rating values actually changed since the
+            // previous push, so mod toggles / late computations leave evidence in runtime.log without
+            // spamming on ordinary scroll pushes.
+            if (pushed)
+                logPeersuStarRatingAudit(viewport);
+
+            return pushed;
+        }
+
+        /// <summary>
+        /// Last per-md5 (base, adjusted) rating pair streamed to the mirror — the diff basis for
+        /// <see cref="logPeersuStarRatingAudit"/>. Bounded like the other star caches.
+        /// </summary>
+        private readonly Dictionary<string, (double Base, double Adjusted)> lastPeersuPushedCardRatings = new Dictionary<string, (double, double)>();
+
+        private void logPeersuStarRatingAudit(CoopSongSelectViewport viewport)
+        {
+            var changes = new List<string>();
+
+            foreach (var card in viewport.Cards)
+            {
+                string md5 = card.Md5Hash ?? string.Empty;
+
+                if (string.IsNullOrEmpty(md5))
+                    continue;
+
+                if (lastPeersuPushedCardRatings.TryGetValue(md5, out var last)
+                    && Math.Abs(last.Base - card.StarRating) < 0.0001
+                    && Math.Abs(last.Adjusted - card.ModAdjustedStarRating) < 0.0001)
+                    continue;
+
+                lastPeersuPushedCardRatings[md5] = (card.StarRating, card.ModAdjustedStarRating);
+
+                changes.Add($"\"{card.Title}\" [{card.DifficultyName}] md5={md5.PadRight(32).Substring(0, 8)} base={card.StarRating:0.00} adj={card.ModAdjustedStarRating:0.00}");
+            }
+
+            if (changes.Count == 0)
+                return;
+
+            while (lastPeersuPushedCardRatings.Count > 512)
+                lastPeersuPushedCardRatings.Remove(lastPeersuPushedCardRatings.Keys.First());
+
+            string suffix = changes.Count > 6 ? $" (+{changes.Count - 6} more)" : string.Empty;
+            Logger.Log($"Peersu! star audit (host): seq={viewport.SequenceId} mods=[{string.Join(",", viewport.Mods)}] {changes.Count} card rating(s) changed: {string.Join("; ", changes.Take(6))}{suffix}", level: LogLevel.Verbose);
         }
 
         /// <summary>

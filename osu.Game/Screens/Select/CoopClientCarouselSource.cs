@@ -8,6 +8,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Text;
+using osu.Framework.Logging;
 using osu.Game.Beatmaps;
 using osu.Game.Graphics.Carousel;
 using osu.Game.Models;
@@ -356,6 +357,7 @@ namespace osu.Game.Screens.Select
 
                 if (cached.StarRating != effectiveRating)
                 {
+                    double previousRating = cached.StarRating;
                     cached.StarRating = effectiveRating;
 
                     // Run 8: panels on screen hold tracked difficulty-cache bindables seeded from the
@@ -365,6 +367,10 @@ namespace osu.Game.Screens.Select
                     // refreshes every tracked bindable for this beatmap (fileless beatmaps resolve
                     // synchronously to the current StarRating, so this is cheap).
                     difficultyCache.Invalidate(cached, cached);
+
+                    // Star-rating audit trail: an in-place rating change means a mod toggle or a late
+                    // host computation — exactly the transitions that are hard to verify by eye.
+                    Logger.Log($"Peersu! star audit (client): \"{card.Title}\" [{card.DifficultyName}] md5={GetAuditMd5Prefix(card.Md5Hash)} rating {previousRating:0.00} -> {effectiveRating:0.00} (base={card.StarRating:0.00}, adj={card.ModAdjustedStarRating:0.00})", level: LogLevel.Verbose);
                 }
 
                 return cached;
@@ -414,6 +420,10 @@ namespace osu.Game.Screens.Select
 
             beatmapCache[key] = beatmap;
 
+            // Star-rating audit trail: record the rating every newly streamed card starts with, so a
+            // live session can be correlated against what the host actually computed and pushed.
+            Logger.Log($"Peersu! star audit (client): \"{card.Title}\" [{card.DifficultyName}] md5={GetAuditMd5Prefix(card.Md5Hash)} initial rating {beatmap.StarRating:0.00} (base={card.StarRating:0.00}, adj={card.ModAdjustedStarRating:0.00})", level: LogLevel.Verbose);
+
             // Bound the synthetic-beatmap cache (~500 entries): dictionary enumeration follows insertion
             // order, so the first key is the oldest inserted entry. Long browsing sessions therefore never
             // grow the cache without limit.
@@ -422,5 +432,8 @@ namespace osu.Game.Screens.Select
 
             return beatmap;
         }
+
+        private static string GetAuditMd5Prefix(string md5Hash)
+            => string.IsNullOrEmpty(md5Hash) ? "no-md5" : md5Hash.Substring(0, Math.Min(8, md5Hash.Length));
     }
 }

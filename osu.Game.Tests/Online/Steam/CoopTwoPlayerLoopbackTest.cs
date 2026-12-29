@@ -10,6 +10,8 @@ using NUnit.Framework;
 using Steamworks;
 using Steamworks.Data;
 using osu.Framework.Threading;
+using osu.Game.Beatmaps;
+using osu.Game.Graphics.Carousel;
 using osu.Game.Online.API;
 using osu.Game.Online.Steam;
 using osu.Game.Screens.Select;
@@ -2681,6 +2683,126 @@ namespace osu.Game.Tests.Online.Steam
                 Assert.That(chunked.Cards[0].CardIndex, Is.EqualTo(0));
                 Assert.That(chunked.Cards[59].CardIndex, Is.EqualTo(59));
                 Assert.That(chunked.Cards[59].Title, Does.StartWith("Chunked Card 59"));
+            }
+            finally
+            {
+                hostSelect.Dispose();
+                clientSelect.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Star-rating accuracy journey (song-select carousel pass): the driver pushes viewport snapshots
+        /// carrying per-card base and mod-adjusted star ratings over the real loopback wire, and the
+        /// client's actual <see cref="CoopClientCarouselSource"/> must land them on the synthetic beatmaps
+        /// exactly — covering live mod toggles (adjusted value while mods are on, revert to base when they
+        /// come off) and late base-rating computation (placeholder 0 → computed value). Every card keeps
+        /// its carousel-item identity so on-screen panels refresh in place instead of rebuilding.
+        /// </summary>
+        [Test]
+        public void Test_StarRatingJourneyThroughWireAndCarouselSource()
+        {
+            // --- Pre-Steps: real session negotiation — the client opts into mirroring, which makes the
+            // host the driver that is allowed to stream viewports.
+            clientSession.SetSongSelectMode(CoopSongSelectMode.Mirrored);
+            PumpUntil(() => hostSession.PeerSongSelectMode.Value == CoopSongSelectMode.Mirrored);
+
+            Assert.That(hostSession.IsSongSelectDriver, Is.True);
+            Assert.That(clientSession.IsSongSelectMirrored, Is.True);
+
+            var hostSelect = new CoopSongSelectSync(hostSession);
+            var clientSelect = new CoopSongSelectSync(clientSession);
+
+            try
+            {
+                // The client-side consumer wired exactly like SoloSongSelect: every received viewport is
+                // applied to the carousel source that drives the mirrored carousel.
+                var received = new List<CoopSongSelectViewport>();
+                var source = new CoopClientCarouselSource(null, new BeatmapDifficultyCache());
+
+                clientSelect.PeerViewportReceived += viewport =>
+                {
+                    received.Add(viewport);
+                    source.ApplySnapshot(viewport);
+                };
+
+                static CoopSongSelectViewport BuildStarViewport(long sequenceId, double base0, double base1, double adjusted0, double adjusted1, string[] mods)
+                {
+                    var viewport = new CoopSongSelectViewport
+                    {
+                        SequenceId = sequenceId,
+                        SelectedIndex = 0,
+                        ScrollOffset = 0,
+                        ViewportHeight = 768,
+                        ContentHeight = 200,
+                        TotalFilteredCount = 2,
+                        SearchText = string.Empty,
+                        SortMode = "Artist",
+                        GroupMode = "None",
+                        Mods = mods,
+                    };
+
+                    var card0 = BuildViewportCard(0);
+                    card0.StarRating = base0;
+                    card0.ModAdjustedStarRating = adjusted0;
+
+                    var card1 = BuildViewportCard(1);
+                    card1.StarRating = base1;
+                    card1.ModAdjustedStarRating = adjusted1;
+
+                    viewport.Cards.Add(card0);
+                    viewport.Cards.Add(card1);
+                    return viewport;
+                }
+
+                // --- Step 1: no mods — both cards must show their base ratings end to end.
+                Assert.That(hostSelect.PushViewport(BuildStarViewport(1, 5.0, 6.0, -1, -1, Array.Empty<string>())), Is.True);
+                PumpUntil(() => received.Count == 1);
+
+                Assert.That(received[0].Cards[0].ModAdjustedStarRating, Is.EqualTo(-1), "adjusted rating must survive the wire round-trip");
+                Assert.That(received[0].Cards[1].ModAdjustedStarRating, Is.EqualTo(-1));
+
+                var beatmap0 = ((GroupedBeatmap)source.Drive.Items[0].Model).Beatmap;
+                var beatmap1 = ((GroupedBeatmap)source.Drive.Items[1].Model).Beatmap;
+
+                Assert.That(beatmap0.StarRating, Is.EqualTo(5.0));
+                Assert.That(beatmap1.StarRating, Is.EqualTo(6.0));
+
+                // --- Step 2: the host enables HD+DT — every card must switch to its mod-adjusted rating
+                // in place (same beatmap instances; panels refresh via cache invalidation).
+                Assert.That(hostSelect.PushViewport(BuildStarViewport(2, 5.0, 6.0, 7.5, 8.25, new[] { "HD", "DT" })), Is.True);
+                PumpUntil(() => received.Count == 2);
+
+                Assert.That(received[1].Mods, Is.EqualTo(new[] { "HD", "DT" }), "mod list must survive the wire round-trip");
+                Assert.That(received[1].Cards[0].ModAdjustedStarRating, Is.EqualTo(7.5));
+                Assert.That(received[1].Cards[1].ModAdjustedStarRating, Is.EqualTo(8.25));
+
+                Assert.That(((GroupedBeatmap)source.Drive.Items[0].Model).Beatmap, Is.SameAs(beatmap0), "mod toggles must reuse beatmap instances");
+                Assert.That(((GroupedBeatmap)source.Drive.Items[1].Model).Beatmap, Is.SameAs(beatmap1));
+                Assert.That(beatmap0.StarRating, Is.EqualTo(7.5), "adjusted rating must replace the base value on the client card");
+                Assert.That(beatmap1.StarRating, Is.EqualTo(8.25));
+
+                // --- Step 3: the host removes all mods — cards must revert to their base ratings in place.
+                Assert.That(hostSelect.PushViewport(BuildStarViewport(3, 5.0, 6.0, -1, -1, Array.Empty<string>())), Is.True);
+                PumpUntil(() => received.Count == 3);
+
+                Assert.That(((GroupedBeatmap)source.Drive.Items[0].Model).Beatmap, Is.SameAs(beatmap0));
+                Assert.That(beatmap0.StarRating, Is.EqualTo(5.0), "removing mods must fall back to the base rating");
+                Assert.That(beatmap1.StarRating, Is.EqualTo(6.0));
+
+                // --- Step 4: late base computation — a fresh import streams placeholder 0 until the host's
+                // difficulty calculation lands, then the real value must replace it in place.
+                Assert.That(hostSelect.PushViewport(BuildStarViewport(4, 0, 6.0, -1, -1, Array.Empty<string>())), Is.True);
+                PumpUntil(() => received.Count == 4);
+
+                Assert.That(((GroupedBeatmap)source.Drive.Items[0].Model).Beatmap, Is.SameAs(beatmap0));
+                Assert.That(beatmap0.StarRating, Is.EqualTo(0), "placeholder rating must display while the host computes");
+
+                Assert.That(hostSelect.PushViewport(BuildStarViewport(5, 5.25, 6.0, -1, -1, Array.Empty<string>())), Is.True);
+                PumpUntil(() => received.Count == 5);
+
+                Assert.That(((GroupedBeatmap)source.Drive.Items[0].Model).Beatmap, Is.SameAs(beatmap0));
+                Assert.That(beatmap0.StarRating, Is.EqualTo(5.25), "computed rating must replace the placeholder once it lands");
             }
             finally
             {

@@ -1052,6 +1052,12 @@ namespace osu.Game
 
         private readonly HashSet<string> peersuAdjustedStarRatingsInFlight = new HashSet<string>();
 
+        /// <summary>
+        /// Keys whose adjusted-rating computation already produced a failure log line — a permanently
+        /// broken map must not re-log on every viewport push while mods are active.
+        /// </summary>
+        private readonly HashSet<string> loggedPeersuAdjustedRatingFailures = new HashSet<string>();
+
         private const int peersuAdjustedStarRatingCacheLimit = 256;
 
         /// <summary>
@@ -1116,10 +1122,25 @@ namespace osu.Game
 
                         StarDifficulty? starDifficulty = task.IsCompletedSuccessfully ? task.GetResultSafely() : null;
 
+                        // Star-rating audit trail: split the cache key once for readable log lines.
+                        int separatorIndex = key.IndexOf('|');
+                        string auditMd5 = key.Substring(0, separatorIndex);
+                        string auditMods = key.Substring(separatorIndex + 1);
+
                         if (starDifficulty == null || starDifficulty.Value.Stars < 0)
+                        {
+                            // Only genuine failures (maps with a local file) are worth an Important line —
+                            // fileless online maps degrade to their base rating through the difficulty cache,
+                            // which is documented behaviour, not an error. Once per key so repeated pushes
+                            // while mods stay active never spam the log.
+                            if (beatmap.Path != null && loggedPeersuAdjustedRatingFailures.Add(key))
+                                Logger.Log($"Peersu! star audit (host): adjusted rating computation failed for md5 {auditMd5} mods [{auditMods}] — card keeps its base value", level: LogLevel.Important);
+
                             return;
+                        }
 
                         peersuAdjustedStarRatings[key] = starDifficulty.Value.Stars;
+                        Logger.Log($"Peersu! star audit (host): computed adjusted rating {starDifficulty.Value.Stars:0.00} for md5 {auditMd5} mods [{auditMods}]", level: LogLevel.Verbose);
 
                         // Bounded cache — dictionary enumeration follows insertion order, so the first
                         // key is the oldest entry.
