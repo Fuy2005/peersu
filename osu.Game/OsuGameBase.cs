@@ -297,6 +297,17 @@ namespace osu.Game
         protected PeersuAssetRelay PeersuAssetRelay => peersuAssetRelay;
         private PeersuAssetRelay peersuAssetRelay;
 
+        // Peersu! seamless preview handoff state. Every streamed slice extends the relayed clip by a new
+        // revision, and swapping to an unloaded track made MusicController fade the playing clip out while
+        // BASS still prepared/decoded the replacement — an audible drop (and position jumps) at every slice
+        // boundary. Instead the extended-revision track is preloaded in the background and the swap only
+        // happens once it reports IsLoaded, carrying the exact playback position over.
+        private Track peersuHandoffTrack;
+        private ScheduledDelegate peersuHandoffTask;
+        private string peersuHandoffMd5Hash;
+        private long peersuHandoffStartTick;
+        private bool peersuHandoffStallWarned;
+
         private CoopInputSync peersuInputSync;
 
         private CoopGameplaySync peersuGameplaySync;
@@ -1600,6 +1611,9 @@ namespace osu.Game
         /// </summary>
         private void onPeersuPreviewClipReceived(string md5Hash, int resumeOffsetMs)
         {
+            // a fresh clip restarts playback from its resume offset — any pending extension handoff is stale.
+            cancelPeersuPreviewHandoff();
+
             var requestPreview = peersuMapRequestAudioPreview;
 
             if (requestPreview != null
@@ -1666,12 +1680,123 @@ namespace osu.Game
 
         private void extendPeersuPreviewTrack(RemoteCoopWorkingBeatmap preview, bool temporary, string md5Hash)
         {
-            // carry the position across the swap: the extended clip's timeline is identical up to the
-            // old buffer end, so the same position is valid on the new track.
+            if (peersuHandoffTask != null && peersuHandoffMd5Hash == md5Hash)
+                return; // a handoff is already in flight; the poll re-resolves the latest revision each tick.
+
+            cancelPeersuPreviewHandoff();
+
+            var pending = peersuAssetRelay?.GetCachedClipTrack(md5Hash);
+
+            if (pending == null || pending.IsDisposed)
+            {
+                extendPeersuPreviewTrackImmediate(preview, temporary, md5Hash);
+                return;
+            }
+
+            peersuHandoffMd5Hash = md5Hash;
+            peersuHandoffTrack = pending;
+            peersuHandoffStartTick = Environment.TickCount64;
+            peersuHandoffStallWarned = false;
+
+            Logger.Log($"Peersu!: preview extension for {md5Hash} — preloading the extended revision before handing off.");
+
+            // polling on the update thread: constructing the track already started its BASS prepare/decode,
+            // so IsLoaded flips by itself once the buffer is ready to play from any position.
+            peersuHandoffTask = Scheduler.AddDelayed(() => tryPeersuPreviewHandoff(preview, temporary, md5Hash), 100, true);
+        }
+
+        /// <summary>
+        /// Poll tick for the seamless preview handoff: once the extended-revision track reports loaded, carry
+        /// the exact playback position over and swap. MusicController's built-in crossfade (old clip fades out,
+        /// new one in) is only audible as a smooth blend when both sides are ready — ramping a track that still
+        /// has to decode from scratch is what produced the slice-boundary drops.
+        /// </summary>
+        private void tryPeersuPreviewHandoff(RemoteCoopWorkingBeatmap preview, bool temporary, string md5Hash)
+        {
+            if (peersuHandoffTask == null || peersuHandoffMd5Hash != md5Hash)
+                return;
+
+            // selection moved on or playback restarted elsewhere — drop this handoff.
+            var activePreview = temporary ? peersuMapRequestAudioPreview : Beatmap.Value as RemoteCoopWorkingBeatmap;
+
+            if (activePreview?.Md5Hash != md5Hash)
+            {
+                cancelPeersuPreviewHandoff();
+                return;
+            }
+
+            var latest = peersuAssetRelay?.GetCachedClipTrack(md5Hash);
+
+            if (latest == null || latest.IsDisposed)
+            {
+                // the clip cache lost the track mid-stream — fall back to the old immediate swap once.
+                cancelPeersuPreviewHandoff();
+                extendPeersuPreviewTrackImmediate(preview, temporary, md5Hash);
+                return;
+            }
+
+            if (!ReferenceEquals(latest, peersuHandoffTrack))
+            {
+                // a newer revision arrived while waiting — keep polling for that one to load.
+                peersuHandoffTrack = latest;
+                peersuHandoffStartTick = Environment.TickCount64;
+                return;
+            }
+
+            if (!latest.IsLoaded)
+            {
+                // diagnostic: the playing clip is about to run out while the replacement still prepares —
+                // this is the only remaining path that can still audibly stall, so log it for re-test evidence.
+                var liveTrack = preview.TrackLoaded ? preview.Track : null;
+
+                if (liveTrack != null && !peersuHandoffStallWarned && liveTrack.Length > 0 && liveTrack.Length - liveTrack.CurrentTime < 2000)
+                {
+                    peersuHandoffStallWarned = true;
+                    Logger.Log($"Peersu!: preview stall warning for {md5Hash}: the playing clip has {(liveTrack.Length - liveTrack.CurrentTime) / 1000:F1}s left but the extended revision is still loading.", level: LogLevel.Important);
+                }
+
+                return;
+            }
+
+            // loaded: carry the exact position over, then swap — the reload resolves to this same cached
+            // instance (the relay keys tracks by clip revision), already decoded and seeked.
+            double carryPosition = preview.TrackLoaded ? preview.Track.CurrentTime : 0;
+            bool wasPlaying = MusicController.IsPlaying;
+
+            if (temporary)
+                MusicController.ReloadTemporaryTrack(preview);
+            else
+                MusicController.ReloadCurrentTrack();
+
+            var swapped = preview.TrackLoaded ? preview.Track : latest;
+            swapped.Seek(carryPosition);
+
+            if (wasPlaying || MusicController.IsPlaying)
+                MusicController.Play(restart: false, requestedByUser: false);
+
+            Logger.Log($"Peersu!: preview handoff for {md5Hash}: carried at {carryPosition / 1000:F1}s onto the loaded extended revision ({Environment.TickCount64 - peersuHandoffStartTick} ms to load; buffer now {swapped.Length / 1000:F1}s).");
+
+            cancelPeersuPreviewHandoff();
+        }
+
+        private void cancelPeersuPreviewHandoff()
+        {
+            peersuHandoffTask?.Cancel();
+            peersuHandoffTask = null;
+            peersuHandoffTrack = null;
+            peersuHandoffMd5Hash = null;
+        }
+
+        /// <summary>
+        /// Legacy immediate swap used only when the relay has no track to preload: reload first, then seek the
+        /// carried position onto whatever instance the reload resolved. Audibly worse (the crossfade ramps an
+        /// unloaded track), but it keeps playback alive if the handoff path cannot run.
+        /// </summary>
+        private void extendPeersuPreviewTrackImmediate(RemoteCoopWorkingBeatmap preview, bool temporary, string md5Hash)
+        {
             double currentTime = preview.TrackLoaded ? preview.Track.CurrentTime : 0;
             bool wasPlaying = MusicController.IsPlaying;
 
-            // reload resolves the clip's latest revision (fresh track over the extended buffer)…
             if (temporary)
                 MusicController.ReloadTemporaryTrack(preview);
             else
@@ -1681,18 +1806,12 @@ namespace osu.Game
                 return;
 
             var track = preview.Track;
+            track.Seek(currentTime);
 
-            // …force the extended track to load and jump back to the carried position…
-            if (!track.IsLoaded)
-                track.Seek(currentTime);
-            else if (currentTime > 0)
-                track.Seek(currentTime);
-
-            // …and resume if the old track was playing (the swap itself is a crossfade, not a stop).
             if (wasPlaying)
                 MusicController.Play(restart: false, requestedByUser: false);
 
-            Logger.Log($"Peersu!: extended preview clip for {md5Hash} to {track.Length / 1000:F1}s; playback carried over at {currentTime / 1000:F1}s.");
+            Logger.Log($"Peersu!: immediate-swapped preview clip for {md5Hash} to {track.Length / 1000:F1}s (no preload available); playback carried over at {currentTime / 1000:F1}s.");
         }
 
         /// <summary>

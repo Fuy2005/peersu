@@ -131,6 +131,7 @@ namespace osu.Game.Overlays
             session.MapRequestDenied += onMapRequestDenied;
             session.MapRequestTimedOut += onMapRequestTimedOut;
             session.PeerConnectionLost += onPeerConnectionLost;
+            session.PeerConnected += onPeerConnected;
         }
 
         protected override void Update()
@@ -151,6 +152,7 @@ namespace osu.Game.Overlays
             session.MapRequestDenied -= onMapRequestDenied;
             session.MapRequestTimedOut -= onMapRequestTimedOut;
             session.PeerConnectionLost -= onPeerConnectionLost;
+            session.PeerConnected -= onPeerConnected;
         }
 
         // Session events fire on the update thread; invoke directly so transforms can show this hidden panel.
@@ -165,6 +167,9 @@ namespace osu.Game.Overlays
         // Disconnect safety net: the connection dropped (or this side left) — overwrite whatever request
         // UI is showing with a compact "Peer disconnected"/"Disconnected" notice held for 3 s.
         private void onPeerConnectionLost(bool isLocal) => ShowCompactNotice(isLocal ? "Disconnected" : "Peer disconnected", 3000);
+
+        // Connection safety net: the peer connected — same compact slot, green check mark, held for 3 s.
+        private void onPeerConnected() => ShowCompactNotice("Connected", 3000, FontAwesome.Solid.Check, Color4.LawnGreen);
 
         private void onCancelClicked()
         {
@@ -208,14 +213,14 @@ namespace osu.Game.Overlays
         }
 
         /// <summary>
-        /// Compact notice display shared by the timeout rule and the disconnect safety net: an orange
-        /// exclamation beside a short message, held for holdMs while the session still counts any request
-        /// as active. When this side's panel was hidden (the receiver's request UI is the big overlay) it
-        /// slides in from the right edge and rests at exactly the sender panel's coordinates — the old
-        /// entrance faded the panel in while parked off-screen, so the receiver never saw it properly;
-        /// when already showing (sender) it just switches content in place.
+        /// Compact notice display shared by the timeout rule, the disconnect safety net and the connect
+        /// notice: an icon beside a short message, held for holdMs while the session still counts any
+        /// request as active. When this side's panel was hidden (the receiver's request UI is the big
+        /// overlay) it slides in from the right edge and rests at exactly the sender panel's coordinates —
+        /// the old entrance faded the panel in while parked off-screen, so the receiver never saw it
+        /// properly; when already showing (sender) it just switches content in place.
         /// </summary>
-        private void ShowCompactNotice(string text, int holdMs)
+        private void ShowCompactNotice(string text, int holdMs, IconUsage? icon = null, Color4? colour = null)
         {
             bool wasHidden = state == ToastState.Hidden;
 
@@ -223,8 +228,8 @@ namespace osu.Game.Overlays
             state = ToastState.Result;
             spinner.Alpha = 0;
             cancelButton.Alpha = 0;
-            resultIcon.Icon = FontAwesome.Solid.Exclamation;
-            resultIcon.Colour = Color4.Orange;
+            resultIcon.Icon = icon ?? FontAwesome.Solid.Exclamation;
+            resultIcon.Colour = colour ?? Color4.Orange;
             resultIcon.Alpha = 1;
             statusText.Text = text;
             cancelButton.Width = statusText.DrawWidth + 23;
