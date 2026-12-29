@@ -286,6 +286,83 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
+        /// Connected→request race journey (recipient-prompt flash fix): a sender firing its map request
+        /// immediately after connecting — the smoke-test and quick-send pattern — lands on a receiver whose
+        /// connection has only just established. The compact "Connected"-notice debounce/clear logic in
+        /// CoopMapRequestToast keys off exactly the session facts asserted here: at receipt the receiver is
+        /// already Connected, holds its prompt-side flags (incoming pending, outgoing free), accepting clears
+        /// both sides, and the slot is immediately reusable for a follow-up — so the old-style compact panel
+        /// can never precede or outlive the new recipient card in the shared top-right slot.
+        /// </summary>
+        [Test]
+        public void Test_MapRequestImmediatelyAfterConnection_KeepsReceiverSlotContract()
+        {
+            var request = new CoopMapRequestInfo
+            {
+                BeatmapId = 99001,
+                SetOrderId = 990010,
+                Title = "Quick Send Map",
+                Artist = "Smoke Test",
+            };
+
+            // --- Pre-Steps: SetUp already established the loopback connection — in the live UI this is the
+            // exact moment the receiver's compact "Connected" notice is debounced/showing. The sender
+            // quick-sends now, and the receipt handler captures the coordination state at that instant.
+            SteamSessionState? stateAtReceipt = null;
+            bool? incomingPendingAtReceipt = null;
+            bool? outgoingActiveAtReceipt = null;
+            var receivedTitles = new List<string>();
+
+            clientSession.MapRequestReceived += info =>
+            {
+                stateAtReceipt = clientSession.State.Value;
+                incomingPendingAtReceipt = clientSession.IncomingMapRequestPending;
+                outgoingActiveAtReceipt = clientSession.MapRequestActive;
+                receivedTitles.Add(info.Title);
+            };
+
+            bool acceptedNotified = false;
+            hostSession.MapRequestAccepted += () => acceptedNotified = true;
+
+            // --- Step 1: the sender fires immediately after connecting (no cooldown — the race window is reachable).
+            Assert.That(hostSession.SendMapRequest(request), Is.True, "quick send right after connecting must be allowed");
+            Assert.That(hostSession.MapRequestActive, Is.True);
+
+            PumpUntil(() => receivedTitles.Count == 1);
+
+            // --- Step 2: at receipt the receiver is connected and holds exactly the prompt-side flags — the
+            // state the toast's Connected-notice debounce/clear logic keys off to hand the slot to the big card.
+            Assert.That(stateAtReceipt, Is.EqualTo(SteamSessionState.Connected), "connection must precede any request");
+            Assert.That(incomingPendingAtReceipt, Is.True, "receiver holds the pending prompt from the receipt instant");
+            Assert.That(outgoingActiveAtReceipt, Is.False, "receiver's outgoing lock stays free while deciding");
+
+            // --- Step 3: the receiver accepts → sender notified and all locks clear (the card hides; no stale
+            // compact panel may reappear over the slot afterwards).
+            clientSession.RespondToMapRequest(accept: true);
+            PumpUntil(() => acceptedNotified);
+
+            Assert.That(acceptedNotified, Is.True);
+            Assert.That(hostSession.MapRequestActive, Is.False);
+            Assert.That(clientSession.IncomingMapRequestPending, Is.False);
+
+            // --- Step 4: post-action state — the slot is cleanly reusable: a follow-up request lands on a
+            // fresh prompt (no leftover pending/debounce state blocks or double-shows it).
+            receivedTitles.Clear();
+            acceptedNotified = false;
+
+            var followUp = new CoopMapRequestInfo { BeatmapId = 99002, SetOrderId = 990020, Title = "Follow-Up Map" };
+            Assert.That(hostSession.SendMapRequest(followUp), Is.True);
+            PumpUntil(() => receivedTitles.Count == 1);
+
+            Assert.That(receivedTitles[0], Is.EqualTo("Follow-Up Map"));
+
+            clientSession.RespondToMapRequest(accept: true);
+            PumpUntil(() => acceptedNotified);
+
+            Assert.That(hostSession.MapRequestActive, Is.False, "follow-up must clear cleanly too");
+        }
+
+        /// <summary>
         /// Timeout-rule journey: a map request the peer never answers must time out after
         /// <see cref="SteamP2PSession.MapRequestTimeoutMs"/> — BOTH sides switch to their compact timed-out
         /// display, and during the short grace window the request still counts as ACTIVE (locks held, new

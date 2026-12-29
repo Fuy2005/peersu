@@ -68,6 +68,9 @@ namespace osu.Game.Overlays
         private bool promptShowing;
         private CoopMapRequestInfo currentRequest;
         private RemoteCoopWorkingBeatmap requestBackgroundBeatmap;
+
+        /// <summary>Md5 whose CDN cover fill is currently in flight (null = none). Guards against stacking fills for the same request.</summary>
+        private string cdnFillInFlightMd5;
         private CancellationTokenSource starDifficultyCancellationSource;
 
         public CoopMapRequestOverlay(SteamP2PSession session)
@@ -324,7 +327,55 @@ namespace osu.Game.Overlays
             if (requestBackgroundBeatmap == null || requestBackgroundBeatmap.Md5Hash != displayedMd5)
                 requestBackgroundBeatmap = new RemoteCoopWorkingBeatmap(createBackgroundBeatmapInfo(), audio, textures, assetRelay);
 
-            headerBackground.Texture = requestBackgroundBeatmap.GetBackground();
+            // Relay-cached art is a local lookup — apply it synchronously so the 1:1 framed thumbnail never waits.
+            var cached = requestBackgroundBeatmap.GetCachedBackground();
+
+            if (cached != null)
+            {
+                headerBackground.Texture = cached;
+                return;
+            }
+
+            // No cached art yet: show the blank header immediately and fill from the CDN off the update
+            // thread. The old synchronous GetBackground() blocked here for up to three failing/slow CDN
+            // fetches (proven by live logs: a ~2 s stall between MapRequestReceived and the prompt's
+            // entrance), freezing the whole game while any compact notice shared this slot — exactly the
+            // "old panel flashes before the new card" window.
+            headerBackground.Texture = null;
+
+            var beatmap = requestBackgroundBeatmap;
+            string md5 = displayedMd5;
+
+            if (beatmap.BeatmapSetOnlineId <= 0 || cdnFillInFlightMd5 == md5)
+                return; // local-only set (no CDN art exists) or a fill for this request is already in flight
+
+            cdnFillInFlightMd5 = md5;
+
+            Task.Run(() => beatmap.LoadCdnCoverBlocking())
+                .ContinueWith(completed => Schedule(() =>
+                {
+                    if (cdnFillInFlightMd5 == md5)
+                        cdnFillInFlightMd5 = null;
+
+                    Texture texture;
+
+                    try
+                    {
+                        texture = completed.GetResultSafely();
+                    }
+                    catch
+                    {
+                        return; // task faulted — leave the blank header in place
+                    }
+
+                    // Apply only while this request is still current and nothing better has landed: a newer
+                    // request took over, or the relayed 1:1 thumbnail arrived first (onThumbnailReceived) and
+                    // must not be overwritten by the square cover.
+                    if (texture == null || displayedMd5 != md5 || headerBackground.Texture != null)
+                        return;
+
+                    headerBackground.Texture = texture;
+                }), TaskScheduler.Default);
         }
 
         private BeatmapInfo createBackgroundBeatmapInfo()

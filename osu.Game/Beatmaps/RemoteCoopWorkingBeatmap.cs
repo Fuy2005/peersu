@@ -224,6 +224,59 @@ namespace osu.Game.Beatmaps
             }
         }
 
+        /// <summary>
+        /// Online ID of the mirrored beatmap set (-1 for a host-local-only map, which has no CDN art).
+        /// Exposed so callers can decide whether a CDN cover exists without touching the network.
+        /// </summary>
+        public int BeatmapSetOnlineId => beatmapSetOnlineID;
+
+        /// <summary>
+        /// Relay-cached background only — never touches the network, unlike <see cref="GetBackground"/>
+        /// which may block for seconds on synchronous CDN fetches (GOTCHAS: LargeTextureStore.Get is a
+        /// synchronous network call). Still fires the thumbnail request so the host's art arrives via
+        /// relay. Callers that must not stall the update thread (the map-request prompt header) apply
+        /// this first and fill from the CDN off-thread afterwards via <see cref="LoadCdnCoverBlocking"/>.
+        /// </summary>
+        public Texture GetCachedBackground()
+        {
+            if (!string.IsNullOrEmpty(md5Hash) && relay != null)
+            {
+                var thumbnail = relay.GetCachedThumbnail(md5Hash);
+
+                if (thumbnail != null)
+                {
+                    LastBackgroundIsCdnCover = false;
+                    return thumbnail;
+                }
+
+                // ask the host for one (no-op when already cached, in-flight, or not a client).
+                relay.RequestThumbnail(md5Hash);
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Tries every CDN cover variant in order on the calling thread. This is blocking network work —
+        /// only call it from a background task and Schedule back to the update thread before applying the
+        /// result (see GOTCHAS). Returns null for local-only sets or when every variant misses.
+        /// </summary>
+        public Texture LoadCdnCoverBlocking()
+        {
+            if (beatmapSetOnlineID <= 0)
+                return null;
+
+            foreach (string variant in cdnCoverVariants)
+            {
+                var texture = tryLoadCdnCover(variant);
+
+                if (texture != null)
+                    return texture;
+            }
+
+            return null;
+        }
+
         protected override Track GetBeatmapTrack()
         {
             // Relayed preview clip (pre-cut at the host's PreviewTime, looped like a vanilla song-select preview).

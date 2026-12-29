@@ -34,12 +34,21 @@ namespace osu.Game.Overlays
 
         private readonly SteamP2PSession session;
 
+        /// <summary>
+        /// Delay before the "Connected" notice may show. A map request from the peer typically lands within
+        /// ~100 ms of the connection (senders fire it straight after connecting), so showing the compact
+        /// panel immediately would flash the old-style pill in front of the new recipient card for that
+        /// moment — wait briefly instead; an incoming request cancels the pending notice outright.
+        /// </summary>
+        private const int connected_notice_delay_ms = 700;
+
         private OsuSpriteText statusText;
         private SpriteIcon resultIcon;
         private Container spinner;
         private SpriteIcon spinnerIcon;
         private DangerousRoundedButton cancelButton;
         private ScheduledDelegate autoHideTask;
+        private ScheduledDelegate pendingConnectedNotice;
         private ToastState state = ToastState.Hidden;
 
         public CoopMapRequestToast(SteamP2PSession session)
@@ -130,6 +139,7 @@ namespace osu.Game.Overlays
             session.MapRequestAccepted += onMapRequestAccepted;
             session.MapRequestDenied += onMapRequestDenied;
             session.MapRequestTimedOut += onMapRequestTimedOut;
+            session.MapRequestReceived += onMapRequestReceived;
             session.PeerConnectionLost += onPeerConnectionLost;
             session.PeerConnected += onPeerConnected;
         }
@@ -147,10 +157,12 @@ namespace osu.Game.Overlays
             base.Dispose(isDisposing);
 
             autoHideTask?.Cancel();
+            CancelPendingConnectedNotice();
             session.MapRequestSent -= onMapRequestSent;
             session.MapRequestAccepted -= onMapRequestAccepted;
             session.MapRequestDenied -= onMapRequestDenied;
             session.MapRequestTimedOut -= onMapRequestTimedOut;
+            session.MapRequestReceived -= onMapRequestReceived;
             session.PeerConnectionLost -= onPeerConnectionLost;
             session.PeerConnected -= onPeerConnected;
         }
@@ -169,7 +181,58 @@ namespace osu.Game.Overlays
         private void onPeerConnectionLost(bool isLocal) => ShowCompactNotice(isLocal ? "Disconnected" : "Peer disconnected", 3000);
 
         // Connection safety net: the peer connected — same compact slot, green check mark, held for 3 s.
-        private void onPeerConnected() => ShowCompactNotice("Connected", 3000, FontAwesome.Solid.Check, Color4.LawnGreen);
+        // Debounced (see connected_notice_delay_ms): a map request landing right behind the connection
+        // cancels the pending notice so the recipient card owns the slot with no old-panel flash.
+        private void onPeerConnected()
+        {
+            CancelPendingConnectedNotice();
+
+            pendingConnectedNotice = Scheduler.AddDelayed(() =>
+            {
+                pendingConnectedNotice = null;
+
+                if (session.MapRequestActive || session.IncomingMapRequestPending)
+                {
+                    // a request UI owns this slot — never stack the compact notice on top of it
+                    Logger.Log("Peersu!: connected notice skipped — a map request is already active.", level: LogLevel.Verbose);
+                    return;
+                }
+
+                ShowCompactNotice("Connected", 3000, FontAwesome.Solid.Check, Color4.LawnGreen);
+            }, connected_notice_delay_ms);
+        }
+
+        /// <summary>
+        /// The recipient's big prompt owns this screen slot: when a map request arrives while the compact
+        /// "Connected" notice is still waiting to show — or already showing — clear it instantly so the
+        /// old-style panel never flashes in front of (or reappears after) the new card. Session events fire
+        /// on the update thread; transforms are applied this frame.
+        /// </summary>
+        private void onMapRequestReceived(CoopMapRequestInfo info)
+        {
+            if (pendingConnectedNotice != null)
+            {
+                CancelPendingConnectedNotice();
+                Logger.Log("Peersu!: debounced connected notice cancelled by incoming map request — recipient card takes the slot with no compact flash.", level: LogLevel.Verbose);
+            }
+
+            if (state != ToastState.Result)
+                return;
+
+            Logger.Log("Peersu!: compact notice cleared by incoming map request — recipient prompt takes over the slot.", level: LogLevel.Verbose);
+            autoHideTask?.Cancel();
+            autoHideTask = null;
+            state = ToastState.Hidden;
+            this.ClearTransforms();
+            Alpha = 0;
+            X = Width;
+        }
+
+        private void CancelPendingConnectedNotice()
+        {
+            pendingConnectedNotice?.Cancel();
+            pendingConnectedNotice = null;
+        }
 
         private void onCancelClicked()
         {
@@ -179,8 +242,15 @@ namespace osu.Game.Overlays
 
         private void ShowPending()
         {
+            CancelPendingConnectedNotice();
             autoHideTask?.Cancel();
             autoHideTask = null;
+
+            // When a compact notice is already showing (e.g. the "Connected" check), switch content in
+            // place — the old unconditional teleport-off-screen + re-entrance yanked the visible pill away
+            // and slid it back, reading as a flash of stale content before the pending state settled.
+            bool wasHidden = state == ToastState.Hidden;
+
             state = ToastState.Pending;
             resultIcon.Alpha = 0;
             spinner.Alpha = 1;
@@ -188,9 +258,10 @@ namespace osu.Game.Overlays
             statusText.Text = "Map request sent";
             cancelButton.Width = statusText.DrawWidth + 23;
 
-            this.MoveToX(Width, 0)
-                .FadeIn(200, Easing.Out)
-                .MoveToX(0, 350, Easing.Out);
+            if (wasHidden)
+                this.MoveToX(Width, 0)
+                    .FadeIn(200, Easing.Out)
+                    .MoveToX(0, 350, Easing.Out);
 
             Logger.Log("Peersu!: sender map-request panel shown.", level: LogLevel.Verbose);
         }
@@ -222,6 +293,9 @@ namespace osu.Game.Overlays
         /// </summary>
         private void ShowCompactNotice(string text, int holdMs, IconUsage? icon = null, Color4? colour = null)
         {
+            // any higher-priority notice (timeout/disconnect) supersedes a still-debounced "Connected"
+            CancelPendingConnectedNotice();
+
             bool wasHidden = state == ToastState.Hidden;
 
             autoHideTask?.Cancel();
