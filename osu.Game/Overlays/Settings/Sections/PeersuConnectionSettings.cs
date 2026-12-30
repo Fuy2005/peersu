@@ -3,6 +3,7 @@
 
 #nullable disable
 
+using System.Collections.Generic;
 using osu.Framework.Allocation;
 using osu.Framework.Bindables;
 using osu.Framework.Graphics;
@@ -22,7 +23,9 @@ using Steamworks;
 namespace osu.Game.Overlays.Settings.Sections
 {
     /// <summary>
-    /// Host/Join controls for the Peersu! Steam P2P session, backed by <see cref="SteamP2PSession"/>.
+    /// Peersu! settings tab content, grouped top to bottom as:
+    /// Connection settings (Host/Join over the Steam P2P session), a short gap,
+    /// Other settings, a short gap, and the OAuth login block at the bottom.
     /// </summary>
     public partial class PeersuConnectionSettings : FillFlowContainer
     {
@@ -43,13 +46,21 @@ namespace osu.Game.Overlays.Settings.Sections
         private RoundedButton signInButton;
         private OsuSpriteText statusText;
         private OsuSpriteText steamIdentityText;
+        private FillFlowContainer buttonFlow;
         private RoundedButton hostButton;
         private RoundedButton joinButton;
         private RoundedButton copyButton;
-        private RoundedButton leaveButton;
+        private RoundedButton disconnectButton;
         private MaskedRoomCodeBox roomCodeBox;
         private ClickableContainer eyeToggle;
         private SpriteIcon eyeIcon;
+
+        /// <summary>
+        /// Set when the Host button is clicked, so the Connecting state can tell "generating a room code"
+        /// apart from "joining a lobby" (both run through <see cref="SteamSessionState.Connecting"/>).
+        /// Cleared whenever the session returns to Idle.
+        /// </summary>
+        private bool hostCodeRequested;
 
         public PeersuConnectionSettings()
         {
@@ -63,21 +74,150 @@ namespace osu.Game.Overlays.Settings.Sections
         [BackgroundDependencyLoader]
         private void load()
         {
+            // ── Connection settings ─────────────────────────────────────────────────────────────
+            if (session != null)
+            {
+                AddInternal(new OsuSpriteText
+                {
+                    Text = "Connection settings",
+                    Margin = new MarginPadding { Top = 4 },
+                });
+
+                AddInternal(statusText = new OsuSpriteText
+                {
+                    RelativeSizeAxes = Axes.X,
+                    Text = "…",
+                });
+
+                // Diagnostic: show which Steam identity THIS instance is actually bound to. Each machine's
+                // Peersu! always binds to the Steam client running locally on that machine — if two peers show
+                // the same identity here, they are two accounts-in-name-only and relay connections between them
+                // will be refused (Steam rejects self-identity lobby joins / relay connects).
+                string identity;
+                try
+                {
+                    var steamId = SteamClient.SteamId;
+                    identity = steamId == 0
+                        ? "Steam identity: not initialised (is Steam running and logged in on this machine?)"
+                        : $"Steam identity: {SteamClient.Name} ({steamId})";
+                }
+                catch
+                {
+                    identity = "Steam identity: unavailable";
+                }
+
+                AddInternal(steamIdentityText = new OsuSpriteText
+                {
+                    RelativeSizeAxes = Axes.X,
+                    Text = identity,
+                });
+
+                // RoundedButton does not auto-size its width to the text — it must be told to
+                // fill the flow container (same as every other RoundedButton usage in the game).
+                // Membership of the toggleable buttons (Copy code / Disconnect) is managed in
+                // updateButtonMembership: a hidden (alpha-0) drawable would still reserve its row
+                // inside the flow container, so they are detached/reattached instead.
+                buttonFlow = new FillFlowContainer
+                {
+                    RelativeSizeAxes = Axes.X,
+                    AutoSizeAxes = Axes.Y,
+                    Direction = FillDirection.Vertical,
+                    Spacing = new Vector2(0, 8),
+                };
+
+                hostButton = new RoundedButton
+                {
+                    RelativeSizeAxes = Axes.X,
+                    Text = "Host",
+                    Action = () =>
+                    {
+                        hostCodeRequested = true;
+                        session.Host();
+                    },
+                };
+                joinButton = new RoundedButton
+                {
+                    RelativeSizeAxes = Axes.X,
+                    Text = "Join",
+                    Action = () =>
+                    {
+                        hostCodeRequested = false;
+                        session.Join(roomCodeBox.Text);
+                    },
+                };
+                copyButton = new RoundedButton
+                {
+                    RelativeSizeAxes = Axes.X,
+                    Text = "Copy code",
+                    Action = () => game?.CopyToClipboard(session.RoomCode.Value),
+                };
+                disconnectButton = new RoundedButton
+                {
+                    RelativeSizeAxes = Axes.X,
+                    Text = "Disconnect",
+                    Action = () => session.Leave(),
+                };
+
+                AddInternal(buttonFlow);
+
+                roomCodeBox = new MaskedRoomCodeBox
+                {
+                    RelativeSizeAxes = Axes.X,
+                    PlaceholderText = "Enter room code…",
+                };
+
+                eyeIcon = new SpriteIcon
+                {
+                    Anchor = Anchor.Centre,
+                    Origin = Anchor.Centre,
+                    Size = new Vector2(16),
+                    Icon = FontAwesome.Solid.Eye,
+                };
+
+                // eye toggle sits on top of the text box's right edge to show/hide the typed code
+                eyeToggle = new ClickableContainer
+                {
+                    Anchor = Anchor.CentreRight,
+                    Origin = Anchor.CentreRight,
+                    Size = new Vector2(32, 32),
+                    Margin = new MarginPadding { Right = 4 },
+                    Action = toggleCodeVisibility,
+                };
+                eyeToggle.Add(eyeIcon);
+
+                var codeRow = new Container
+                {
+                    RelativeSizeAxes = Axes.X,
+                    AutoSizeAxes = Axes.Y,
+                };
+                codeRow.Add(roomCodeBox);
+                codeRow.Add(eyeToggle);
+                AddInternal(codeRow);
+
+                // No sync-bias setting here: every session starts from Balanced (the in-game toolbar pill
+                // is the only bias control). No host-only gating anywhere.
+
+                // State/RoomCode fire from Steam callback threads — marshal UI updates to the update thread.
+                session.State.BindValueChanged(_ => Schedule(updateVisibility), true);
+                session.RoomCode.BindValueChanged(_ => Schedule(updateVisibility), true);
+
+                // Peersu!: apply the initial state synchronously here. The Schedule()-based bindings above
+                // only deliver their initial run once the drawable is in the hierarchy (and Schedule during
+                // load can be dropped entirely), which left Copy Room Code / Leave Session visible and the
+                // status text stale on a cold start until the first state change (e.g. after host + leave).
+                updateVisibility();
+
+                AddInternal(new Container { Height = 16 });
+            }
+
+            // ── Other settings ──────────────────────────────────────────────────────────────────
             AddInternal(new OsuSpriteText
             {
-                Text = "Online account (optional — bring-your-own osu! OAuth client)",
+                Text = "Other settings",
                 Margin = new MarginPadding { Top = 4 },
             });
 
             AddInternal(makeTextSetting("Display name (defaults to Steam persona if empty)", OsuSetting.PeersuDisplayName));
-            AddInternal(makeTextSetting("OAuth client ID", OsuSetting.PeersuOAuthClientId));
-
-            var secretItem = new SecretSettingsItem
-            {
-                LabelText = "OAuth client secret (stored locally only, never sent anywhere but osu! OAuth)",
-            };
-            secretItem.Current = config.GetBindable<string>(OsuSetting.PeersuOAuthClientSecret);
-            AddInternal(secretItem);
 
             var showPeerCursorItem = new SettingsCheckbox
             {
@@ -102,6 +242,24 @@ namespace osu.Game.Overlays.Settings.Sections
                 KeyboardStep = 0.01f,
                 DisplayAsPercentage = true,
             }));
+
+            AddInternal(new Container { Height = 16 });
+
+            // ── OAuth login (bottom of the tab) ─────────────────────────────────────────────────
+            AddInternal(new OsuSpriteText
+            {
+                Text = "OAuth login (optional — bring-your-own osu! OAuth client)",
+                Margin = new MarginPadding { Top = 4 },
+            });
+
+            AddInternal(makeTextSetting("OAuth client ID", OsuSetting.PeersuOAuthClientId));
+
+            var secretItem = new SecretSettingsItem
+            {
+                LabelText = "OAuth client secret (stored locally only, never sent anywhere but osu! OAuth)",
+            };
+            secretItem.Current = config.GetBindable<string>(OsuSetting.PeersuOAuthClientSecret);
+            AddInternal(secretItem);
 
             // osu! account sign-in state (scores / personal bests are tied to the signed-in account).
             AddInternal(osuAccountStatusText = new OsuSpriteText
@@ -129,125 +287,6 @@ namespace osu.Game.Overlays.Settings.Sections
                 api.LocalUser.BindValueChanged(_ => updateOsuAccountStatus(), true);
             }
 
-            if (session == null)
-            {
-                // no Peersu session available (e.g. minimal test hosts) — only the online account settings are shown.
-                return;
-            }
-
-            AddInternal(statusText = new OsuSpriteText
-            {
-                RelativeSizeAxes = Axes.X,
-                Text = "…"
-            });
-
-            // Diagnostic: show which Steam identity THIS instance is actually bound to. Each machine's
-            // Peersu! always binds to the Steam client running locally on that machine — if two peers show
-            // the same identity here, they are two accounts-in-name-only and relay connections between them
-            // will be refused (Steam rejects self-identity lobby joins / relay connects).
-            string identity;
-            try
-            {
-                var steamId = SteamClient.SteamId;
-                identity = steamId == 0
-                    ? "Steam identity: not initialised (is Steam running and logged in on this machine?)"
-                    : $"Steam identity: {SteamClient.Name} ({steamId})";
-            }
-            catch
-            {
-                identity = "Steam identity: unavailable";
-            }
-
-            AddInternal(steamIdentityText = new OsuSpriteText
-            {
-                RelativeSizeAxes = Axes.X,
-                Text = identity,
-            });
-
-            AddInternal(new FillFlowContainer
-            {
-                RelativeSizeAxes = Axes.X,
-                AutoSizeAxes = Axes.Y,
-                Direction = FillDirection.Vertical,
-                Spacing = new Vector2(0, 8),
-                Children = new Drawable[]
-                {
-                    // RoundedButton does not auto-size its width to the text — it must be told to
-                    // fill the flow container (same as every other RoundedButton usage in the game).
-                    hostButton = new RoundedButton
-                    {
-                        RelativeSizeAxes = Axes.X,
-                        Text = "Create Room",
-                        Action = () => session.Host()
-                    },
-                    joinButton = new RoundedButton
-                    {
-                        RelativeSizeAxes = Axes.X,
-                        Text = "Join Game",
-                        Action = () => session.Join(roomCodeBox.Text)
-                    },
-                    copyButton = new RoundedButton
-                    {
-                        RelativeSizeAxes = Axes.X,
-                        Text = "Copy Room Code",
-                        Action = () => game?.CopyToClipboard(session.RoomCode.Value)
-                    },
-                    leaveButton = new RoundedButton
-                    {
-                        RelativeSizeAxes = Axes.X,
-                        Text = "Leave Session",
-                        Action = () => session.Leave()
-                    },
-                }
-            });
-
-            roomCodeBox = new MaskedRoomCodeBox
-            {
-                RelativeSizeAxes = Axes.X,
-                PlaceholderText = "Enter room code…",
-            };
-
-            eyeIcon = new SpriteIcon
-            {
-                Anchor = Anchor.Centre,
-                Origin = Anchor.Centre,
-                Size = new Vector2(16),
-                Icon = FontAwesome.Solid.Eye,
-            };
-
-            // eye toggle sits on top of the text box's right edge to show/hide the typed code
-            eyeToggle = new ClickableContainer
-            {
-                Anchor = Anchor.CentreRight,
-                Origin = Anchor.CentreRight,
-                Size = new Vector2(32, 32),
-                Margin = new MarginPadding { Right = 4 },
-                Action = toggleCodeVisibility,
-            };
-            eyeToggle.Add(eyeIcon);
-
-            var codeRow = new Container
-            {
-                RelativeSizeAxes = Axes.X,
-                AutoSizeAxes = Axes.Y,
-            };
-            codeRow.Add(roomCodeBox);
-            codeRow.Add(eyeToggle);
-            AddInternal(codeRow);
-
-            // No sync-bias setting here: every session starts from Balanced (the in-game toolbar pill
-            // is the only bias control). No host-only gating anywhere.
-
-            // State/RoomCode fire from Steam callback threads — marshal UI updates to the update thread.
-            session.State.BindValueChanged(_ => Schedule(updateVisibility), true);
-            session.RoomCode.BindValueChanged(_ => Schedule(updateVisibility), true);
-            session.PeerCount.BindValueChanged(_ => Schedule(updateVisibility), true);
-
-            // Peersu!: apply the initial state synchronously here. The Schedule()-based bindings above
-            // only deliver their initial run once the drawable is in the hierarchy (and Schedule during
-            // load can be dropped entirely), which left Copy Room Code / Leave Session visible and the
-            // status text stale on a cold start until the first state change (e.g. after host + leave).
-            updateVisibility();
             updateOsuAccountStatus();
         }
 
@@ -259,42 +298,83 @@ namespace osu.Game.Overlays.Settings.Sections
             var state = session.State.Value;
             string roomCode = session.RoomCode.Value;
 
+            // Peersu!: exact status strings — no filler words.
             statusText.Text = state switch
             {
                 SteamSessionState.Unavailable => "Steam is unavailable — peer-to-peer co-op is disabled.",
-                SteamSessionState.Idle => "Not in a session. Create a room to get a room code, or join one below.",
-                SteamSessionState.Connecting => "Connecting…",
-                SteamSessionState.Hosting => "Hosting — waiting for player 2… (share the code via Copy Room Code)",
-                SteamSessionState.Connected => $"Connected — peers: {session.PeerCount.Value}",
-                _ => string.Empty
+                SteamSessionState.Idle => string.Empty,
+                SteamSessionState.Connecting => hostCodeRequested ? "Generating code" : "Connecting...",
+                SteamSessionState.Hosting => string.IsNullOrEmpty(roomCode) ? "Generating code" : "Ready to connect",
+                SteamSessionState.Connected => "Connected",
+                _ => string.Empty,
             };
 
-            bool canManageSession = state == SteamSessionState.Idle;
-            bool inSession = state is SteamSessionState.Connecting or SteamSessionState.Hosting or SteamSessionState.Connected;
+            if (state == SteamSessionState.Idle)
+                hostCodeRequested = false;
 
-            hostButton.Enabled.Value = canManageSession;
-            joinButton.Enabled.Value = canManageSession;
-            // the text box has no disabled state; dim it instead and rely on the state guard in Join().
-            roomCodeBox.Alpha = canManageSession ? 1f : 0.4f;
-            eyeToggle.Alpha = canManageSession ? 1f : 0.4f;
-
-            // Copy only makes sense when there is an actual room code to copy (hosting or connected
-            // with a live code); hide it entirely otherwise.
+            // place the generated room code into the input box once hosting is live (the code can land
+            // while the state is still Connecting, so this runs on every state/code change); clear it
+            // again when the session ends so a stale code never leaks into the next join.
             if (!string.IsNullOrEmpty(roomCode) && state is SteamSessionState.Hosting or SteamSessionState.Connected)
             {
-                copyButton.Show();
-                copyButton.Enabled.Value = true;
+                if (roomCodeBox.Text != roomCode)
+                    roomCodeBox.Text = roomCode;
             }
-            else
+            else if (string.IsNullOrEmpty(roomCode) && state == SteamSessionState.Idle && roomCodeBox.Text.Length > 0)
             {
-                copyButton.Hide();
+                roomCodeBox.Text = string.Empty;
             }
 
-            // Leave is only offered while actually in a session.
-            if (inSession)
-                leaveButton.Show();
-            else
-                leaveButton.Hide();
+            bool idle = state == SteamSessionState.Idle;
+
+            hostButton.Enabled.Value = idle;
+            joinButton.Enabled.Value = idle;
+            // the text box has no disabled state; dim it instead and rely on the state guard in Join().
+            roomCodeBox.Alpha = idle ? 1f : 0.4f;
+            eyeToggle.Alpha = idle ? 1f : 0.4f;
+
+            updateButtonMembership(state, roomCode);
+        }
+
+        /// <summary>
+        /// Keeps the button flow showing exactly the buttons the current state calls for, in the canonical
+        /// order Host, Join, Copy code, Disconnect. Drawables are detached/reattached rather than hidden —
+        /// a hidden (alpha-0) drawable would still reserve its row inside the flow container.
+        /// </summary>
+        private void updateButtonMembership(SteamSessionState state, string roomCode)
+        {
+            var desired = new List<RoundedButton>();
+
+            // default view: Host + Join (dimmed when Steam is unavailable); both disappear once in a session.
+            if (state is SteamSessionState.Idle or SteamSessionState.Unavailable)
+            {
+                desired.Add(hostButton);
+                desired.Add(joinButton);
+            }
+
+            // Copy only makes sense when there is an actual room code to copy.
+            if (!string.IsNullOrEmpty(roomCode) && state is SteamSessionState.Hosting or SteamSessionState.Connected)
+                desired.Add(copyButton);
+
+            // Disconnect is offered for the whole lifetime of a session (Connecting included).
+            if (state is SteamSessionState.Connecting or SteamSessionState.Hosting or SteamSessionState.Connected)
+                desired.Add(disconnectButton);
+
+            foreach (var button in new[] { hostButton, joinButton, copyButton, disconnectButton })
+            {
+                if (!desired.Contains(button) && buttonFlow.Contains(button))
+                    buttonFlow.Remove(button, false);
+            }
+
+            for (int i = 0; i < desired.Count; i++)
+            {
+                if (!buttonFlow.Contains(desired[i]))
+                {
+                    buttonFlow.Insert(i, desired[i]);
+                    desired[i].Alpha = 0f;
+                    desired[i].FadeIn(150);
+                }
+            }
         }
 
         private void toggleCodeVisibility()

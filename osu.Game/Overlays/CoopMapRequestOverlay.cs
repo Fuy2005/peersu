@@ -117,39 +117,51 @@ namespace osu.Game.Overlays
                                     FillMode = FillMode.Fill,
                                     Colour = new Color4(0.45f, 0.45f, 0.45f, 1),
                                 },
-                                new OsuSpriteText
-                                {
-                                    Text = "Map request",
-                                    Font = new FontUsage("trebuchetms", 11, "Bold"),
-                                    Colour = new Color4(0.85f, 0.85f, 0.85f, 1),
-                                    Margin = new MarginPadding(10),
-                                },
+                                // Peersu!: the title/artist block now sits directly under the "Map request"
+                                // header (2px gap) instead of being pinned to the bottom of the header — the
+                                // title and artist fonts are also 2px larger.
                                 new FillFlowContainer
                                 {
-                                    Anchor = Anchor.BottomLeft,
-                                    Origin = Anchor.BottomLeft,
+                                    Anchor = Anchor.TopLeft,
+                                    Origin = Anchor.TopLeft,
                                     RelativeSizeAxes = Axes.X,
                                     AutoSizeAxes = Axes.Y,
                                     Direction = FillDirection.Vertical,
-                                    Spacing = new Vector2(0, 2),
-                                    Padding = new MarginPadding { Horizontal = 10, Bottom = 16 },
+                                    Padding = new MarginPadding { Top = 10, Horizontal = 10 },
                                     Children = new Drawable[]
                                     {
-                                        titleText = new OsuSpriteText
+                                        new OsuSpriteText
                                         {
-                                            Font = new FontUsage("trebuchetms", 19.8f, "Bold"),
-                                            Colour = Color4.White,
-                                            ShadowColour = Color4.Black,
-                                            ShadowOffset = new Vector2(0, 0.08f),
-                                            MaxWidth = panel_width - 20,
+                                            Text = "Map request",
+                                            Font = new FontUsage("trebuchetms", 11, "Bold"),
+                                            Colour = new Color4(0.85f, 0.85f, 0.85f, 1),
                                         },
-                                        artistText = new OsuSpriteText
+                                        new FillFlowContainer
                                         {
-                                            Font = new FontUsage("trebuchetms", 13.2f),
-                                            Colour = new Color4(0.9f, 0.9f, 0.9f, 1),
-                                            ShadowColour = Color4.Black,
-                                            ShadowOffset = new Vector2(0, 0.08f),
-                                            MaxWidth = panel_width - 20,
+                                            RelativeSizeAxes = Axes.X,
+                                            AutoSizeAxes = Axes.Y,
+                                            Direction = FillDirection.Vertical,
+                                            Spacing = new Vector2(0, 2),
+                                            Margin = new MarginPadding { Top = 2 },
+                                            Children = new Drawable[]
+                                            {
+                                                titleText = new OsuSpriteText
+                                                {
+                                                    Font = new FontUsage("trebuchetms", 21.8f, "Bold"),
+                                                    Colour = Color4.White,
+                                                    ShadowColour = Color4.Black,
+                                                    ShadowOffset = new Vector2(0, 0.08f),
+                                                    MaxWidth = panel_width - 20,
+                                                },
+                                                artistText = new OsuSpriteText
+                                                {
+                                                    Font = new FontUsage("trebuchetms", 15.2f),
+                                                    Colour = new Color4(0.9f, 0.9f, 0.9f, 1),
+                                                    ShadowColour = Color4.Black,
+                                                    ShadowOffset = new Vector2(0, 0.08f),
+                                                    MaxWidth = panel_width - 20,
+                                                },
+                                            },
                                         },
                                     },
                                 },
