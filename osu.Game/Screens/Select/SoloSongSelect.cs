@@ -969,6 +969,11 @@ namespace osu.Game.Screens.Select
             peersuModSettingTracker = new ModSettingChangeTracker(value.NewValue);
             peersuModSettingTracker.SettingChanged += _ => peersuViewportDirty = true;
             peersuViewportDirty = true;
+
+            // Star-rating audit trail: record every selected-mods transition so live logs can prove whether mod
+            // toggles ever reached a viewport re-push (the Dec-29 session logged mods=[] on all pushes — this line
+            // distinguishes "user never toggled mods" from "toggle lost somewhere in the pipeline").
+            Logger.Log($"Peersu! star audit (host): selected mods changed to [{string.Join(",", value.NewValue.Select(m => m.Acronym))}] — viewport re-push scheduled.", level: LogLevel.Verbose);
         }
 
         private void onPeersuAdjustedStarRatingUpdated()

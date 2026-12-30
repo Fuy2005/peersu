@@ -149,6 +149,71 @@ namespace osu.Game.Database
             }
         }
 
+        /// <summary>
+        /// peersu!: per-ruleset sanity ceilings for stored star ratings. Any stored value above a ruleset's
+        /// ceiling is impossible for legitimately mapped content (live-library forensics found contamination
+        /// reaching 97–392★) and gets flagged alongside never-computed (&lt; 0) and placeholder-exactly-zero
+        /// records, which the vanilla &lt; 0-only query never repairs. Ceilings are deliberately generous — real
+        /// maxima sit far below (osu ≈ 9★, taiko ≈ 7★, mania ≈ 14★, fruits ≈ 8★) — so no playable chart is ever
+        /// touched. Rulesets missing from this map carry no ceiling; only the missing/zero classes apply to them.
+        /// </summary>
+        internal static readonly Dictionary<string, double> PeersuStarRatingSanityCeilings = new Dictionary<string, double>
+        {
+            [@"osu"] = 15,
+            [@"taiko"] = 15,
+            [@"mania"] = 20,
+            [@"fruits"] = 15,
+        };
+
+        /// <summary>Classification of a stored star rating for the repair scan (breakdown log + tests).</summary>
+        internal enum PeersuStarRatingIssue
+        {
+            Valid,
+            Missing,
+            Zeroed,
+            OutOfRange,
+        }
+
+        /// <summary>
+        /// Classifies one stored rating. Mirrors <see cref="buildPeersuStarRatingCeilingQuery"/>; both halves
+        /// are pinned by focused tests so the queries and the breakdown log can never drift apart.
+        /// </summary>
+        internal static PeersuStarRatingIssue classifyStoredStarRating(double starRating, string rulesetShortName)
+        {
+            if (starRating < 0)
+                return PeersuStarRatingIssue.Missing;
+
+            if (starRating == 0)
+                return PeersuStarRatingIssue.Zeroed;
+
+            if (PeersuStarRatingSanityCeilings.TryGetValue(rulesetShortName, out double ceiling) && starRating > ceiling)
+                return PeersuStarRatingIssue.OutOfRange;
+
+            return PeersuStarRatingIssue.Valid;
+        }
+
+        /// <summary>
+        /// peersu!: Realm query selecting beatmaps whose stored star rating may be above the per-ruleset sanity
+        /// ceiling. Uses the string filter engine because LINQ <c>Where</c> cannot traverse the Ruleset link (see
+        /// ScoreInfoExtensions.GetAllLocalScoresForUser). Placeholder order matches argument order.
+        /// </summary>
+        internal static (string Query, QueryArgument[] Arguments) buildPeersuStarRatingCeilingQuery()
+        {
+            string starRating = nameof(BeatmapInfo.StarRating);
+            string rulesetShortName = $"{nameof(BeatmapInfo.Ruleset)}.{nameof(RulesetInfo.ShortName)}";
+
+            var clauses = new List<string>();
+            var arguments = new List<QueryArgument>();
+
+            foreach (var pair in PeersuStarRatingSanityCeilings)
+            {
+                clauses.Add($"({rulesetShortName} == ${arguments.Count} AND {starRating} > {pair.Value.ToString(CultureInfo.InvariantCulture)})");
+                arguments.Add(pair.Key);
+            }
+
+            return ($"({string.Join(" OR ", clauses)})", arguments.ToArray());
+        }
+
         /// <remarks>
         /// This is split out from <see cref="processOnlineBeatmapSetsWithNoUpdate"/> as a separate process to prevent high server-side load
         /// from the <see cref="beatmapUpdater"/> firing online requests as part of the update.
@@ -157,19 +222,63 @@ namespace osu.Game.Database
         private void populateMissingStarRatings()
         {
             HashSet<Guid> beatmapIds = new HashSet<Guid>();
+            int missingCount = 0;
+            int zeroedCount = 0;
+            int outOfRangeCount = 0;
 
             Logger.Log("Querying for beatmaps with missing star ratings...");
 
+            var (ceilingQuery, ceilingArguments) = buildPeersuStarRatingCeilingQuery();
+
             realmAccess.Run(r =>
             {
-                foreach (var b in r.All<BeatmapInfo>().Where(b => b.StarRating < 0 && b.BeatmapSet != null))
+                // peersu! repair classes 1+2: never-computed and placeholder-exactly-zero records. Vanilla only
+                // handled < 0; live-library forensics found 738 records stuck at exactly 0.0 which were therefore
+                // never reprocessed. The orphan (set-less) guard stays in translatable LINQ — raw-query null-link
+                // syntax has no precedent in this codebase.
+                foreach (var b in r.All<BeatmapInfo>().Where(b => b.BeatmapSet != null && (b.StarRating < 0 || b.StarRating == 0)))
+                {
+                    var issue = classifyStoredStarRating(b.StarRating, b.Ruleset.ShortName);
+
+                    if (issue == PeersuStarRatingIssue.Valid)
+                        continue;
+
                     beatmapIds.Add(b.ID);
+
+                    switch (issue)
+                    {
+                        case PeersuStarRatingIssue.Missing:
+                            missingCount++;
+                            break;
+                        case PeersuStarRatingIssue.Zeroed:
+                            zeroedCount++;
+                            break;
+                        case PeersuStarRatingIssue.OutOfRange:
+                            outOfRangeCount++;
+                            break;
+                    }
+                }
+
+                // peersu! repair class 3: per-ruleset impossible values via the string filter engine (LINQ cannot
+                // traverse the Ruleset link). Orphan guard done in memory for the same reason as above.
+                foreach (var b in r.All<BeatmapInfo>().Filter(ceilingQuery, ceilingArguments))
+                {
+                    if (b.BeatmapSet == null)
+                        continue;
+
+                    var issue = classifyStoredStarRating(b.StarRating, b.Ruleset.ShortName);
+
+                    if (issue != PeersuStarRatingIssue.OutOfRange || !beatmapIds.Add(b.ID))
+                        continue;
+
+                    outOfRangeCount++;
+                }
             });
 
             if (beatmapIds.Count == 0)
                 return;
 
-            Logger.Log($"Found {beatmapIds.Count} beatmaps which require star rating reprocessing.");
+            Logger.Log($"Found {beatmapIds.Count} beatmaps which require star rating reprocessing ({missingCount} missing, {zeroedCount} zeroed, {outOfRangeCount} out-of-range).");
 
             var notification = showProgressNotification(beatmapIds.Count, "Reprocessing star rating for beatmaps", "beatmaps' star ratings have been updated");
 
