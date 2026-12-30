@@ -1177,29 +1177,22 @@ namespace osu.Game
         private const int peersuBaseStarRatingCacheLimit = 256;
 
         /// <summary>
-        /// Base (unmodded) star rating for <paramref name="beatmap"/> to stream to the peer. The Realm
-        /// value wins when populated; for fresh imports (Realm carries -1) the rating is computed via
-        /// the difficulty cache and cached per MD5 — until it lands the wire value is 0, which the peer
-        /// renders as "0*" on its header / mod menu instead of leaving it blank. Once the computation
-        /// completes the mirrored selection state is re-pushed (when the map is still the current
+        /// Base (unmodded) star rating for <paramref name="beatmap"/> to stream to the peer. Vanilla never
+        /// trusts the stored Realm value for display — it seeds with it but converges to a live difficulty-cache
+        /// computation — so this always computes via the difficulty cache and prefers the fresh result once it
+        /// lands (cached per MD5). Until then the stored value seeds the wire value when populated, otherwise
+        /// 0, which the peer renders as "0*" on its header / mod menu instead of leaving it blank. Once the
+        /// computation completes the mirrored selection state is re-pushed (when the map is still the current
         /// selection) so the peer picks up the real value without waiting for the next selection change.
         /// </summary>
         private double resolvePeersuBaseStarRating(BeatmapInfo beatmap)
         {
-            if (beatmap.StarRating >= 0)
-                return beatmap.StarRating;
-
             string md5 = beatmap.MD5Hash ?? string.Empty;
 
-            if (string.IsNullOrEmpty(md5))
-                return 0;
+            if (!string.IsNullOrEmpty(md5) && !peersuBaseStarRatings.ContainsKey(md5))
+                requestPeersuBaseStarRating(beatmap, md5);
 
-            if (peersuBaseStarRatings.TryGetValue(md5, out double cached))
-                return cached;
-
-            requestPeersuBaseStarRating(beatmap, md5);
-
-            return 0;
+            return Screens.Select.SoloSongSelect.selectPeersuBaseStarRatingValue(beatmap.StarRating, md5, peersuBaseStarRatings);
         }
 
         private void requestPeersuBaseStarRating(BeatmapInfo beatmap, string md5)

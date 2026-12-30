@@ -1234,10 +1234,10 @@ namespace osu.Game.Screens.Select
         private RealmAccess peersuRealmAccess { get; set; } = null!;
 
         /// <summary>
-        /// Star ratings computed through the local difficulty cache for cards whose Realm StarRating
-        /// field is not yet populated (fresh imports carry -1). Keyed by md5 so repeated viewport
-        /// pushes reuse the computed value; the viewport is marked dirty once a rating finishes so
-        /// the mirror picks it up.
+        /// Star ratings computed through the local difficulty cache for every visible card, keyed by
+        /// md5 so repeated viewport pushes reuse the computed value; the viewport is marked dirty once
+        /// a rating finishes so the mirror picks it up. Mirrors vanilla song select, where the displayed
+        /// rating always converges to a live computation instead of trusting the stored Realm value.
         /// </summary>
         private readonly Dictionary<string, double> peersuComputedStarRatings = new Dictionary<string, double>();
         private readonly HashSet<string> peersuStarRatingsInFlight = new HashSet<string>();
@@ -1251,22 +1251,38 @@ namespace osu.Game.Screens.Select
         private const int peersuStarRatingMaxAttempts = 3;
         private readonly Dictionary<string, int> peersuStarRatingAttempts = new Dictionary<string, int>();
 
-        private double resolvePeersuCardStarRating(BeatmapInfo beatmap)
+        /// <summary>
+        /// Pure base-rating decision shared by the carousel cards (<see cref="resolvePeersuCardStarRating"/>)
+        /// and the mirrored selection state (OsuGameBase.resolvePeersuBaseStarRating): a fresh
+        /// difficulty-cache computation always wins over the stored Realm value, which can be stale or
+        /// contaminated; until it lands the stored value seeds the display — matching vanilla's
+        /// approximate-start bindable in BeatmapDifficultyCache.GetBindableDifficulty — and 0 covers the
+        /// "nothing known yet" case.
+        /// </summary>
+        internal static double selectPeersuBaseStarRatingValue(double storedStarRating, string md5, IReadOnlyDictionary<string, double> computedRatings)
         {
-            if (beatmap.StarRating >= 0)
-                return beatmap.StarRating;
-
-            string md5 = beatmap.MD5Hash ?? string.Empty;
-
-            if (string.IsNullOrEmpty(md5))
-                return 0;
-
-            if (peersuComputedStarRatings.TryGetValue(md5, out double computed))
+            if (!string.IsNullOrEmpty(md5) && computedRatings.TryGetValue(md5, out double computed))
                 return computed;
 
-            requestPeersuStarRatingComputation(beatmap, md5);
+            return storedStarRating >= 0 ? storedStarRating : 0;
+        }
 
-            return 0;
+        /// <summary>
+        /// Vanilla never trusts the stored Realm value for display: GetBindableDifficulty seeds with it
+        /// but immediately converges to a live difficulty-cache computation (see reference
+        /// BeatmapDifficultyCache.GetBindableDifficulty / PanelBeatmap.computeStarRating). Stored values
+        /// can be stale or contaminated, so every card kicks off a computation and prefers the fresh
+        /// result once it lands; until then the stored value seeds the card (better than "-"), matching
+        /// vanilla's approximate-start bindable.
+        /// </summary>
+        private double resolvePeersuCardStarRating(BeatmapInfo beatmap)
+        {
+            string md5 = beatmap.MD5Hash ?? string.Empty;
+
+            if (!string.IsNullOrEmpty(md5) && !peersuComputedStarRatings.ContainsKey(md5))
+                requestPeersuStarRatingComputation(beatmap, md5);
+
+            return selectPeersuBaseStarRatingValue(beatmap.StarRating, md5, peersuComputedStarRatings);
         }
 
         private void requestPeersuStarRatingComputation(BeatmapInfo beatmap, string md5)
@@ -1318,11 +1334,11 @@ namespace osu.Game.Screens.Select
         }
 
         /// <summary>
-        /// Persists a freshly computed star rating to the host's Realm record so the host's own
-        /// carousel, later viewport pushes and future sessions all see the real value instead of
-        /// recomputing (or streaming "-"). Only writes when the stored value is still unpopulated,
-        /// matching <see cref="osu.Game.Database.BackgroundDataStoreProcessor"/> semantics. Best
-        /// effort — the in-memory cache keeps serving the current session regardless.
+        /// Persists a freshly computed star rating to the host's Realm record so later viewport pushes,
+        /// future sessions and vanilla's sort/filter (which read the stored field) all see the real
+        /// value. Writes whenever the stored value differs from the fresh computation — including stale
+        /// or contaminated positive values — matching <see cref="osu.Game.Database.BackgroundDataStoreProcessor"/>
+        /// recompute semantics. Best effort — the in-memory cache keeps serving the current session regardless.
         /// </summary>
         private void writeBackPeersuStarRating(BeatmapInfo beatmap, string md5, double stars)
         {
@@ -1332,7 +1348,7 @@ namespace osu.Game.Screens.Select
 
                 peersuRealmAccess.Write(realm =>
                 {
-                    if (realm.Find<BeatmapInfo>(id) is BeatmapInfo live && live.StarRating < 0)
+                    if (realm.Find<BeatmapInfo>(id) is BeatmapInfo live && Math.Abs(live.StarRating - stars) > 0.005)
                         live.StarRating = stars;
                 });
             }
