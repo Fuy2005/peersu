@@ -32,8 +32,6 @@ namespace osu.Game.Online.Steam
         /// <summary>File under %TEMP% through which the host publishes the room code (lobby ID) to the client.</summary>
         public const string RoomCodeFileName = "peersu-room.txt";
 
-        private const float PhaseTimeout = 45f;
-        private const float OverallTimeout = 180f;
         private const float ExitDelay = 2f;
 
         private const int AutotestBeatmapOnlineId = 999001;
@@ -76,7 +74,6 @@ namespace osu.Game.Online.Steam
 
         private Phase phase = Phase.AwaitSteam;
         private DateTimeOffset phaseStartedAt = DateTimeOffset.Now;
-        private DateTimeOffset overallStartedAt = DateTimeOffset.Now;
         private float exitCountdown = -1f;
 
         private DateTimeOffset nextFrameSendAt = DateTimeOffset.MinValue;
@@ -126,7 +123,6 @@ namespace osu.Game.Online.Steam
             // wall-clock based so the harness is frame-rate independent (Component.Update has no delta).
             DateTimeOffset now = DateTimeOffset.Now;
             float phaseTime = (float)(now - phaseStartedAt).TotalSeconds;
-            float overallTime = (float)(now - overallStartedAt).TotalSeconds;
 
             if (phase == Phase.Finished)
             {
@@ -141,11 +137,8 @@ namespace osu.Game.Online.Steam
                 return;
             }
 
-            if (overallTime > OverallTimeout)
-            {
-                Fail($"overall timeout ({OverallTimeout}s) reached while in phase {phase}.");
-                return;
-            }
+            // No phase or overall timeouts by design: the two windows may be started minutes apart and a
+            // slow connect must never fail the run — every wait below is indefinite (user decision 2026-12-29).
 
             switch (phase)
             {
@@ -231,10 +224,7 @@ namespace osu.Game.Online.Steam
                     break;
 
                 case Phase.AwaitPeer:
-                    // progress arrives via the session-state callback (peer connection established).
-                    if (phaseTime > PhaseTimeout)
-                        Fail("peer never connected (timed out waiting for the session to become Connected).");
-
+                    // progress arrives via the session-state callback (peer connection established); waits indefinitely.
                     break;
 
                 case Phase.AwaitMapRequest:
@@ -245,8 +235,6 @@ namespace osu.Game.Online.Steam
                         Log("client accepted the map request — broadcasting the gameplay start.");
                         StartGameplayRound();
                     }
-                    else if (phaseTime > PhaseTimeout)
-                        Fail("client never accepted the map request.");
 
                     break;
 
@@ -260,8 +248,6 @@ namespace osu.Game.Online.Steam
                         session.RespondToMapRequest(accept: true);
                         SetPhase(Phase.AwaitStart);
                     }
-                    else if (phaseTime > PhaseTimeout)
-                        Fail("host never sent a map request.");
 
                     break;
 
@@ -272,10 +258,6 @@ namespace osu.Game.Online.Steam
                         Log("gameplay start received from host.");
                         SetPhase(Phase.Handshake);
                     }
-                    else if (phaseTime > PhaseTimeout)
-                    {
-                        Fail("host never broadcast the gameplay start.");
-                    }
 
                     break;
 
@@ -284,10 +266,6 @@ namespace osu.Game.Online.Steam
                     {
                         Log("ready handshake complete (both players confirmed ready).");
                         SetPhase(Phase.ExchangeInput);
-                    }
-                    else if (phaseTime > PhaseTimeout)
-                    {
-                        Fail("peer never confirmed ready.");
                     }
 
                     break;
@@ -321,10 +299,6 @@ namespace osu.Game.Online.Steam
                     {
                         Log("completion handshake confirmed by peer.");
                         Pass();
-                    }
-                    else if (phaseTime > PhaseTimeout)
-                    {
-                        Fail("peer never reported completion.");
                     }
 
                     break;
