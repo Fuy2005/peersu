@@ -268,6 +268,7 @@ namespace osu.Game
         /// into a single push so the client doesn't restart its preview audio per card.</summary>
         private const double peersuSelectionPushDebounceMs = 180;
         private ScheduledDelegate peersuSelectionPushHandle;
+        private ModSettingChangeTracker peersuModSettingTracker;
 
         /// <summary>
         /// Peersu! (GOALS.md Part 4) Difficulty Adjust sync state. The driver (whichever side is not
@@ -612,7 +613,14 @@ namespace osu.Game
 
             // Driver authority: broadcast selection changes whenever beatmap or mods change.
             Beatmap.BindValueChanged(_ => onPeersuLocalSelectionChanged());
-            SelectedMods.BindValueChanged(_ => onPeersuLocalSelectionChanged());
+            SelectedMods.BindValueChanged(mods =>
+            {
+                // Mod setting changes (e.g. DoubleTime speed) alter both the synced mods and the live star rating.
+                peersuModSettingTracker?.Dispose();
+                peersuModSettingTracker = new ModSettingChangeTracker(mods.NewValue);
+                peersuModSettingTracker.SettingChanged += _ => onPeersuLocalSelectionChanged();
+                onPeersuLocalSelectionChanged();
+            });
             // GOALS.md Part 4: keep an eye on the selected DA mod so its parameter edits are synced.
             SelectedMods.BindValueChanged(_ => updatePeersuDaWatch());
             peersuSession.ModSyncReceived += onPeersuModSyncReceived;
@@ -948,6 +956,40 @@ namespace osu.Game
 
         #endregion
 
+        private bool peersuSelectionLiveStarRatingInFlight;
+
+        /// <summary>
+        /// The live star rating of the driver's selection under the current ruleset and mods, for a mirror without the
+        /// beatmap file. Cached lookups resolve synchronously; otherwise -1 is sent and the selection is re-pushed
+        /// once the computation completes.
+        /// </summary>
+        private double resolvePeersuSelectionLiveStarRating(BeatmapInfo beatmap)
+        {
+            if (difficultyCache == null)
+                return -1;
+
+            var task = difficultyCache.GetDifficultyAsync(beatmap, Ruleset.Value, SelectedMods.Value);
+
+            if (task.IsCompletedSuccessfully)
+                return task.GetResultSafely()?.Stars ?? -1;
+
+            if (!peersuSelectionLiveStarRatingInFlight)
+            {
+                peersuSelectionLiveStarRatingInFlight = true;
+
+                task.ContinueWith(t => Schedule(() =>
+                {
+                    peersuSelectionLiveStarRatingInFlight = false;
+
+                    // Failed computations are not cached, so re-pushing on them would loop forever.
+                    if (t.IsCompletedSuccessfully && t.GetResultSafely() != null)
+                        onPeersuLocalSelectionChanged();
+                }), TaskScheduler.Default);
+            }
+
+            return -1;
+        }
+
         private CoopSongSelectState buildPeersuSelectionState()
         {
             var state = new CoopSongSelectState
@@ -992,6 +1034,7 @@ namespace osu.Game
                 }
 
                 state.StarRating = beatmap.StarRating;
+                state.AdjustedStarRating = resolvePeersuSelectionLiveStarRating(beatmap);
                 state.Length = beatmap.Length;
                 state.BPM = beatmap.BPM;
 
@@ -1817,7 +1860,7 @@ namespace osu.Game
                 // maps to None, matching the wire convention).
                 StatusInt = state.RankedStatus == -1 ? (int)BeatmapOnlineStatus.None : state.RankedStatus,
                 DifficultyName = state.DifficultyName,
-                StarRating = state.StarRating,
+                StarRating = state.DisplayedStarRating,
                 BPM = state.BPM,
                 Length = state.Length,
                 BeatmapSet = new BeatmapSetInfo
@@ -1857,7 +1900,7 @@ namespace osu.Game
             // cache, so tracked star-rating bindables (header wedge, panel, mod-overlay attributes)
             // would otherwise keep showing the stale rating.
             var previousStarRating = beatmapInfo.StarRating;
-            beatmapInfo.StarRating = state.StarRating;
+            beatmapInfo.StarRating = state.DisplayedStarRating;
             beatmapInfo.BPM = state.BPM;
             beatmapInfo.Length = state.Length;
             // Part 4: keep the mirrored badge in sync across difficulty switches (-1 "unknown" → None).

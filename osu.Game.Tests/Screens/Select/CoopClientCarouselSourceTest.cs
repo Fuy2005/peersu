@@ -92,6 +92,34 @@ namespace osu.Game.Tests.Screens.Select
         }
 
         [Test]
+        public void HostLiveStarRatingsOverrideStoredRatingsOnMirroredCards()
+        {
+            var source = new CoopClientCarouselSource(null, new BeatmapDifficultyCache());
+            var initial = createViewport(selectedIndex: 0, scrollOffset: 0);
+            initial.Cards[0].StarRating = 2.25;
+            initial.Cards[1].StarRating = 3;
+            source.ApplySnapshot(initial);
+
+            var firstBeatmap = ((GroupedBeatmap)source.Drive.Items[0].Model).Beatmap;
+            var secondBeatmap = ((GroupedBeatmap)source.Drive.Items[1].Model).Beatmap;
+            Assert.That(firstBeatmap.StarRating, Is.EqualTo(2.25), "cards without a host live rating show the stored rating");
+
+            var withMods = createViewport(selectedIndex: 0, scrollOffset: 0);
+            withMods.Cards[0].StarRating = 2.25;
+            withMods.Cards[0].ModAdjustedStarRating = 2.89;
+            withMods.Cards[1].StarRating = 3;
+            withMods.Cards[1].ModAdjustedStarRating = 4.1;
+            source.ApplySnapshot(withMods);
+
+            Assert.That(firstBeatmap.StarRating, Is.EqualTo(2.89), "a mods change on the host must update reused mirrored cards");
+            Assert.That(secondBeatmap.StarRating, Is.EqualTo(4.1));
+
+            var newCard = createCard(2, "map-three", 200);
+            newCard.ModAdjustedStarRating = 5.5;
+            Assert.That(CoopClientCarouselSource.GetDisplayedStarRating(newCard), Is.EqualTo(5.5));
+        }
+
+        [Test]
         public void PreviewRequestTimeoutAppliesOnlyToTheActiveRequest()
         {
             const string md5Hash = "preview-map";

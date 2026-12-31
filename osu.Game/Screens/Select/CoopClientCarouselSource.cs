@@ -254,6 +254,7 @@ namespace osu.Game.Screens.Select
               .Append(card.ItemType).Append(':')
               .Append(card.BeatmapSetIdentity).Append(':')
               .Append(card.StarRating.ToString(invariant)).Append(':')
+              .Append(card.ModAdjustedStarRating.ToString(invariant)).Append(':')
               .Append(card.CircleSize.ToString(invariant)).Append(':')
               .Append(card.ApproachRate.ToString(invariant)).Append(':')
               .Append(card.OverallDifficulty.ToString(invariant)).Append(':')
@@ -308,6 +309,7 @@ namespace osu.Game.Screens.Select
                   .Append(card.DrawHeight.ToString(invariant)).Append(':')
                   .Append(card.IsExpanded).Append(':')
                   .Append(card.StarRating.ToString(invariant)).Append(':')
+                  .Append(card.ModAdjustedStarRating.ToString(invariant)).Append(':')
                   .Append(card.CircleSize.ToString(invariant)).Append(':')
                   .Append(card.ApproachRate.ToString(invariant)).Append(':')
                   .Append(card.OverallDifficulty.ToString(invariant)).Append(':')
@@ -330,6 +332,13 @@ namespace osu.Game.Screens.Select
         }
 
         /// <summary>
+        /// The rating a mirrored card displays: the host's live rating under its current mods when available, since the
+        /// mirror has no beatmap file to compute one from; otherwise the host's stored rating.
+        /// </summary>
+        public static double GetDisplayedStarRating(CoopViewportCard card)
+            => card.ModAdjustedStarRating >= 0 ? card.ModAdjustedStarRating : card.StarRating;
+
+        /// <summary>
         /// Create (or reuse) a synthetic beatmap for a streamed card. Cached by MD5 so repeated snapshots
         /// return the same instance — required for the host's selection model to match client items by reference.
         /// </summary>
@@ -341,11 +350,13 @@ namespace osu.Game.Screens.Select
 
             if (beatmapCache.TryGetValue(key, out var cached))
             {
-                // The host may re-push a viewport with an updated stored rating; refresh the cached
-                // instance so panels pick up the new value on the next rebuild.
-                if (cached.StarRating != card.StarRating)
+                // The host re-pushes the viewport whenever its rating for a card changes (late computation,
+                // mods or ruleset change); refresh the cached instance so panels pick up the new value.
+                double starRating = GetDisplayedStarRating(card);
+
+                if (cached.StarRating != starRating)
                 {
-                    cached.StarRating = card.StarRating;
+                    cached.StarRating = starRating;
 
                     // Panels on screen hold tracked difficulty-cache bindables seeded from the old
                     // value. Without an invalidate they keep showing the stale rating until the panel
@@ -372,7 +383,7 @@ namespace osu.Game.Screens.Select
             {
                 OnlineID = card.BeatmapOnlineId,
                 DifficultyName = card.DifficultyName ?? string.Empty,
-                StarRating = card.StarRating,
+                StarRating = GetDisplayedStarRating(card),
                 BPM = card.Bpm,
                 // BeatmapInfo.Length is stored in milliseconds; the wire format carries seconds.
                 Length = card.LengthSeconds * 1000.0,
