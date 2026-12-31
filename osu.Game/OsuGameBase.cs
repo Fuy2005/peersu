@@ -310,6 +310,9 @@ namespace osu.Game
         private long peersuHandoffStartTick;
         private bool peersuHandoffStallWarned;
 
+        private const double peersu_handoff_fallback_remaining_ms = 250;
+        private const long peersu_handoff_fallback_timeout_ms = 3000;
+
         // Peersu! streamed-preview fade/loop cycle: relayed clips play to their true end (BASS looping is
         // off — see RemoteCoopWorkingBeatmap), then this watchdog runs the loop cycle — fade out over the
         // clip's final 500 ms, wait 1 s of silence, restart from the preview point and fade back in over
@@ -1630,6 +1633,22 @@ namespace osu.Game
                 {
                     peersuHandoffStallWarned = true;
                     Logger.Log($"Peersu!: preview stall warning for {md5Hash}: the playing clip has {(liveTrack.Length - liveTrack.CurrentTime) / 1000:F1}s left but the extended revision is still loading.", level: LogLevel.Important);
+                }
+
+                // the preload never reporting loaded must not strand playback at the end of the old clip: once the
+                // live clip is (nearly) out of audio or the preload has taken too long, swap immediately instead.
+                long waitedMs = Environment.TickCount64 - peersuHandoffStartTick;
+                bool liveNearlyOut = liveTrack != null && liveTrack.Length > 0
+                                                       && (liveTrack.Length - liveTrack.CurrentTime < peersu_handoff_fallback_remaining_ms || !liveTrack.IsRunning);
+
+                if (liveNearlyOut || waitedMs > peersu_handoff_fallback_timeout_ms)
+                {
+                    Logger.Log($"Peersu!: preview handoff for {md5Hash} fell back to an immediate swap after {waitedMs} ms "
+                               + $"(preload loaded={latest.IsLoaded} length={latest.Length / 1000:F1}s; live clip at {(liveTrack?.CurrentTime ?? 0) / 1000:F1}s "
+                               + $"of {(liveTrack?.Length ?? 0) / 1000:F1}s, running={liveTrack?.IsRunning}).");
+
+                    cancelPeersuPreviewHandoff();
+                    extendPeersuPreviewTrackImmediate(preview, temporary, md5Hash);
                 }
 
                 return;
