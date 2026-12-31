@@ -1300,8 +1300,9 @@ namespace osu.Game.Tests.Online.Steam
 
         /// <summary>
         /// GOALS.md Part 4: the Free-mode map request carries the requester's DA parameters (CS / OD / HP /
-        /// ExtendedLimits — never AR) and they parse back identically; legacy payloads without the DA
-        /// tail still parse successfully with default (inactive) DA values.
+        /// ExtendedLimits — never AR) and they parse back identically; the mapper display name (appended
+        /// last on the wire) round-trips too; legacy payloads without the DA tail still parse successfully
+        /// with default (inactive) DA values and an empty mapper.
         /// </summary>
         [Test]
         public void Test_MapRequestCarriesDaParametersAndToleratesLegacyPayloads()
@@ -1318,6 +1319,7 @@ namespace osu.Game.Tests.Online.Steam
                 DifficultyName = "Extra",
                 BeatmapMD5Hash = "requested-map-md5",
                 PreviewTimeMs = 3210,
+                MapperName = "Test Mapper",
                 DaActive = true,
                 DaCircleSize = 3.7f,
                 DaOverallDifficulty = 9.3f,
@@ -1340,6 +1342,7 @@ namespace osu.Game.Tests.Online.Steam
             Assert.That(receivedInfo.DaExtendedLimits, Is.True);
             Assert.That(receivedInfo.BeatmapMD5Hash, Is.EqualTo(request.BeatmapMD5Hash));
             Assert.That(receivedInfo.PreviewTimeMs, Is.EqualTo(request.PreviewTimeMs));
+            Assert.That(receivedInfo.MapperName, Is.EqualTo(request.MapperName), "mapper display name must survive the wire round-trip");
 
             // legacy payload (built without the DA tail) still parses with default DA values.
             using (var ms = new System.IO.MemoryStream())
@@ -1365,6 +1368,7 @@ namespace osu.Game.Tests.Online.Steam
                 Assert.That(legacy.DaOverallDifficulty, Is.Null);
                 Assert.That(legacy.DaDrainRate, Is.Null);
                 Assert.That(legacy.DaExtendedLimits, Is.False);
+                Assert.That(legacy.MapperName, Is.Empty, "legacy payload predates the mapper field and parses with an empty mapper");
             }
         }
 
@@ -1415,10 +1419,10 @@ namespace osu.Game.Tests.Online.Steam
                              && clientSession.SyncBias.Value == CoopSyncBias.AimBias);
 
                 Assert.That(hostSession.SyncBias.Value, Is.EqualTo(CoopSyncBias.AimBias));
-                Assert.That(hostSync.IsSimulationAuthority, Is.True, "AimBias: the Aim player (host) simulates");
+                Assert.That(hostSync.IsSimulationAuthority, Is.True, "AimBias: the Aim player simulates");
                 Assert.That(clientSync.IsSimulationAuthority, Is.False);
                 Assert.That(hostSync.ClockStartStaggerMs, Is.EqualTo(Math.Max(0, hostSession.SmoothedRttMs / 2)),
-                    "AimBias: the biased Aim player (host) waits RTT/2 and owns score priority");
+                    "AimBias: the biased Aim player waits RTT/2 and owns score priority");
                 Assert.That(clientSync.ClockStartStaggerMs, Is.EqualTo(0));
                 Assert.That(hostSync.ShouldPredictLocalHits, Is.False);
                 // Peersu! bugfix (aim-bias hit registration): the AimBias Tapper must NOT run phantom
@@ -1433,11 +1437,11 @@ namespace osu.Game.Tests.Online.Steam
                              && clientSession.SyncBias.Value == CoopSyncBias.TapBias);
 
                 Assert.That(hostSync.IsSimulationAuthority, Is.False);
-                Assert.That(clientSync.IsSimulationAuthority, Is.True, "TapBias: the Tap player (client) simulates");
+                Assert.That(clientSync.IsSimulationAuthority, Is.True, "TapBias: the Tap player simulates");
                 Assert.That(clientSync.ClockStartStaggerMs, Is.EqualTo(Math.Max(0, clientSession.SmoothedRttMs / 2)),
-                    "TapBias: the biased Tap player (client) waits RTT/2 and owns score priority");
+                    "TapBias: the biased Tap player waits RTT/2 and owns score priority");
                 Assert.That(hostSync.ClockStartStaggerMs, Is.EqualTo(0));
-                Assert.That(hostSync.ShouldPredictLocalHits, Is.True, "TapBias: the Aim player (host) runs invisible hit prediction");
+                Assert.That(hostSync.ShouldPredictLocalHits, Is.True, "TapBias: the Aim player runs invisible hit prediction");
                 Assert.That(clientSync.ShouldPredictLocalHits, Is.False);
 
                 // role swap: the client switches to Aim and both sides stay inverse mirrors.
@@ -2410,7 +2414,7 @@ namespace osu.Game.Tests.Online.Steam
                 Assert.That(hostJudgments.Count + clientJudgments.Count, Is.EqualTo(0),
                     "Balanced mode has no judgment authority on either side");
 
-                // AimBias: the Aim peer (host) is authoritative.
+                // AimBias: the Aim peer is authoritative.
                 hostSession.SetSyncBias(CoopSyncBias.AimBias);
                 PumpUntil(() => hostSync.IsSimulationAuthority && !clientSync.IsSimulationAuthority);
 
@@ -2428,7 +2432,7 @@ namespace osu.Game.Tests.Online.Steam
                     (45, HitResult.Miss),
                 }));
 
-                // TapBias: authority flips to the Tap peer (client).
+                // TapBias: authority flips to the Tap peer.
                 hostSession.SetSyncBias(CoopSyncBias.TapBias);
                 PumpUntil(() => clientSync.IsSimulationAuthority && !hostSync.IsSimulationAuthority);
 
@@ -2769,126 +2773,6 @@ namespace osu.Game.Tests.Online.Steam
         }
 
         /// <summary>
-        /// Star-rating accuracy journey (song-select carousel pass): the driver pushes viewport snapshots
-        /// carrying per-card base and mod-adjusted star ratings over the real loopback wire, and the
-        /// client's actual <see cref="CoopClientCarouselSource"/> must land them on the synthetic beatmaps
-        /// exactly — covering live mod toggles (adjusted value while mods are on, revert to base when they
-        /// come off) and late base-rating computation (placeholder 0 → computed value). Every card keeps
-        /// its carousel-item identity so on-screen panels refresh in place instead of rebuilding.
-        /// </summary>
-        [Test]
-        public void Test_StarRatingJourneyThroughWireAndCarouselSource()
-        {
-            // --- Pre-Steps: real session negotiation — the client opts into mirroring, which makes the
-            // host the driver that is allowed to stream viewports.
-            clientSession.SetSongSelectMode(CoopSongSelectMode.Mirrored);
-            PumpUntil(() => hostSession.PeerSongSelectMode.Value == CoopSongSelectMode.Mirrored);
-
-            Assert.That(hostSession.IsSongSelectDriver, Is.True);
-            Assert.That(clientSession.IsSongSelectMirrored, Is.True);
-
-            var hostSelect = new CoopSongSelectSync(hostSession);
-            var clientSelect = new CoopSongSelectSync(clientSession);
-
-            try
-            {
-                // The client-side consumer wired exactly like SoloSongSelect: every received viewport is
-                // applied to the carousel source that drives the mirrored carousel.
-                var received = new List<CoopSongSelectViewport>();
-                var source = new CoopClientCarouselSource(null, new BeatmapDifficultyCache());
-
-                clientSelect.PeerViewportReceived += viewport =>
-                {
-                    received.Add(viewport);
-                    source.ApplySnapshot(viewport);
-                };
-
-                static CoopSongSelectViewport BuildStarViewport(long sequenceId, double base0, double base1, double adjusted0, double adjusted1, string[] mods)
-                {
-                    var viewport = new CoopSongSelectViewport
-                    {
-                        SequenceId = sequenceId,
-                        SelectedIndex = 0,
-                        ScrollOffset = 0,
-                        ViewportHeight = 768,
-                        ContentHeight = 200,
-                        TotalFilteredCount = 2,
-                        SearchText = string.Empty,
-                        SortMode = "Artist",
-                        GroupMode = "None",
-                        Mods = mods,
-                    };
-
-                    var card0 = BuildViewportCard(0);
-                    card0.StarRating = base0;
-                    card0.ModAdjustedStarRating = adjusted0;
-
-                    var card1 = BuildViewportCard(1);
-                    card1.StarRating = base1;
-                    card1.ModAdjustedStarRating = adjusted1;
-
-                    viewport.Cards.Add(card0);
-                    viewport.Cards.Add(card1);
-                    return viewport;
-                }
-
-                // --- Step 1: no mods — both cards must show their base ratings end to end.
-                Assert.That(hostSelect.PushViewport(BuildStarViewport(1, 5.0, 6.0, -1, -1, Array.Empty<string>())), Is.True);
-                PumpUntil(() => received.Count == 1);
-
-                Assert.That(received[0].Cards[0].ModAdjustedStarRating, Is.EqualTo(-1), "adjusted rating must survive the wire round-trip");
-                Assert.That(received[0].Cards[1].ModAdjustedStarRating, Is.EqualTo(-1));
-
-                var beatmap0 = ((GroupedBeatmap)source.Drive.Items[0].Model).Beatmap;
-                var beatmap1 = ((GroupedBeatmap)source.Drive.Items[1].Model).Beatmap;
-
-                Assert.That(beatmap0.StarRating, Is.EqualTo(5.0));
-                Assert.That(beatmap1.StarRating, Is.EqualTo(6.0));
-
-                // --- Step 2: the host enables HD+DT — every card must switch to its mod-adjusted rating
-                // in place (same beatmap instances; panels refresh via cache invalidation).
-                Assert.That(hostSelect.PushViewport(BuildStarViewport(2, 5.0, 6.0, 7.5, 8.25, new[] { "HD", "DT" })), Is.True);
-                PumpUntil(() => received.Count == 2);
-
-                Assert.That(received[1].Mods, Is.EqualTo(new[] { "HD", "DT" }), "mod list must survive the wire round-trip");
-                Assert.That(received[1].Cards[0].ModAdjustedStarRating, Is.EqualTo(7.5));
-                Assert.That(received[1].Cards[1].ModAdjustedStarRating, Is.EqualTo(8.25));
-
-                Assert.That(((GroupedBeatmap)source.Drive.Items[0].Model).Beatmap, Is.SameAs(beatmap0), "mod toggles must reuse beatmap instances");
-                Assert.That(((GroupedBeatmap)source.Drive.Items[1].Model).Beatmap, Is.SameAs(beatmap1));
-                Assert.That(beatmap0.StarRating, Is.EqualTo(7.5), "adjusted rating must replace the base value on the client card");
-                Assert.That(beatmap1.StarRating, Is.EqualTo(8.25));
-
-                // --- Step 3: the host removes all mods — cards must revert to their base ratings in place.
-                Assert.That(hostSelect.PushViewport(BuildStarViewport(3, 5.0, 6.0, -1, -1, Array.Empty<string>())), Is.True);
-                PumpUntil(() => received.Count == 3);
-
-                Assert.That(((GroupedBeatmap)source.Drive.Items[0].Model).Beatmap, Is.SameAs(beatmap0));
-                Assert.That(beatmap0.StarRating, Is.EqualTo(5.0), "removing mods must fall back to the base rating");
-                Assert.That(beatmap1.StarRating, Is.EqualTo(6.0));
-
-                // --- Step 4: late base computation — a fresh import streams placeholder 0 until the host's
-                // difficulty calculation lands, then the real value must replace it in place.
-                Assert.That(hostSelect.PushViewport(BuildStarViewport(4, 0, 6.0, -1, -1, Array.Empty<string>())), Is.True);
-                PumpUntil(() => received.Count == 4);
-
-                Assert.That(((GroupedBeatmap)source.Drive.Items[0].Model).Beatmap, Is.SameAs(beatmap0));
-                Assert.That(beatmap0.StarRating, Is.EqualTo(0), "placeholder rating must display while the host computes");
-
-                Assert.That(hostSelect.PushViewport(BuildStarViewport(5, 5.25, 6.0, -1, -1, Array.Empty<string>())), Is.True);
-                PumpUntil(() => received.Count == 5);
-
-                Assert.That(((GroupedBeatmap)source.Drive.Items[0].Model).Beatmap, Is.SameAs(beatmap0));
-                Assert.That(beatmap0.StarRating, Is.EqualTo(5.25), "computed rating must replace the placeholder once it lands");
-            }
-            finally
-            {
-                hostSelect.Dispose();
-                clientSelect.Dispose();
-            }
-        }
-
-        /// <summary>
         /// Free-mode load chain end to end: neither side may announce before a request is accepted,
         /// the requester gains start authority on acceptance, and the round runs ready → resend
         /// recovery → completion with both sides deactivating.
@@ -3005,7 +2889,7 @@ namespace osu.Game.Tests.Online.Steam
                 clientSync.SendPlayerReady();
                 PumpUntil(() => hostSync.BothPlayersReady && clientSync.BothPlayersReady);
 
-                // live bias switch: judgment authority moves to the Tap peer (client).
+                // live bias switch: judgment authority moves to the Tap peer.
                 var hostJudgments = new List<(int index, HitResult result)>();
                 hostSync.JudgmentSyncReceived += (index, result) => hostJudgments.Add((index, result));
 
@@ -3257,7 +3141,6 @@ namespace osu.Game.Tests.Online.Steam
                 MaxCombo = -1,
                 PreviewTime = 15000 + index * 1000,
                 RulesetId = 0,
-                ModAdjustedStarRating = 6.75 + index,
             };
         }
 

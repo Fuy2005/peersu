@@ -428,6 +428,7 @@ namespace osu.Game.Online.Steam
             Title = AutotestBeatmapTitle,
             Artist = "Autotest Artist",
             DifficultyName = "Insane",
+            MapperName = "Autotest Mapper",
         };
 
         private void onMapRequestReceived(CoopMapRequestInfo info)

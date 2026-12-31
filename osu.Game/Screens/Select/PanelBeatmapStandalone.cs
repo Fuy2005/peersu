@@ -86,8 +86,6 @@ namespace osu.Game.Screens.Select
         private FillFlowContainer mainFill = null!;
 
         private Box backgroundBorder = null!;
-        private double peersuDisplayedStars = double.NaN;
-        private bool peersuUsesStreamedStars;
 
         private BeatmapInfo beatmap => ((GroupedBeatmap)Item!.Model).Beatmap;
 
@@ -282,10 +280,8 @@ namespace osu.Game.Screens.Select
             localRank.Beatmap = null;
             starDifficultyBindable = null;
             spreadDisplay.Beatmap.Value = null;
-            peersuDisplayedStars = double.NaN;
 
             starDifficultyCancellationSource?.Cancel();
-            starDifficultyCancellationSource = null;
         }
 
         /// <summary>
@@ -318,21 +314,9 @@ namespace osu.Game.Screens.Select
         {
             starDifficultyCancellationSource?.Cancel();
             starDifficultyCancellationSource = new CancellationTokenSource();
-            peersuDisplayedStars = double.NaN;
 
             if (Item == null)
                 return;
-
-            peersuUsesStreamedStars = session?.IsCoopSessionActive == true
-                                      && session.IsSongSelectMirrored
-                                      && beatmap.Path == null;
-
-            if (peersuUsesStreamedStars)
-            {
-                starDifficultyBindable = null;
-                updatePeersuStarRating();
-                return;
-            }
 
             starDifficultyBindable = difficultyCache.GetBindableDifficulty(beatmap, starDifficultyCancellationSource.Token, SongSelect.DIFFICULTY_CALCULATION_DEBOUNCE);
             starDifficultyBindable.BindValueChanged(starDifficulty =>
@@ -351,19 +335,6 @@ namespace osu.Game.Screens.Select
                 starDifficultyCancellationSource?.Cancel();
                 starDifficultyCancellationSource = null;
             }
-            else
-            {
-                bool shouldUseStreamedStars = session?.IsCoopSessionActive == true
-                                              && session.IsSongSelectMirrored
-                                              && beatmap.Path == null;
-
-                if (shouldUseStreamedStars != peersuUsesStreamedStars
-                    || (!shouldUseStreamedStars && starDifficultyCancellationSource == null))
-                    computeStarRating();
-
-                if (peersuUsesStreamedStars)
-                    updatePeersuStarRating();
-            }
 
             // Dirty hack to make sure we don't take up spacing in parent fill flow when not displaying a rank.
             // I can't find a better way to do this.
@@ -376,19 +347,6 @@ namespace osu.Game.Screens.Select
 
             backgroundBorder.Colour = diffColour;
             difficultyIcon.Colour = starRatingDisplay.DisplayedDifficultyTextColour;
-        }
-
-        private void updatePeersuStarRating()
-        {
-            double stars = beatmap.StarRating;
-
-            if (Math.Abs(peersuDisplayedStars - stars) < 0.0001)
-                return;
-
-            peersuDisplayedStars = stars;
-            var difficulty = new StarDifficulty(stars, 0);
-            starRatingDisplay.Current.Value = difficulty;
-            spreadDisplay.StarDifficulty.Value = difficulty;
         }
 
         private void updateKeyCount()

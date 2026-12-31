@@ -4,6 +4,7 @@
 #nullable disable
 
 using System.Collections.Generic;
+using System.Linq;
 using osu.Framework.Allocation;
 using osu.Framework.Bindables;
 using osu.Framework.Graphics;
@@ -11,6 +12,7 @@ using osu.Framework.Graphics.Containers;
 using osu.Framework.Graphics.Sprites;
 using osu.Framework.Graphics.UserInterface;
 using osu.Game.Configuration;
+using osu.Game.Graphics;
 using osu.Game.Graphics.Sprites;
 using osu.Game.Graphics.UserInterfaceV2;
 using osu.Game.Online.API;
@@ -24,8 +26,8 @@ namespace osu.Game.Overlays.Settings.Sections
 {
     /// <summary>
     /// Peersu! settings tab content, grouped top to bottom as:
-    /// Connection settings (Host/Join over the Steam P2P session), a short gap,
-    /// Other settings, a short gap, and the OAuth login block at the bottom.
+    /// General settings, a short gap, Connect (Host/Join over the Steam P2P session),
+    /// a short gap, and the OAuth login block at the bottom.
     /// </summary>
     public partial class PeersuConnectionSettings : FillFlowContainer
     {
@@ -74,12 +76,49 @@ namespace osu.Game.Overlays.Settings.Sections
         [BackgroundDependencyLoader]
         private void load()
         {
-            // ── Connection settings ─────────────────────────────────────────────────────────────
+            // ── General ─────────────────────────────────────────────────────────────────────────
+            AddInternal(new OsuSpriteText
+            {
+                Text = "General",
+                Font = OsuFont.GetFont(size: 20),
+                Margin = new MarginPadding { Top = 4 },
+            });
+
+            AddInternal(makeTextSetting("Display name (defaults to Steam persona if empty)", OsuSetting.PeersuDisplayName));
+
+            var showPeerCursorItem = new SettingsCheckbox
+            {
+                LabelText = "Show peer menu cursor",
+            };
+            showPeerCursorItem.Current = config.GetBindable<bool>(OsuSetting.PeersuShowPeerMenuCursor);
+            AddInternal(showPeerCursorItem);
+
+            var showPingCounterItem = new SettingsCheckbox
+            {
+                LabelText = "Show ping counter",
+            };
+            showPingCounterItem.Current = config.GetBindable<bool>(OsuSetting.PeersuShowPingCounter);
+            AddInternal(showPingCounterItem);
+
+            // Peersu!: dims the gameplay cursor on the AimBias Tap client (there the drawn cursor is the
+            // network-injected Aimer position). 0–100%, applied live by CoopInputBridge during co-op rounds.
+            AddInternal(new SettingsItemV2(new FormSliderBar<float>
+            {
+                Caption = "Aim-bias tapper cursor opacity",
+                Current = config.GetBindable<float>(OsuSetting.PeersuAimBiasTapperCursorOpacity),
+                KeyboardStep = 0.01f,
+                DisplayAsPercentage = true,
+            }));
+
+            AddInternal(new Container { Height = 16 });
+
+            // ── Connect ─────────────────────────────────────────────────────────────────────────
             if (session != null)
             {
                 AddInternal(new OsuSpriteText
                 {
-                    Text = "Connection settings",
+                    Text = "Connect",
+                    Font = OsuFont.GetFont(size: 20),
                     Margin = new MarginPadding { Top = 4 },
                 });
 
@@ -171,7 +210,8 @@ namespace osu.Game.Overlays.Settings.Sections
                     Anchor = Anchor.Centre,
                     Origin = Anchor.Centre,
                     Size = new Vector2(16),
-                    Icon = FontAwesome.Solid.Eye,
+                    // slash-through eye == characters hidden (the box starts masked)
+                    Icon = FontAwesome.Solid.EyeSlash,
                 };
 
                 // eye toggle sits on top of the text box's right edge to show/hide the typed code
@@ -210,45 +250,11 @@ namespace osu.Game.Overlays.Settings.Sections
                 AddInternal(new Container { Height = 16 });
             }
 
-            // ── Other settings ──────────────────────────────────────────────────────────────────
-            AddInternal(new OsuSpriteText
-            {
-                Text = "Other settings",
-                Margin = new MarginPadding { Top = 4 },
-            });
-
-            AddInternal(makeTextSetting("Display name (defaults to Steam persona if empty)", OsuSetting.PeersuDisplayName));
-
-            var showPeerCursorItem = new SettingsCheckbox
-            {
-                LabelText = "Show peer menu cursor",
-            };
-            showPeerCursorItem.Current = config.GetBindable<bool>(OsuSetting.PeersuShowPeerMenuCursor);
-            AddInternal(showPeerCursorItem);
-
-            var showPingCounterItem = new SettingsCheckbox
-            {
-                LabelText = "Show ping counter",
-            };
-            showPingCounterItem.Current = config.GetBindable<bool>(OsuSetting.PeersuShowPingCounter);
-            AddInternal(showPingCounterItem);
-
-            // Peersu!: dims the gameplay cursor on the AimBias Tap client (there the drawn cursor is the
-            // network-injected Aimer position). 0–100%, applied live by CoopInputBridge during co-op rounds.
-            AddInternal(new SettingsItemV2(new FormSliderBar<float>
-            {
-                Caption = "Aim-bias tapper cursor opacity",
-                Current = config.GetBindable<float>(OsuSetting.PeersuAimBiasTapperCursorOpacity),
-                KeyboardStep = 0.01f,
-                DisplayAsPercentage = true,
-            }));
-
-            AddInternal(new Container { Height = 16 });
-
             // ── OAuth login (bottom of the tab) ─────────────────────────────────────────────────
             AddInternal(new OsuSpriteText
             {
-                Text = "OAuth login (optional — bring-your-own osu! OAuth client)",
+                Text = "OAuth login (optional — for leaderboards and scores)",
+                Font = OsuFont.GetFont(size: 20),
                 Margin = new MarginPadding { Top = 4 },
             });
 
@@ -256,7 +262,7 @@ namespace osu.Game.Overlays.Settings.Sections
 
             var secretItem = new SecretSettingsItem
             {
-                LabelText = "OAuth client secret (stored locally only, never sent anywhere but osu! OAuth)",
+                LabelText = "OAuth client secret (stored locally only).",
             };
             secretItem.Current = config.GetBindable<string>(OsuSetting.PeersuOAuthClientSecret);
             AddInternal(secretItem);
@@ -352,27 +358,31 @@ namespace osu.Game.Overlays.Settings.Sections
                 desired.Add(joinButton);
             }
 
-            // Copy only makes sense when there is an actual room code to copy.
-            if (!string.IsNullOrEmpty(roomCode) && state is SteamSessionState.Hosting or SteamSessionState.Connected)
+            // Copy only makes sense when there is an actual room code to copy — and only while HOSTING:
+            // the joined peer never gets the Copy code button. Disconnect is appended last, so it always
+            // sits below every other button in the flow.
+            if (!string.IsNullOrEmpty(roomCode) && state == SteamSessionState.Hosting)
                 desired.Add(copyButton);
 
             // Disconnect is offered for the whole lifetime of a session (Connecting included).
             if (state is SteamSessionState.Connecting or SteamSessionState.Hosting or SteamSessionState.Connected)
                 desired.Add(disconnectButton);
 
-            foreach (var button in new[] { hostButton, joinButton, copyButton, disconnectButton })
-            {
-                if (!desired.Contains(button) && buttonFlow.Contains(button))
-                    buttonFlow.Remove(button, false);
-            }
+            // Rebuild the flow in the canonical order above (Disconnect always last) — detach/reattach
+            // rather than hide, since a hidden (alpha-0) drawable would still reserve its row.
+            var previouslyPresent = new HashSet<RoundedButton>(buttonFlow.Children.OfType<RoundedButton>());
 
-            for (int i = 0; i < desired.Count; i++)
+            foreach (var button in buttonFlow.Children.ToArray())
+                buttonFlow.Remove(button, false);
+
+            foreach (var button in desired)
             {
-                if (!buttonFlow.Contains(desired[i]))
+                buttonFlow.Add(button);
+
+                if (!previouslyPresent.Contains(button))
                 {
-                    buttonFlow.Insert(i, desired[i]);
-                    desired[i].Alpha = 0f;
-                    desired[i].FadeIn(150);
+                    button.Alpha = 0f;
+                    button.FadeIn(150);
                 }
             }
         }
@@ -380,7 +390,8 @@ namespace osu.Game.Overlays.Settings.Sections
         private void toggleCodeVisibility()
         {
             roomCodeBox.ToggleMasked();
-            eyeIcon.Icon = roomCodeBox.Masked ? FontAwesome.Solid.Eye : FontAwesome.Solid.EyeSlash;
+            // slash-through eye == characters hidden, open eye == characters visible
+            eyeIcon.Icon = roomCodeBox.Masked ? FontAwesome.Solid.EyeSlash : FontAwesome.Solid.Eye;
         }
 
         private void updateOsuAccountStatus()
@@ -390,7 +401,7 @@ namespace osu.Game.Overlays.Settings.Sections
 
             osuAccountStatusText.Text = api.LocalUser.Value is APIMe me
                 ? $"Signed in to osu! as {me.Username}."
-                : "Not signed in to osu! — scores and personal bests are tied to the signed-in account.";
+                : "Not signed in to osu!";
         }
 
         private SettingsTextBox makeTextSetting(string label, OsuSetting setting)

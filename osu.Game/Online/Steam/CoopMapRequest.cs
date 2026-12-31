@@ -33,6 +33,13 @@ namespace osu.Game.Online.Steam
         public string DifficultyName { get; set; } = string.Empty;
 
         /// <summary>
+        /// The mapper's display name for the requested beatmap (its <c>Metadata.AuthorString</c>), shown on
+        /// the recipient's prompt under the title line. Optional on the wire (appended last): legacy
+        /// payloads omit it and parse as empty.
+        /// </summary>
+        public string MapperName { get; set; } = string.Empty;
+
+        /// <summary>
         /// MD5 hash of the exact requested difficulty. Bugfix (free-mode desync): the recipient resolves
         /// this against its local library on Accept — without it the recipient could only match by online
         /// difficulty id, and a locally-created map (no online ids at all) could never be matched or
@@ -66,8 +73,9 @@ namespace osu.Game.Online.Steam
         /// Wire format: <c>[id][int beatmapId][int setOrderId][long durationMs][float starRating]
         /// [byte modCount][string modAcronym]*[string title][string artist][string difficultyName]
         /// [byte daActive][byte hasCS][float cs if hasCS][byte hasOD][float od if hasOD]
-        /// [byte hasHP][float hp if hasHP][byte daExtendedLimits][string beatmapMd5]</c>.
-        /// The trailing md5 is optional on parse (legacy payloads stop after the DA block).
+        /// [byte hasHP][float hp if hasHP][byte daExtendedLimits][string beatmapMd5][int previewTimeMs]
+        /// [string mapperName]</c>.
+        /// The trailing preview/mapper fields are optional on parse (legacy payloads stop earlier).
         /// </summary>
         public const byte MSG_MAP_REQUEST = 0x1D;
 
@@ -127,6 +135,7 @@ namespace osu.Game.Online.Steam
             // parsing — see the matching optional read below.
             w.Write(info.BeatmapMD5Hash ?? string.Empty);
             w.Write(info.PreviewTimeMs);
+            w.Write(info.MapperName ?? string.Empty);
 
             w.Flush();
             return ms.ToArray();
@@ -196,6 +205,17 @@ namespace osu.Game.Online.Steam
                 catch (EndOfStreamException)
                 {
                     // Legacy payload without the preview offset.
+                }
+
+                // Mapper display name is optional (appended last): legacy payloads stop before it and
+                // simply parse with an empty mapper.
+                try
+                {
+                    parsed.MapperName = r.ReadString();
+                }
+                catch (EndOfStreamException)
+                {
+                    // legacy payload without the mapper field.
                 }
 
                 info = parsed;

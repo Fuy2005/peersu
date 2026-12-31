@@ -97,13 +97,6 @@ namespace osu.Game.Online.Steam
 
         /// <summary>Online ruleset ID, -1 when unknown.</summary>
         public int RulesetId { get; set; } = -1;
-
-        /// <summary>
-        /// Host-computed star rating for the card under the host's current <c>SelectedMods</c>
-        /// (GOALS.md Run 6 Part 3). -1 when no mods are active or the value is not computed yet —
-        /// mirrors fall back to <see cref="StarRating"/> in that case.
-        /// </summary>
-        public double ModAdjustedStarRating { get; set; } = -1;
     }
 
     /// <summary>
@@ -220,9 +213,6 @@ namespace osu.Game.Online.Steam
                     writer.Write(card.MaxCombo);
                     writer.Write(card.PreviewTime);
                     writer.Write(card.RulesetId);
-
-                    // Run 6 Part 3 addition (appended after RulesetId to keep the existing layout stable).
-                    writer.Write(card.ModAdjustedStarRating);
                 }
 
                 // Run 8 additions are kept in a trailing extension block so older snapshots remain parseable.
@@ -317,8 +307,6 @@ namespace osu.Game.Online.Steam
                         MaxCombo = reader.ReadInt32(),
                         PreviewTime = reader.ReadInt32(),
                         RulesetId = reader.ReadInt32(),
-                        // Run 6 Part 3 addition (see ViewportPayload).
-                        ModAdjustedStarRating = reader.ReadDouble(),
                     };
 
                     cards.Add(card);

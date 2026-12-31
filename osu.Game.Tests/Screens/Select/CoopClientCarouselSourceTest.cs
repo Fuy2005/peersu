@@ -69,20 +69,20 @@ namespace osu.Game.Tests.Screens.Select
         }
 
         [Test]
-        public void ModAdjustedRatingsRefreshEveryReusedDifficulty()
+        public void StarRatingsRefreshEveryReusedDifficulty()
         {
             var source = new CoopClientCarouselSource(null, new BeatmapDifficultyCache());
             var initial = createViewport(selectedIndex: 0, scrollOffset: 0);
-            initial.Cards[0].ModAdjustedStarRating = 1.5;
-            initial.Cards[1].ModAdjustedStarRating = 2.5;
+            initial.Cards[0].StarRating = 1.5;
+            initial.Cards[1].StarRating = 2.5;
             source.ApplySnapshot(initial);
 
             var firstBeatmap = ((GroupedBeatmap)source.Drive.Items[0].Model).Beatmap;
             var secondBeatmap = ((GroupedBeatmap)source.Drive.Items[1].Model).Beatmap;
 
             var updated = createViewport(selectedIndex: 0, scrollOffset: 0);
-            updated.Cards[0].ModAdjustedStarRating = 3.5;
-            updated.Cards[1].ModAdjustedStarRating = 4.5;
+            updated.Cards[0].StarRating = 3.5;
+            updated.Cards[1].StarRating = 4.5;
             source.ApplySnapshot(updated);
 
             Assert.That(((GroupedBeatmap)source.Drive.Items[0].Model).Beatmap, Is.SameAs(firstBeatmap));

@@ -844,7 +844,6 @@ namespace osu.Game
                     if (peersuSession.IsSongSelectDriver)
                     {
                         schedulePeersuDaPush();
-                        PeersuAdjustedStarRatingUpdated?.Invoke();
                         onPeersuLocalSelectionChanged();
                     }
                     else
@@ -992,12 +991,7 @@ namespace osu.Game
                     }
                 }
 
-                state.StarRating = resolvePeersuBaseStarRating(beatmap);
-
-                // Run 6 Part 3: the mod-adjusted rating for the current SelectedMods (host-computed via
-                // BeatmapDifficultyCache); -1 until computed or when no mods are active — the client
-                // falls back to the base StarRating in that case.
-                state.AdjustedStarRating = getPeersuAdjustedStarRating(beatmap);
+                state.StarRating = beatmap.StarRating;
                 state.Length = beatmap.Length;
                 state.BPM = beatmap.BPM;
 
@@ -1033,216 +1027,6 @@ namespace osu.Game
             }
 
             return state;
-        }
-
-        #region Peersu! mod-adjusted star ratings (Run 6 Part 3)
-
-        /// <summary>
-        /// Raised on the update thread when a host-computed mod-adjusted star rating lands, so the
-        /// song-select mirror can refresh its streamed viewport.
-        /// </summary>
-        public event Action PeersuAdjustedStarRatingUpdated;
-
-        /// <summary>
-        /// Cache of host-computed mod-adjusted star ratings keyed by "md5|mod-signature" — a rating is
-        /// only valid for the mod set it was computed with, so every mod combination gets its own entry.
-        /// Bounded (oldest-first eviction) since long sessions cycle through many combinations.
-        /// </summary>
-        private readonly Dictionary<string, double> peersuAdjustedStarRatings = new Dictionary<string, double>();
-
-        private readonly HashSet<string> peersuAdjustedStarRatingsInFlight = new HashSet<string>();
-
-        /// <summary>
-        /// Keys whose adjusted-rating computation already produced a failure log line — a permanently
-        /// broken map must not re-log on every viewport push while mods are active.
-        /// </summary>
-        private readonly HashSet<string> loggedPeersuAdjustedRatingFailures = new HashSet<string>();
-
-        private const int peersuAdjustedStarRatingCacheLimit = 256;
-
-        /// <summary>
-        /// Returns the cached mod-adjusted star rating for <paramref name="beatmap"/> under the current
-        /// <see cref="SelectedMods"/>, or -1 when no mods are active or the rating is not computed yet.
-        /// A missing entry kicks off the (cached) computation; the result lands in the cache and fires
-        /// <see cref="PeersuAdjustedStarRatingUpdated"/> plus a debounced state re-push while on host.
-        /// </summary>
-        public double getPeersuAdjustedStarRating(BeatmapInfo beatmap)
-        {
-            if (beatmap == null)
-                return -1;
-
-            var mods = SelectedMods.Value;
-
-            if (mods == null || mods.Count == 0)
-                return -1;
-
-            string md5 = beatmap.MD5Hash ?? string.Empty;
-
-            if (string.IsNullOrEmpty(md5))
-                return -1;
-
-            string key = md5 + "|" + getPeersuModsSignature(mods);
-
-            if (peersuAdjustedStarRatings.TryGetValue(key, out double cached))
-                return cached;
-
-            requestPeersuAdjustedStarRating(beatmap, mods, key);
-
-            return -1;
-        }
-
-        private static string getPeersuModsSignature(IReadOnlyList<Mod> mods)
-            => string.Join(",", mods.Select(m => new APIMod(m).ToString()).OrderBy(signature => signature, StringComparer.Ordinal));
-
-        private void requestPeersuAdjustedStarRating(BeatmapInfo beatmap, IReadOnlyList<Mod> mods, string key)
-        {
-            if (!peersuAdjustedStarRatingsInFlight.Add(key))
-                return;
-
-            Task<StarDifficulty?> computationTask;
-
-            try
-            {
-                computationTask = difficultyCache.GetDifficultyAsync(beatmap, Ruleset.Value, mods);
-            }
-            catch
-            {
-                // Synchronous failure (e.g. unknown ruleset) — drop the in-flight marker so a later
-                // attempt can retry instead of wedging this mod combination forever.
-                peersuAdjustedStarRatingsInFlight.Remove(key);
-                return;
-            }
-
-            computationTask
-                .ContinueWith(task =>
-                {
-                    Schedule(() =>
-                    {
-                        peersuAdjustedStarRatingsInFlight.Remove(key);
-
-                        StarDifficulty? starDifficulty = task.IsCompletedSuccessfully ? task.GetResultSafely() : null;
-
-                        // Star-rating audit trail: split the cache key once for readable log lines.
-                        int separatorIndex = key.IndexOf('|');
-                        string auditMd5 = key.Substring(0, separatorIndex);
-                        string auditMods = key.Substring(separatorIndex + 1);
-
-                        if (starDifficulty == null || starDifficulty.Value.Stars < 0)
-                        {
-                            // Only genuine failures (maps with a local file) are worth an Important line —
-                            // fileless online maps degrade to their base rating through the difficulty cache,
-                            // which is documented behaviour, not an error. Once per key so repeated pushes
-                            // while mods stay active never spam the log.
-                            if (beatmap.Path != null && loggedPeersuAdjustedRatingFailures.Add(key))
-                                Logger.Log($"Peersu! star audit (driver): adjusted rating computation failed for md5 {auditMd5} mods [{auditMods}] — card keeps its base value", level: LogLevel.Important);
-
-                            return;
-                        }
-
-                        peersuAdjustedStarRatings[key] = starDifficulty.Value.Stars;
-                        Logger.Log($"Peersu! star audit (driver): computed adjusted rating {starDifficulty.Value.Stars:0.00} for md5 {auditMd5} mods [{auditMods}]", level: LogLevel.Verbose);
-
-                        // Bounded cache — dictionary enumeration follows insertion order, so the first
-                        // key is the oldest entry.
-                        while (peersuAdjustedStarRatings.Count > peersuAdjustedStarRatingCacheLimit)
-                            peersuAdjustedStarRatings.Remove(peersuAdjustedStarRatings.Keys.First());
-
-                        PeersuAdjustedStarRatingUpdated?.Invoke();
-
-                        // Re-push the mirrored selection when the computed value still belongs to the
-                        // host's current pick, so the peer's header pill picks up the adjusted rating
-                        // without waiting for the next selection change.
-                        var currentBeatmap = Beatmap.Value?.BeatmapInfo;
-                        var currentMods = SelectedMods.Value;
-
-                        if (currentBeatmap != null && currentMods != null && currentMods.Count > 0
-                            && (currentBeatmap.MD5Hash ?? string.Empty) + "|" + getPeersuModsSignature(currentMods) == key
-                            && peersuSession != null && peersuSession.State.Value == SteamSessionState.Connected
-                            && peersuSession.IsSongSelectDriver && !peersuApplyingRemoteState)
-                        {
-                            onPeersuLocalSelectionChanged();
-                        }
-                    });
-                });
-        }
-
-        #endregion
-
-        /// <summary>
-        /// Cached freshly-computed base (unmodded) star ratings for maps whose Realm value is not yet
-        /// populated (fresh imports carry -1), keyed by MD5. See <see cref="resolvePeersuBaseStarRating"/>.
-        /// </summary>
-        private readonly Dictionary<string, double> peersuBaseStarRatings = new Dictionary<string, double>();
-        private readonly HashSet<string> peersuBaseStarRatingsInFlight = new HashSet<string>();
-        private const int peersuBaseStarRatingCacheLimit = 256;
-
-        /// <summary>
-        /// Base (unmodded) star rating for <paramref name="beatmap"/> to stream to the peer. Vanilla never
-        /// trusts the stored Realm value for display — it seeds with it but converges to a live difficulty-cache
-        /// computation — so this always computes via the difficulty cache and prefers the fresh result once it
-        /// lands (cached per MD5). Until then the stored value seeds the wire value when populated, otherwise
-        /// 0, which the peer renders as "0*" on its header / mod menu instead of leaving it blank. Once the
-        /// computation completes the mirrored selection state is re-pushed (when the map is still the current
-        /// selection) so the peer picks up the real value without waiting for the next selection change.
-        /// </summary>
-        private double resolvePeersuBaseStarRating(BeatmapInfo beatmap)
-        {
-            string md5 = beatmap.MD5Hash ?? string.Empty;
-
-            if (!string.IsNullOrEmpty(md5) && !peersuBaseStarRatings.ContainsKey(md5))
-                requestPeersuBaseStarRating(beatmap, md5);
-
-            return Screens.Select.SoloSongSelect.selectPeersuBaseStarRatingValue(beatmap.StarRating, md5, peersuBaseStarRatings);
-        }
-
-        private void requestPeersuBaseStarRating(BeatmapInfo beatmap, string md5)
-        {
-            if (!peersuBaseStarRatingsInFlight.Add(md5))
-                return;
-
-            Task<StarDifficulty?> computationTask;
-
-            try
-            {
-                computationTask = difficultyCache.GetDifficultyAsync(beatmap);
-            }
-            catch
-            {
-                // Synchronous failure (e.g. unknown ruleset) — drop the in-flight marker so a later
-                // attempt can retry instead of wedging this map's rating forever.
-                peersuBaseStarRatingsInFlight.Remove(md5);
-                return;
-            }
-
-            computationTask.ContinueWith(task =>
-            {
-                Schedule(() =>
-                {
-                    peersuBaseStarRatingsInFlight.Remove(md5);
-
-                    StarDifficulty? starDifficulty = task.IsCompletedSuccessfully ? task.GetResultSafely() : null;
-
-                    if (starDifficulty == null || starDifficulty.Value.Stars < 0)
-                        return;
-
-                    peersuBaseStarRatings[md5] = starDifficulty.Value.Stars;
-
-                    // Bounded cache — dictionary enumeration follows insertion order, so the first
-                    // key is the oldest entry.
-                    while (peersuBaseStarRatings.Count > peersuBaseStarRatingCacheLimit)
-                        peersuBaseStarRatings.Remove(peersuBaseStarRatings.Keys.First());
-
-                    // Re-push the mirrored selection only when this map is still the current one, so
-                    // the peer's header / mod menu picks up the computed rating without waiting for
-                    // the next selection change.
-                    var currentBeatmap = Beatmap.Value?.BeatmapInfo;
-
-                    if (currentBeatmap != null && (currentBeatmap.MD5Hash ?? string.Empty) == md5
-                        && peersuSession != null && peersuSession.State.Value == SteamSessionState.Connected
-                        && peersuSession.IsSongSelectDriver && !peersuApplyingRemoteState)
-                        onPeersuLocalSelectionChanged();
-                });
-            });
         }
 
         /// <summary>
@@ -2033,9 +1817,7 @@ namespace osu.Game
                 // maps to None, matching the wire convention).
                 StatusInt = state.RankedStatus == -1 ? (int)BeatmapOnlineStatus.None : state.RankedStatus,
                 DifficultyName = state.DifficultyName,
-                // Run 6 Part 3: prefer the host's mod-adjusted rating so the mirrored header pill
-                // tracks SelectedMods; fall back to the base rating until it is computed.
-                StarRating = state.AdjustedStarRating >= 0 ? state.AdjustedStarRating : state.StarRating,
+                StarRating = state.StarRating,
                 BPM = state.BPM,
                 Length = state.Length,
                 BeatmapSet = new BeatmapSetInfo
@@ -2071,12 +1853,11 @@ namespace osu.Game
         {
             beatmapInfo.OnlineID = state.BeatmapOnlineID;
             beatmapInfo.DifficultyName = state.DifficultyName;
-            // Run 6 Part 3: track the host's mod-adjusted rating (falls back to the base value).
-            // Run 7 Part 4: remember the previous value — the in-place mutation below does not
-            // notify the difficulty cache, so tracked star-rating bindables (header wedge, panel,
-            // mod-overlay attributes) would otherwise keep showing the stale rating.
+            // Remember the previous value — the in-place mutation below does not notify the difficulty
+            // cache, so tracked star-rating bindables (header wedge, panel, mod-overlay attributes)
+            // would otherwise keep showing the stale rating.
             var previousStarRating = beatmapInfo.StarRating;
-            beatmapInfo.StarRating = state.AdjustedStarRating >= 0 ? state.AdjustedStarRating : state.StarRating;
+            beatmapInfo.StarRating = state.StarRating;
             beatmapInfo.BPM = state.BPM;
             beatmapInfo.Length = state.Length;
             // Part 4: keep the mirrored badge in sync across difficulty switches (-1 "unknown" → None).
@@ -2099,10 +1880,10 @@ namespace osu.Game
                 beatmapInfo.Difficulty.DrainRate = state.DrainRate;
             }
 
-            // Run 7 Part 4: if the synced rating changed, invalidate the difficulty cache so every
-            // tracked star-difficulty bindable re-reads the mirrored value — GetDifficultyAsync
-            // falls back to BeatmapInfo.StarRating for remote maps with no local file. Invalidate()
-            // schedules its bindable refresh on the update thread, so this is safe from any thread.
+            // If the synced rating changed, invalidate the difficulty cache so every tracked
+            // star-difficulty bindable re-reads the mirrored value — GetDifficultyAsync falls back
+            // to BeatmapInfo.StarRating for remote maps with no local file. Invalidate() schedules
+            // its bindable refresh on the update thread, so this is safe from any thread.
             if (Math.Abs(previousStarRating - beatmapInfo.StarRating) > 0.0001)
                 difficultyCache?.Invalidate(beatmapInfo, beatmapInfo);
         }

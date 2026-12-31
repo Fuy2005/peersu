@@ -19,6 +19,7 @@ using osu.Framework.Graphics.Sprites;
 using osu.Framework.Graphics.Textures;
 using osu.Framework.Logging;
 using osu.Game.Beatmaps;
+using osu.Game.Graphics.Containers;
 using osu.Game.Graphics.Sprites;
 using osu.Game.Graphics.UserInterface;
 using osu.Game.Graphics.UserInterfaceV2;
@@ -38,6 +39,12 @@ namespace osu.Game.Overlays
     {
         private const float panel_width = 360;
         private const float header_height = 100;
+
+        /// <summary>
+        /// Title line size — the "(song title)" part keeps this size; "by (artist)" renders at a quarter of
+        /// it and the mapper line at half of it (see <see cref="updateTitleFlow"/>).
+        /// </summary>
+        private const float title_font_size = 21.8f;
 
         private readonly SteamP2PSession session;
 
@@ -61,8 +68,8 @@ namespace osu.Game.Overlays
 
         private Sprite headerBackground;
         private FillFlowContainer modRows;
-        private OsuSpriteText titleText;
-        private OsuSpriteText artistText;
+        private OsuTextFlowContainer titleFlow;
+        private OsuSpriteText mapperText;
         private OsuSpriteText metaText;
         private string displayedMd5 = string.Empty;
         private bool promptShowing;
@@ -117,9 +124,10 @@ namespace osu.Game.Overlays
                                     FillMode = FillMode.Fill,
                                     Colour = new Color4(0.45f, 0.45f, 0.45f, 1),
                                 },
-                                // Peersu!: the title/artist block now sits directly under the "Map request"
-                                // header (2px gap) instead of being pinned to the bottom of the header — the
-                                // title and artist fonts are also 2px larger.
+                                // Peersu!: title/artist/mapper block sits directly under the "Map request"
+                                // header. Line 1 is "(song title)" at the original title size with "by
+                                // (artist)" inline on the same baseline at a quarter of that size; the mapper
+                                // gets its own line at half the title size. All brightened to white.
                                 new FillFlowContainer
                                 {
                                     Anchor = Anchor.TopLeft,
@@ -127,6 +135,7 @@ namespace osu.Game.Overlays
                                     RelativeSizeAxes = Axes.X,
                                     AutoSizeAxes = Axes.Y,
                                     Direction = FillDirection.Vertical,
+                                    Spacing = new Vector2(0, 2),
                                     Padding = new MarginPadding { Top = 10, Horizontal = 10 },
                                     Children = new Drawable[]
                                     {
@@ -134,34 +143,20 @@ namespace osu.Game.Overlays
                                         {
                                             Text = "Map request",
                                             Font = new FontUsage("trebuchetms", 11, "Bold"),
-                                            Colour = new Color4(0.85f, 0.85f, 0.85f, 1),
+                                            Colour = Color4.White,
                                         },
-                                        new FillFlowContainer
+                                        titleFlow = new OsuTextFlowContainer
                                         {
                                             RelativeSizeAxes = Axes.X,
                                             AutoSizeAxes = Axes.Y,
-                                            Direction = FillDirection.Vertical,
-                                            Spacing = new Vector2(0, 2),
-                                            Margin = new MarginPadding { Top = 2 },
-                                            Children = new Drawable[]
-                                            {
-                                                titleText = new OsuSpriteText
-                                                {
-                                                    Font = new FontUsage("trebuchetms", 21.8f, "Bold"),
-                                                    Colour = Color4.White,
-                                                    ShadowColour = Color4.Black,
-                                                    ShadowOffset = new Vector2(0, 0.08f),
-                                                    MaxWidth = panel_width - 20,
-                                                },
-                                                artistText = new OsuSpriteText
-                                                {
-                                                    Font = new FontUsage("trebuchetms", 15.2f),
-                                                    Colour = new Color4(0.9f, 0.9f, 0.9f, 1),
-                                                    ShadowColour = Color4.Black,
-                                                    ShadowOffset = new Vector2(0, 0.08f),
-                                                    MaxWidth = panel_width - 20,
-                                                },
-                                            },
+                                        },
+                                        mapperText = new OsuSpriteText
+                                        {
+                                            Font = new FontUsage("trebuchetms", title_font_size / 2),
+                                            Colour = Color4.White,
+                                            ShadowColour = Color4.Black,
+                                            ShadowOffset = new Vector2(0, 0.08f),
+                                            MaxWidth = panel_width - 20,
                                         },
                                     },
                                 },
@@ -179,7 +174,7 @@ namespace osu.Game.Overlays
                                 metaText = new OsuSpriteText
                                 {
                                     Font = new FontUsage("trebuchetms", 12),
-                                    Colour = new Color4(0.9f, 0.9f, 0.9f, 1),
+                                    Colour = Color4.White,
                                     MaxWidth = panel_width - 20,
                                 },
                                 modRows = new FillFlowContainer
@@ -296,8 +291,8 @@ namespace osu.Game.Overlays
                 return;
 
             currentRequest = info;
-            titleText.Text = string.IsNullOrEmpty(info.Title) ? "(unknown title)" : info.Title;
-            artistText.Text = info.Artist ?? string.Empty;
+            updateTitleFlow(info);
+            mapperText.Text = info.MapperName ?? string.Empty;
 
             updateMetaText(info, info.StarRating);
             requestModAdjustedStarRating(info);
@@ -425,6 +420,35 @@ namespace osu.Game.Overlays
             Logger.Log("Peersu!: overlay Deny clicked — responding deny to peer.", level: LogLevel.Verbose);
             session.RespondToMapRequest(false);
             HideOverlay();
+        }
+
+        /// <summary>
+        /// Rebuilds the "(song title) by (artist)" line: the title at the original title size, followed on the
+        /// same baseline by "by (artist)" at a quarter of that size (skipped entirely when the artist is
+        /// unknown). Both parts are bright white with the same black shadow the old title block used.
+        /// </summary>
+        private void updateTitleFlow(CoopMapRequestInfo info)
+        {
+            titleFlow.Clear();
+
+            titleFlow.AddText(string.IsNullOrEmpty(info.Title) ? "(unknown title)" : info.Title, s =>
+            {
+                s.Font = new FontUsage("trebuchetms", title_font_size);
+                s.Colour = Color4.White;
+                s.ShadowColour = Color4.Black;
+                s.ShadowOffset = new Vector2(0, 0.08f);
+            });
+
+            string artist = info.Artist ?? string.Empty;
+
+            if (!string.IsNullOrEmpty(artist))
+                titleFlow.AddText($" by {artist}", s =>
+                {
+                    s.Font = new FontUsage("trebuchetms", title_font_size / 4);
+                    s.Colour = Color4.White;
+                    s.ShadowColour = Color4.Black;
+                    s.ShadowOffset = new Vector2(0, 0.08f);
+                });
         }
 
         private void updateMetaText(CoopMapRequestInfo info, double starRating)

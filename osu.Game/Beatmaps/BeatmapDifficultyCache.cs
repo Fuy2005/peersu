@@ -179,9 +179,10 @@ namespace osu.Game.Beatmaps
                 return Task.FromResult<StarDifficulty?>(new StarDifficulty(beatmapInfo.StarRating, (beatmapInfo as IBeatmapOnlineInfo)?.MaxCombo ?? 0));
             }
 
-            // Part 4 (Peersu!): remote/mirrored beatmaps have no local file — computing the star
-            // rating against the empty beatmap yields a meaningless value (the UI flickers to 0.00*).
-            // Use the host-synced difficulty instead.
+            // peersu!: mirrored beatmaps have no local file, so the difficulty calculator would run
+            // against an empty beatmap and yield a meaningless 0.00*. Fall back to the beatmap's
+            // existing (host-synced) star rating instead — same philosophy as the online-beatmap
+            // fallback above.
             if (localBeatmapInfo.Path == null)
                 return Task.FromResult<StarDifficulty?>(new StarDifficulty(beatmapInfo.StarRating, (beatmapInfo as IBeatmapOnlineInfo)?.MaxCombo ?? 0));
 

@@ -576,14 +576,13 @@ namespace osu.Game.Screens.Select
             // so the recipient adopts the exact same values on accept. AR is intentionally left out —
             // it stays client-local.
             var da = Mods.Value.OfType<ModDifficultyAdjust>().FirstOrDefault();
-            double adjustedStars = game?.getPeersuAdjustedStarRating(beatmap) ?? -1;
 
             var request = new CoopMapRequestInfo
             {
                 BeatmapId = beatmap.OnlineID,
                 SetOrderId = beatmap.BeatmapSet?.OnlineID ?? 0,
                 DurationMs = (long)beatmap.Length,
-                StarRating = (float)(adjustedStars >= 0 ? adjustedStars : beatmap.StarRating),
+                StarRating = (float)beatmap.StarRating,
                 ModTypes = Mods.Value.Select(m => m.Acronym).ToList(),
                 Title = beatmap.Metadata?.Title ?? string.Empty,
                 Artist = beatmap.Metadata?.Artist ?? string.Empty,
@@ -921,7 +920,6 @@ namespace osu.Game.Screens.Select
         private RealmAccess peersuRealm { get; set; } = null!;
 
         private bool peersuViewportStreaming;
-        private ModSettingChangeTracker? peersuModSettingTracker;
 
         /// <summary>Minimum interval between viewport pushes (~30 Hz) — mirrors the host's scroll rate
         /// without flooding the relay.</summary>
@@ -941,11 +939,6 @@ namespace osu.Game.Screens.Select
 
             peersuViewportStreaming = true;
             FilterControl.CriteriaChanged += onPeersuFilterCriteriaChanged;
-            // Run 6 Part 3: mod toggles change the streamed card ratings — re-push the viewport so the
-            // mirror recomputes (and shows) the adjusted values.
-            Mods.BindValueChanged(onPeersuModsChanged, true);
-            if (game != null)
-                game.PeersuAdjustedStarRatingUpdated += onPeersuAdjustedStarRatingUpdated;
             peersuViewportDirty = true;
         }
 
@@ -956,29 +949,7 @@ namespace osu.Game.Screens.Select
 
             peersuViewportStreaming = false;
             FilterControl.CriteriaChanged -= onPeersuFilterCriteriaChanged;
-            peersuModSettingTracker?.Dispose();
-            peersuModSettingTracker = null;
-            // NOTE: Mods.BindValueChanged has no unregistration in this framework version — safe here
-            // because OsuScreen.Mods is a per-screen bindable disposed together with this screen.
-            if (game != null)
-                game.PeersuAdjustedStarRatingUpdated -= onPeersuAdjustedStarRatingUpdated;
         }
-
-        private void onPeersuModsChanged(ValueChangedEvent<IReadOnlyList<Mod>> value)
-        {
-            peersuModSettingTracker?.Dispose();
-            peersuModSettingTracker = new ModSettingChangeTracker(value.NewValue);
-            peersuModSettingTracker.SettingChanged += _ => peersuViewportDirty = true;
-            peersuViewportDirty = true;
-
-            // Star-rating audit trail: record every selected-mods transition so live logs can prove whether mod
-            // toggles ever reached a viewport re-push (the Dec-29 session logged mods=[] on all pushes — this line
-            // distinguishes "user never toggled mods" from "toggle lost somewhere in the pipeline").
-            Logger.Log($"Peersu! star audit (driver): selected mods changed to [{string.Join(",", value.NewValue.Select(m => m.Acronym))}] — viewport re-push scheduled.", level: LogLevel.Verbose);
-        }
-
-        private void onPeersuAdjustedStarRatingUpdated()
-            => peersuViewportDirty = true;
 
         protected override void Update()
         {
@@ -1037,50 +1008,7 @@ namespace osu.Game.Screens.Select
 
             bool pushed = peersuSongSelectSync.PushViewport(viewport);
 
-            // Star-rating audit trail: log only when a card's rating values actually changed since the
-            // previous push, so mod toggles / late computations leave evidence in runtime.log without
-            // spamming on ordinary scroll pushes.
-            if (pushed)
-                logPeersuStarRatingAudit(viewport);
-
             return pushed;
-        }
-
-        /// <summary>
-        /// Last per-md5 (base, adjusted) rating pair streamed to the mirror — the diff basis for
-        /// <see cref="logPeersuStarRatingAudit"/>. Bounded like the other star caches.
-        /// </summary>
-        private readonly Dictionary<string, (double Base, double Adjusted)> lastPeersuPushedCardRatings = new Dictionary<string, (double, double)>();
-
-        private void logPeersuStarRatingAudit(CoopSongSelectViewport viewport)
-        {
-            var changes = new List<string>();
-
-            foreach (var card in viewport.Cards)
-            {
-                string md5 = card.Md5Hash ?? string.Empty;
-
-                if (string.IsNullOrEmpty(md5))
-                    continue;
-
-                if (lastPeersuPushedCardRatings.TryGetValue(md5, out var last)
-                    && Math.Abs(last.Base - card.StarRating) < 0.0001
-                    && Math.Abs(last.Adjusted - card.ModAdjustedStarRating) < 0.0001)
-                    continue;
-
-                lastPeersuPushedCardRatings[md5] = (card.StarRating, card.ModAdjustedStarRating);
-
-                changes.Add($"\"{card.Title}\" [{card.DifficultyName}] md5={md5.PadRight(32).Substring(0, 8)} base={card.StarRating:0.00} adj={card.ModAdjustedStarRating:0.00}");
-            }
-
-            if (changes.Count == 0)
-                return;
-
-            while (lastPeersuPushedCardRatings.Count > 512)
-                lastPeersuPushedCardRatings.Remove(lastPeersuPushedCardRatings.Keys.First());
-
-            string suffix = changes.Count > 6 ? $" (+{changes.Count - 6} more)" : string.Empty;
-            Logger.Log($"Peersu! star audit (driver): seq={viewport.SequenceId} mods=[{string.Join(",", viewport.Mods)}] {changes.Count} card rating(s) changed: {string.Join("; ", changes.Take(6))}{suffix}", level: LogLevel.Verbose);
         }
 
         /// <summary>
@@ -1231,134 +1159,6 @@ namespace osu.Game.Screens.Select
         [Resolved]
         private BeatmapDifficultyCache peersuDifficultyCache { get; set; } = null!;
 
-        [Resolved]
-        private RealmAccess peersuRealmAccess { get; set; } = null!;
-
-        /// <summary>
-        /// Star ratings computed through the local difficulty cache for every visible card, keyed by
-        /// md5 so repeated viewport pushes reuse the computed value; the viewport is marked dirty once
-        /// a rating finishes so the mirror picks it up. Mirrors vanilla song select, where the displayed
-        /// rating always converges to a live computation instead of trusting the stored Realm value.
-        /// </summary>
-        private readonly Dictionary<string, double> peersuComputedStarRatings = new Dictionary<string, double>();
-        private readonly HashSet<string> peersuStarRatingsInFlight = new HashSet<string>();
-
-        /// <summary>
-        /// Per-md5 computation attempt counters. A failed computation (corrupt/missing file,
-        /// interrupted lookup) is retried with a short backoff up to <see cref="peersuStarRatingMaxAttempts"/>
-        /// times so transient failures self-heal instead of leaving the streamed card at "-" for the
-        /// rest of the session.
-        /// </summary>
-        private const int peersuStarRatingMaxAttempts = 3;
-        private readonly Dictionary<string, int> peersuStarRatingAttempts = new Dictionary<string, int>();
-
-        /// <summary>
-        /// Pure base-rating decision shared by the carousel cards (<see cref="resolvePeersuCardStarRating"/>)
-        /// and the mirrored selection state (OsuGameBase.resolvePeersuBaseStarRating): a fresh
-        /// difficulty-cache computation always wins over the stored Realm value, which can be stale or
-        /// contaminated; until it lands the stored value seeds the display — matching vanilla's
-        /// approximate-start bindable in BeatmapDifficultyCache.GetBindableDifficulty — and 0 covers the
-        /// "nothing known yet" case.
-        /// </summary>
-        internal static double selectPeersuBaseStarRatingValue(double storedStarRating, string md5, IReadOnlyDictionary<string, double> computedRatings)
-        {
-            if (!string.IsNullOrEmpty(md5) && computedRatings.TryGetValue(md5, out double computed))
-                return computed;
-
-            return storedStarRating >= 0 ? storedStarRating : 0;
-        }
-
-        /// <summary>
-        /// Vanilla never trusts the stored Realm value for display: GetBindableDifficulty seeds with it
-        /// but immediately converges to a live difficulty-cache computation (see reference
-        /// BeatmapDifficultyCache.GetBindableDifficulty / PanelBeatmap.computeStarRating). Stored values
-        /// can be stale or contaminated, so every card kicks off a computation and prefers the fresh
-        /// result once it lands; until then the stored value seeds the card (better than "-"), matching
-        /// vanilla's approximate-start bindable.
-        /// </summary>
-        private double resolvePeersuCardStarRating(BeatmapInfo beatmap)
-        {
-            string md5 = beatmap.MD5Hash ?? string.Empty;
-
-            if (!string.IsNullOrEmpty(md5) && !peersuComputedStarRatings.ContainsKey(md5))
-                requestPeersuStarRatingComputation(beatmap, md5);
-
-            return selectPeersuBaseStarRatingValue(beatmap.StarRating, md5, peersuComputedStarRatings);
-        }
-
-        private void requestPeersuStarRatingComputation(BeatmapInfo beatmap, string md5)
-        {
-            if (!peersuStarRatingsInFlight.Add(md5))
-                return;
-
-            // The difficulty cache computes on its own scheduler; the continuation marshals back to
-            // the update thread via Schedule() before touching the caches or pushing the viewport.
-            peersuDifficultyCache.GetDifficultyAsync(beatmap).ContinueWith(task =>
-            {
-                Schedule(() =>
-                {
-                    peersuStarRatingsInFlight.Remove(md5);
-
-                    StarDifficulty? starDifficulty = task.IsCompletedSuccessfully ? task.GetResultSafely() : null;
-
-                    if (starDifficulty != null && starDifficulty.Value.Stars >= 0)
-                    {
-                        peersuComputedStarRatings[md5] = starDifficulty.Value.Stars;
-                        peersuViewportDirty = true;
-                        writeBackPeersuStarRating(beatmap, md5, starDifficulty.Value.Stars);
-                        return;
-                    }
-
-                    // Computation failed (corrupt/missing file, interrupted lookup) — retry with a
-                    // short backoff so transient failures self-heal; give up after a few attempts so
-                    // a permanently broken map doesn't loop forever. The card keeps its "-" display
-                    // until a retry succeeds.
-                    int attempts = peersuStarRatingAttempts.TryGetValue(md5, out int previous) ? previous + 1 : 1;
-                    peersuStarRatingAttempts[md5] = attempts;
-
-                    if (attempts >= peersuStarRatingMaxAttempts)
-                    {
-                        Logger.Log($"Peersu! star rating computation failed {attempts}x for md5 {md5} — leaving the card unrated.", level: LogLevel.Important);
-                        return;
-                    }
-
-                    Scheduler.AddDelayed(() =>
-                    {
-                        // A concurrent viewport push may have resolved the rating in the meantime.
-                        if (peersuComputedStarRatings.ContainsKey(md5) || peersuStarRatingsInFlight.Contains(md5))
-                            return;
-
-                        requestPeersuStarRatingComputation(beatmap, md5);
-                    }, 1500);
-                });
-            }, TaskScheduler.Default);
-        }
-
-        /// <summary>
-        /// Persists a freshly computed star rating to the host's Realm record so later viewport pushes,
-        /// future sessions and vanilla's sort/filter (which read the stored field) all see the real
-        /// value. Writes whenever the stored value differs from the fresh computation — including stale
-        /// or contaminated positive values — matching <see cref="osu.Game.Database.BackgroundDataStoreProcessor"/>
-        /// recompute semantics. Best effort — the in-memory cache keeps serving the current session regardless.
-        /// </summary>
-        private void writeBackPeersuStarRating(BeatmapInfo beatmap, string md5, double stars)
-        {
-            try
-            {
-                Guid id = beatmap.ID;
-
-                peersuRealmAccess.Write(realm =>
-                {
-                    if (realm.Find<BeatmapInfo>(id) is BeatmapInfo live && Math.Abs(live.StarRating - stars) > 0.005)
-                        live.StarRating = stars;
-                });
-            }
-            catch (Exception e)
-            {
-                Logger.Log($"Peersu! star rating write-back failed for md5 {md5}: {e}", level: LogLevel.Important);
-            }
-        }
-
         private CoopViewportCard buildPeersuCard(BeatmapInfo beatmap, CarouselItem item, int cardIndex, double contentTop)
         {
             var metadata = beatmap.Metadata;
@@ -1380,11 +1180,7 @@ namespace osu.Game.Screens.Select
                 Artist = metadata?.Artist ?? string.Empty,
                 Mapper = metadata?.Author?.Username ?? string.Empty,
                 DifficultyName = beatmap.DifficultyName ?? string.Empty,
-                StarRating = resolvePeersuCardStarRating(beatmap),
-                // Run 6 Part 3: host-computed rating under the current SelectedMods (-1 until computed
-                // or when no mods are active) — the mirror shows this on cards instead of the static
-                // base value, so mod toggles update every visible card on both sides.
-                ModAdjustedStarRating = game?.getPeersuAdjustedStarRating(beatmap) ?? -1,
+                StarRating = beatmap.StarRating,
                 CircleSize = difficulty?.CircleSize ?? 0,
                 ApproachRate = difficulty?.ApproachRate ?? 0,
                 OverallDifficulty = difficulty?.OverallDifficulty ?? 0,

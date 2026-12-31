@@ -8,7 +8,6 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Text;
-using osu.Framework.Logging;
 using osu.Game.Beatmaps;
 using osu.Game.Graphics.Carousel;
 using osu.Game.Models;
@@ -255,7 +254,6 @@ namespace osu.Game.Screens.Select
               .Append(card.ItemType).Append(':')
               .Append(card.BeatmapSetIdentity).Append(':')
               .Append(card.StarRating.ToString(invariant)).Append(':')
-              .Append(card.ModAdjustedStarRating.ToString(invariant)).Append(':')
               .Append(card.CircleSize.ToString(invariant)).Append(':')
               .Append(card.ApproachRate.ToString(invariant)).Append(':')
               .Append(card.OverallDifficulty.ToString(invariant)).Append(':')
@@ -292,11 +290,6 @@ namespace osu.Game.Screens.Select
               .Append(viewport.SortMode).Append('|')
               .Append(viewport.GroupMode).Append('|');
 
-            foreach (var mod in viewport.Mods)
-                sb.Append(mod).Append(',');
-
-            sb.Append('|');
-
             foreach (var card in viewport.Cards)
             {
                 sb.Append(card.CardIndex).Append(':')
@@ -315,7 +308,6 @@ namespace osu.Game.Screens.Select
                   .Append(card.DrawHeight.ToString(invariant)).Append(':')
                   .Append(card.IsExpanded).Append(':')
                   .Append(card.StarRating.ToString(invariant)).Append(':')
-                  .Append(card.ModAdjustedStarRating.ToString(invariant)).Append(':')
                   .Append(card.CircleSize.ToString(invariant)).Append(':')
                   .Append(card.ApproachRate.ToString(invariant)).Append(':')
                   .Append(card.OverallDifficulty.ToString(invariant)).Append(':')
@@ -349,28 +341,18 @@ namespace osu.Game.Screens.Select
 
             if (beatmapCache.TryGetValue(key, out var cached))
             {
-                // The host may compute star ratings for cards whose Realm value is not yet populated
-                // (fresh imports carry -1) and re-push the viewport once done — refresh the cached
-                // instance so panels pick up the new value on the next rebuild. Run 6 Part 3: prefer
-                // the mod-adjusted rating when present so mod toggles update every visible card.
-                double effectiveRating = card.ModAdjustedStarRating >= 0 ? card.ModAdjustedStarRating : card.StarRating;
-
-                if (cached.StarRating != effectiveRating)
+                // The host may re-push a viewport with an updated stored rating; refresh the cached
+                // instance so panels pick up the new value on the next rebuild.
+                if (cached.StarRating != card.StarRating)
                 {
-                    double previousRating = cached.StarRating;
-                    cached.StarRating = effectiveRating;
+                    cached.StarRating = card.StarRating;
 
-                    // Run 8: panels on screen hold tracked difficulty-cache bindables seeded from the
-                    // old value. Without an invalidate they keep showing the stale rating until the
-                    // panel is recycled or the ruleset/mods change — which is why mirrored cards could
-                    // sit on the base rating even after the host computed the adjusted one. Invalidate
-                    // refreshes every tracked bindable for this beatmap (fileless beatmaps resolve
-                    // synchronously to the current StarRating, so this is cheap).
+                    // Panels on screen hold tracked difficulty-cache bindables seeded from the old
+                    // value. Without an invalidate they keep showing the stale rating until the panel
+                    // is recycled or the ruleset/mods change. Invalidate refreshes every tracked
+                    // bindable for this beatmap (fileless beatmaps resolve synchronously to the
+                    // current StarRating, so this is cheap).
                     difficultyCache.Invalidate(cached, cached);
-
-                    // Star-rating audit trail: an in-place rating change means a mod toggle or a late
-                    // host computation — exactly the transitions that are hard to verify by eye.
-                    Logger.Log($"Peersu! star audit (mirror): \"{card.Title}\" [{card.DifficultyName}] md5={GetAuditMd5Prefix(card.Md5Hash)} rating {previousRating:0.00} -> {effectiveRating:0.00} (base={card.StarRating:0.00}, adj={card.ModAdjustedStarRating:0.00})", level: LogLevel.Verbose);
                 }
 
                 return cached;
@@ -390,9 +372,7 @@ namespace osu.Game.Screens.Select
             {
                 OnlineID = card.BeatmapOnlineId,
                 DifficultyName = card.DifficultyName ?? string.Empty,
-                // Run 6 Part 3: prefer the host-computed mod-adjusted rating (falls back to the base
-                // value) so mirrored cards track the host's mod selection live.
-                StarRating = card.ModAdjustedStarRating >= 0 ? card.ModAdjustedStarRating : card.StarRating,
+                StarRating = card.StarRating,
                 BPM = card.Bpm,
                 // BeatmapInfo.Length is stored in milliseconds; the wire format carries seconds.
                 Length = card.LengthSeconds * 1000.0,
@@ -420,10 +400,6 @@ namespace osu.Game.Screens.Select
 
             beatmapCache[key] = beatmap;
 
-            // Star-rating audit trail: record the rating every newly streamed card starts with, so a
-            // live session can be correlated against what the host actually computed and pushed.
-            Logger.Log($"Peersu! star audit (mirror): \"{card.Title}\" [{card.DifficultyName}] md5={GetAuditMd5Prefix(card.Md5Hash)} initial rating {beatmap.StarRating:0.00} (base={card.StarRating:0.00}, adj={card.ModAdjustedStarRating:0.00})", level: LogLevel.Verbose);
-
             // Bound the synthetic-beatmap cache (~500 entries): dictionary enumeration follows insertion
             // order, so the first key is the oldest inserted entry. Long browsing sessions therefore never
             // grow the cache without limit.
@@ -432,8 +408,5 @@ namespace osu.Game.Screens.Select
 
             return beatmap;
         }
-
-        private static string GetAuditMd5Prefix(string md5Hash)
-            => string.IsNullOrEmpty(md5Hash) ? "no-md5" : md5Hash.Substring(0, Math.Min(8, md5Hash.Length));
     }
 }
