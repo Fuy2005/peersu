@@ -606,13 +606,13 @@ namespace osu.Game
         });
 
         /// <summary>
-        /// Peersu! client-side auto-start: the host has begun a round. Navigate to song select (if
+        /// Peersu! auto-start: the peer has begun a round. Navigate to song select (if
         /// needed) and start the globally-synced beatmap. Runs on the update thread (the session
         /// marshals relay packets onto it).
         /// </summary>
         private void onPeersuGameplayStartRequested(int beatmapOnlineId, string beatmapHash)
         {
-            Logger.Log($"Peersu!: host started gameplay (map {beatmapOnlineId} / {beatmapHash}).");
+            Logger.Log($"Peersu!: peer announced gameplay start (map {beatmapOnlineId} / {beatmapHash}).");
 
             // Bugfix (free-mode desync, defense in depth): make sure the global beatmap matches the
             // announced map before the start chain runs. The accept-time adoption normally already did
@@ -623,7 +623,7 @@ namespace osu.Game
 
             if (ScreenStack.CurrentScreen is SoloSongSelect songSelect)
             {
-                // pass the host's target map through so a just-imported set resolves to the right difficulty.
+                // pass the announced target map through so a just-imported set resolves to the right difficulty.
                 songSelect.StartCoopGameplay(beatmapOnlineId, beatmapHash);
                 return;
             }
@@ -635,7 +635,7 @@ namespace osu.Game
                 return;
             }
 
-            // Peersu! (Run 4 Part 1): the client is already inside this round's load chain — a duplicate
+            // Peersu! (Run 4 Part 1): this side is already inside this round's load chain — a duplicate
             // GAMEPLAY_START arrived while PlayerLoader is current, or gameplay already started. The round
             // is active locally; aborting it here would strand the round (later pause / resume / exit
             // controls would be rejected as "no active co-op round").
@@ -645,7 +645,7 @@ namespace osu.Game
                 return;
             }
 
-            Logger.Log("Peersu!: client is not on the main menu or song select; auto-start skipped.", level: LogLevel.Verbose);
+            Logger.Log("Peersu!: this side is not on the main menu or song select; auto-start skipped.", level: LogLevel.Verbose);
 
             // Peersu! M9 live autotest mode: a fresh data dir boots into FirstRunSetup with no beatmap, so
             // no UI path can start gameplay — but aborting the round would strand the driver's ready /
@@ -657,8 +657,8 @@ namespace osu.Game
                 return;
             }
 
-            // Peersu!: no screen here can start the round — abort it so the client doesn't stay stuck
-            // in "gameplay active" state (the host releases its own hold via the ready-timeout fallback).
+            // Peersu!: no screen here can start the round — abort it so this side doesn't stay stuck
+            // in "gameplay active" state (the announcing side releases its own hold via the ready-timeout fallback).
             PeersuGameplaySync.AbortRound();
         }
 

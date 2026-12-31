@@ -291,29 +291,15 @@ namespace osu.Game.Online.Steam
         private bool isHost;
 
         /// <summary>
-        /// Whether this player created the lobby (song-select authority, ready-handshake initiator).
+        /// Whether this player created the room. Pure plumbing — no gameplay advantage or disadvantage:
+        /// song-select authority is mode-based (<see cref="IsSongSelectDriver"/>/<see cref="IsSongSelectMirrored"/>),
+        /// and the only default it sets is roles (creator → Aim, peer → Tap; swappable via the toolbar).
         /// True until the session is left/disposed.
         /// </summary>
         public bool IsHost => isHost;
 
-        /// <summary>
-        /// Reactive mirror of <see cref="IsHost"/> for UI binding (the song-select mirror visibility
-        /// and the connection settings panel). Only refreshed on the update thread.
-        /// </summary>
-        public readonly BindableBool IsHostBindable = new BindableBool();
-
-        /// <summary>
-        /// Sets <see cref="isHost"/> and refreshes the reactive mirror when on the update thread.
-        /// The mirror is deliberately skipped on non-update threads (the dispose/teardown path),
-        /// where firing UI listeners would mutate drawables off-thread.
-        /// </summary>
-        private void setIsHost(bool value)
-        {
-            isHost = value;
-
-            if (ThreadSafety.IsUpdateThread)
-                IsHostBindable.Value = value;
-        }
+        /// <summary>Sets <see cref="isHost"/> — see <see cref="IsHost"/> for what it does and does not mean.</summary>
+        private void setIsHost(bool value) => isHost = value;
 
         /// <summary>Raised on the update thread when a complete message arrives from the peer.</summary>
         public event Action<byte[]> MessageReceived;

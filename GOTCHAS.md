@@ -29,6 +29,7 @@ All verified by compiler/reflection/framework source â€” keep working aroun
 - `RulesetInfo` has NO `CreateModFromAcronym` â€” the method lives on the `Ruleset` **instance** (`Ruleset.Value.CreateInstance()` first; the lookup is `OrdinalIgnoreCase` and returns null for unknown acronyms). `BeatmapInfo.Length` is a **double in milliseconds** (cast explicitly when assigning to `long` fields).
 - `Bindable<T>.BindValueChanged(action, immediate)` returns **void** in the current framework â€” you cannot capture an `IDisposable` registration from it. For unbindable subscriptions use the raw `ValueChanged += handler` / `-= handler` events with a named method (lambda subscriptions can never be unsubscribed).
 - `Logger.Log(message, ...)` takes `LoggingTarget` as its SECOND positional argument â€” passing a `LogLevel` positionally fails CS1503; use the named `level:` argument for log level (e.g. `Logger.Log("...", level: LogLevel.Important)`).
+- Current osu!framework has NO `MaxWidth`/`MaxHeight` on `Drawable` or flow containers (CS0117 on `OsuTextFlowContainer.MaxWidth`) — only `OsuSpriteText` carries its own `MaxWidth`; width-cap a flow via `RelativeSizeAxes = Axes.X` inside a padded parent instead.
 
 ## Steamworks (FacePunch)
 - `Steamworks.Data.Lobby` and `Connection` are **structs**: no null checks â€” use a `hasLobby` bool + `default`. `SteamId` lives in `Steamworks` (not `Steamworks.Data`); compare via `.Id.Value`.
@@ -111,3 +112,7 @@ esetRttState() zeroes SmoothedRttMs on connection ï¿½ an EMA seeded at 0 stay
 - **Vanilla song select never trusts stored `BeatmapInfo.StarRating` for display**: `BeatmapDifficultyCache.GetBindableDifficulty` seeds with it but converges to a live difficulty-cache computation (`PanelBeatmap.computeStarRating`); the cache is memory-only ("not persisted between game sessions") and stored values only drive filter/sort/grouping — so stale/contaminated records are invisible in vanilla but fatal for any UI that reads them directly (peersu! carousel bug: constant-looking 3.79★ cards from library-wide stale clusters).
 - **osu!framework `Drawable.Hide()` only fades Alpha to 0**: hidden drawables still reserve their layout space inside FillFlowContainer - to collapse a row, manage child membership with `Remove(child, false)` / `Insert(index, child)` / `Contains(child)` (Container<T> API) instead.
 - **`SettingsItem<T>`'s abstract member is `CreateControl()` returning `Drawable`** (there is no CreateTextBox hook); the returned control must implement `IHasCurrentValue<T>` or SettingsItem throws at load.
+
+## Peersu! room roles (no host/client roles)
+- **"host" = simply whoever created the room** — there is no gameplay advantage or disadvantage to being host. The only thing it decides is the default role split (creator → Aim, joiner → Tap; both swappable via the toolbar pill). Song-select authority is mode-based (`CoopSongSelectMode.Free`/`Mirrored` → `IsSongSelectDriver`/`IsSongSelectMirrored`), never host-based; judgement/HUD authority is bias-based (`CoopSyncBias`). Star-audit logs label the sides `(driver)`/`(mirror)` — never `(host)`/`(client)` — so `(driver)` lines can come from either player.
+

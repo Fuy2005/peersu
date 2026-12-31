@@ -370,7 +370,7 @@ namespace osu.Game.Screens.Select
 
                     // Star-rating audit trail: an in-place rating change means a mod toggle or a late
                     // host computation — exactly the transitions that are hard to verify by eye.
-                    Logger.Log($"Peersu! star audit (client): \"{card.Title}\" [{card.DifficultyName}] md5={GetAuditMd5Prefix(card.Md5Hash)} rating {previousRating:0.00} -> {effectiveRating:0.00} (base={card.StarRating:0.00}, adj={card.ModAdjustedStarRating:0.00})", level: LogLevel.Verbose);
+                    Logger.Log($"Peersu! star audit (mirror): \"{card.Title}\" [{card.DifficultyName}] md5={GetAuditMd5Prefix(card.Md5Hash)} rating {previousRating:0.00} -> {effectiveRating:0.00} (base={card.StarRating:0.00}, adj={card.ModAdjustedStarRating:0.00})", level: LogLevel.Verbose);
                 }
 
                 return cached;
@@ -422,7 +422,7 @@ namespace osu.Game.Screens.Select
 
             // Star-rating audit trail: record the rating every newly streamed card starts with, so a
             // live session can be correlated against what the host actually computed and pushed.
-            Logger.Log($"Peersu! star audit (client): \"{card.Title}\" [{card.DifficultyName}] md5={GetAuditMd5Prefix(card.Md5Hash)} initial rating {beatmap.StarRating:0.00} (base={card.StarRating:0.00}, adj={card.ModAdjustedStarRating:0.00})", level: LogLevel.Verbose);
+            Logger.Log($"Peersu! star audit (mirror): \"{card.Title}\" [{card.DifficultyName}] md5={GetAuditMd5Prefix(card.Md5Hash)} initial rating {beatmap.StarRating:0.00} (base={card.StarRating:0.00}, adj={card.ModAdjustedStarRating:0.00})", level: LogLevel.Verbose);
 
             // Bound the synthetic-beatmap cache (~500 entries): dictionary enumeration follows insertion
             // order, so the first key is the oldest inserted entry. Long browsing sessions therefore never

@@ -588,6 +588,7 @@ namespace osu.Game.Screens.Select
                 Title = beatmap.Metadata?.Title ?? string.Empty,
                 Artist = beatmap.Metadata?.Artist ?? string.Empty,
                 DifficultyName = beatmap.DifficultyName ?? string.Empty,
+                MapperName = beatmap.Metadata?.Author?.Username ?? string.Empty,
                 // Bugfix (free-mode desync): carry the exact difficulty md5 so the recipient can resolve
                 // this map against their local library on accept — online ids alone can't identify
                 // locally-created maps at all.
@@ -973,7 +974,7 @@ namespace osu.Game.Screens.Select
             // Star-rating audit trail: record every selected-mods transition so live logs can prove whether mod
             // toggles ever reached a viewport re-push (the Dec-29 session logged mods=[] on all pushes — this line
             // distinguishes "user never toggled mods" from "toggle lost somewhere in the pipeline").
-            Logger.Log($"Peersu! star audit (host): selected mods changed to [{string.Join(",", value.NewValue.Select(m => m.Acronym))}] — viewport re-push scheduled.", level: LogLevel.Verbose);
+            Logger.Log($"Peersu! star audit (driver): selected mods changed to [{string.Join(",", value.NewValue.Select(m => m.Acronym))}] — viewport re-push scheduled.", level: LogLevel.Verbose);
         }
 
         private void onPeersuAdjustedStarRatingUpdated()
@@ -1079,7 +1080,7 @@ namespace osu.Game.Screens.Select
                 lastPeersuPushedCardRatings.Remove(lastPeersuPushedCardRatings.Keys.First());
 
             string suffix = changes.Count > 6 ? $" (+{changes.Count - 6} more)" : string.Empty;
-            Logger.Log($"Peersu! star audit (host): seq={viewport.SequenceId} mods=[{string.Join(",", viewport.Mods)}] {changes.Count} card rating(s) changed: {string.Join("; ", changes.Take(6))}{suffix}", level: LogLevel.Verbose);
+            Logger.Log($"Peersu! star audit (driver): seq={viewport.SequenceId} mods=[{string.Join(",", viewport.Mods)}] {changes.Count} card rating(s) changed: {string.Join("; ", changes.Take(6))}{suffix}", level: LogLevel.Verbose);
         }
 
         /// <summary>

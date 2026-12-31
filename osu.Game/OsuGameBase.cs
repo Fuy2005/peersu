@@ -1134,13 +1134,13 @@ namespace osu.Game
                             // which is documented behaviour, not an error. Once per key so repeated pushes
                             // while mods stay active never spam the log.
                             if (beatmap.Path != null && loggedPeersuAdjustedRatingFailures.Add(key))
-                                Logger.Log($"Peersu! star audit (host): adjusted rating computation failed for md5 {auditMd5} mods [{auditMods}] — card keeps its base value", level: LogLevel.Important);
+                                Logger.Log($"Peersu! star audit (driver): adjusted rating computation failed for md5 {auditMd5} mods [{auditMods}] — card keeps its base value", level: LogLevel.Important);
 
                             return;
                         }
 
                         peersuAdjustedStarRatings[key] = starDifficulty.Value.Stars;
-                        Logger.Log($"Peersu! star audit (host): computed adjusted rating {starDifficulty.Value.Stars:0.00} for md5 {auditMd5} mods [{auditMods}]", level: LogLevel.Verbose);
+                        Logger.Log($"Peersu! star audit (driver): computed adjusted rating {starDifficulty.Value.Stars:0.00} for md5 {auditMd5} mods [{auditMods}]", level: LogLevel.Verbose);
 
                         // Bounded cache — dictionary enumeration follows insertion order, so the first
                         // key is the oldest entry.
