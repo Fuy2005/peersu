@@ -321,6 +321,7 @@ namespace osu.Game
 
         private ScheduledDelegate peersuPreviewLoopWatchdog;
         private ScheduledDelegate peersuLoopRestartWait;
+        private bool peersuPreviewBufferDryLogged;
         private ScheduledDelegate peersuLoopVolumeRamp;
         private bool peersuLoopFadingOut;
         private long peersuLoopLastRestartTick;
@@ -1637,7 +1638,11 @@ namespace osu.Game
             // loaded: carry the exact position over, then swap — the reload resolves to this same cached
             // instance (the relay keys tracks by clip revision), already decoded and seeked.
             double carryPosition = preview.TrackLoaded ? preview.Track.CurrentTime : 0;
-            bool wasPlaying = MusicController.IsPlaying;
+
+            // the buffer ran dry while this revision loaded: playback stopped at the old clip's end, so resume it.
+            bool ranDry = preview.TrackLoaded && !preview.Track.IsRunning && preview.Track.Length > 0
+                          && preview.Track.Length - carryPosition <= 1 && !MusicController.UserPauseRequested;
+            bool wasPlaying = MusicController.IsPlaying || ranDry;
 
             if (temporary)
                 MusicController.ReloadTemporaryTrack(preview);
@@ -1714,6 +1719,21 @@ namespace osu.Game
 
             double remainingMs = track.Length - track.CurrentTime;
 
+            // more slices are on their way: the end of the buffered clip is not the end of the song, so never
+            // fade or loop here — the extension handoff carries playback on (and resumes it if the buffer ran dry).
+            if (peersuAssetRelay.IsPreviewStreamPending(activeRemote.Md5Hash))
+            {
+                if (!track.IsRunning && remainingMs <= 1 && !peersuPreviewBufferDryLogged)
+                {
+                    peersuPreviewBufferDryLogged = true;
+                    Logger.Log($"Peersu!: preview for {activeRemote.Md5Hash} ran out of buffered audio at {track.CurrentTime / 1000:F1}s — waiting for the next slice instead of looping.");
+                }
+
+                return;
+            }
+
+            peersuPreviewBufferDryLogged = false;
+
             // fade out over the clip's final 500 ms so the loop restart never clicks or cuts abruptly.
             if (!peersuLoopFadingOut && track.IsRunning && remainingMs <= peersu_preview_fade_ms)
             {
@@ -1725,7 +1745,7 @@ namespace osu.Game
             // completion: the unlooped clip stopped at its end. The guard window keeps a restart we just
             // issued from re-firing inside RestartAsync's brief stopped window (the track is running again
             // well before it elapses; streamed clips are never shorter than this).
-            if (!track.IsRunning && remainingMs <= 1 && !MusicController.UserPauseRequested
+            if (peersuLoopRestartWait == null && !track.IsRunning && remainingMs <= 1 && !MusicController.UserPauseRequested
                 && Environment.TickCount64 - peersuLoopLastRestartTick > peersu_loop_pause_ms + peersu_preview_fade_ms)
             {
                 string md5 = activeRemote.Md5Hash;
@@ -1812,7 +1832,9 @@ namespace osu.Game
         private void extendPeersuPreviewTrackImmediate(RemoteCoopWorkingBeatmap preview, bool temporary, string md5Hash)
         {
             double currentTime = preview.TrackLoaded ? preview.Track.CurrentTime : 0;
-            bool wasPlaying = MusicController.IsPlaying;
+            bool ranDry = preview.TrackLoaded && !preview.Track.IsRunning && preview.Track.Length > 0
+                          && preview.Track.Length - currentTime <= 1 && !MusicController.UserPauseRequested;
+            bool wasPlaying = MusicController.IsPlaying || ranDry;
 
             if (temporary)
                 MusicController.ReloadTemporaryTrack(preview);

@@ -618,6 +618,9 @@ namespace osu.Game.Online.Steam
 
             var source = new HostAudioSource(data);
 
+            Logger.Log($"Peersu!: preview source for {md5Hash}: {source.FrameCount} frames ({source.TotalDurationMs / 1000:F1}s), "
+                       + $"parsed to byte {source.ParsedEndOffset} of {data.Length}, {source.ResyncCount} resync(s).", LoggingTarget.Network);
+
             lock (hostAudioCacheLock)
             {
                 hostAudioCache.Set(md5Hash, source);
@@ -1148,6 +1151,17 @@ namespace osu.Game.Online.Steam
         public bool HasCachedClip(string md5Hash) => !string.IsNullOrEmpty(md5Hash) && clipCache.ContainsKey(ClipKey(md5Hash));
 
         /// <summary>
+        /// Whether more slices of <paramref name="md5Hash"/>'s preview are still on their way: the buffered clip
+        /// is not complete and its stream is still running. While true, reaching the end of the buffered clip
+        /// means the buffer ran dry, not that the song ended, so the preview must wait instead of looping.
+        /// </summary>
+        public bool IsPreviewStreamPending(string md5Hash)
+            => !string.IsNullOrEmpty(md5Hash)
+               && clipCache.TryGetValue(ClipKey(md5Hash), out CachedClip clip)
+               && !clip.IsComplete
+               && string.Equals(previewStreamer.CurrentMd5, md5Hash, StringComparison.Ordinal);
+
+        /// <summary>
         /// The offset (in ms) at which playback should resume within the cached clip for <paramref name="md5Hash"/>:
         /// 0 for pre-cut clips (their sample 0 corresponds to the original preview time), the original preview
         /// time for whole-file fallback clips. 0 when not cached.
@@ -1494,6 +1508,74 @@ namespace osu.Game.Online.Steam
 
             public int FrameCount => FrameOffsets.Length;
 
+            /// <summary>Byte offset just past the last parsed frame (diagnostics: how much of the file the table covers).</summary>
+            public readonly int ParsedEndOffset;
+
+            /// <summary>How many times parsing skipped non-frame bytes between frames (diagnostics).</summary>
+            public readonly int ResyncCount;
+
+            public double TotalDurationMs => FrameDurationsMs.Sum();
+
+            /// <summary>
+            /// Returns the offset of the first MPEG Layer III frame at or after <paramref name="start"/> that is confirmed by
+            /// another valid frame directly after it (or by ending exactly at EOF), so stray 0xFF bytes in junk are never
+            /// mistaken for a frame. -1 when there is none.
+            /// </summary>
+            private static int findFrame(byte[] data, int start)
+            {
+                for (int offset = Math.Max(0, start); offset + 4 <= data.Length; offset++)
+                {
+                    if (!tryReadFrame(data, offset, out int frameLength, out _))
+                        continue;
+
+                    int next = offset + frameLength;
+
+                    if (next == data.Length || tryReadFrame(data, next, out _, out _))
+                        return offset;
+                }
+
+                return -1;
+            }
+
+            private static bool tryReadFrame(byte[] data, int offset, out int frameLength, out double durationMs)
+            {
+                frameLength = 0;
+                durationMs = 0;
+
+                if (offset + 4 > data.Length || data[offset] != 0xFF || (data[offset + 1] & 0xE0) != 0xE0)
+                    return false;
+
+                int versionBits = (data[offset + 1] >> 3) & 0x03;
+                int layerBits = (data[offset + 1] >> 1) & 0x03;
+                int bitrateIndex = (data[offset + 2] >> 4) & 0x0F;
+                int sampleRateIndex = (data[offset + 2] >> 2) & 0x03;
+
+                // only MPEG-1/2/2.5 Layer III is supported; anything else is not reliably sliceable.
+                if (versionBits == 1 || layerBits != 1 || bitrateIndex == 0 || bitrateIndex == 15 || sampleRateIndex == 3)
+                    return false;
+
+                int bitrate = versionBits == 3
+                    ? mpeg1Layer3Bitrates[bitrateIndex - 1]
+                    : mpeg2Layer3Bitrates[bitrateIndex - 1];
+
+                int sampleRate = versionBits == 3 ? mpeg1SampleRates[sampleRateIndex]
+                    : versionBits == 2 ? mpeg2SampleRates[sampleRateIndex]
+                    : mpeg25SampleRates[sampleRateIndex];
+
+                int samplesPerFrame = versionBits == 3 ? 1152 : 576;
+                int padding = (data[offset + 2] >> 1) & 0x01;
+
+                // bytes per frame = samples × bitrate / sample rate (+ padding bit); the /8 is the
+                // kilobit → byte conversion.
+                frameLength = (samplesPerFrame * bitrate * 1000) / (sampleRate * 8) + padding;
+
+                if (frameLength < 4 || offset + frameLength > data.Length)
+                    return false;
+
+                durationMs = samplesPerFrame * 1000.0 / sampleRate;
+                return true;
+            }
+
             public HostAudioSource(byte[] data)
             {
                 Data = data;
@@ -1502,63 +1584,28 @@ namespace osu.Game.Online.Steam
                 var ends = new List<int>();
                 var durations = new List<double>();
 
-                int offset = skipId3v2(data);
+                int offset = findFrame(data, skipId3v2(data));
 
-                // Scan forward for the first valid MPEG Layer III frame sync (some MP3s carry padding or
-                // junk bytes immediately after the ID3v2 header).
-                while (offset + 4 <= data.Length)
+                while (offset >= 0 && offset + 4 <= data.Length)
                 {
-                    if (data[offset] == 0xFF && (data[offset + 1] & 0xE0) == 0xE0)
+                    if (tryReadFrame(data, offset, out int frameLength, out double durationMs))
                     {
-                        int v = (data[offset + 1] >> 3) & 0x03;
-                        int l = (data[offset + 1] >> 1) & 0x03;
-                        int br = (data[offset + 2] >> 4) & 0x0F;
-                        int sr = (data[offset + 2] >> 2) & 0x03;
+                        offsets.Add(offset);
+                        ends.Add(offset + frameLength);
+                        durations.Add(durationMs);
+                        ParsedEndOffset = offset + frameLength;
 
-                        if (v != 1 && l == 1 && br != 0 && br != 15 && sr != 3)
-                            break;
+                        offset += frameLength;
+                        continue;
                     }
 
-                    offset++;
-                }
+                    // Junk between frames (embedded tags, a corrupt frame, joined edits): resync to the next
+                    // confirmed frame instead of truncating the window there. Trailing ID3v1/APE tags have no
+                    // frame after them, so the scan ends the table at the real end of the audio.
+                    offset = findFrame(data, offset + 1);
 
-                while (offset + 4 <= data.Length)
-                {
-                    if (data[offset] != 0xFF || (data[offset + 1] & 0xE0) != 0xE0)
-                        break; // not a frame sync — stop (trailing tags, corruption).
-
-                    int versionBits = (data[offset + 1] >> 3) & 0x03;
-                    int layerBits = (data[offset + 1] >> 1) & 0x03;
-                    int bitrateIndex = (data[offset + 2] >> 4) & 0x0F;
-                    int sampleRateIndex = (data[offset + 2] >> 2) & 0x03;
-
-                    // only MPEG-1/2/2.5 Layer III is supported; anything else is not reliably sliceable.
-                    if (versionBits == 1 || layerBits != 1 || bitrateIndex == 0 || bitrateIndex == 15 || sampleRateIndex == 3)
-                        break;
-
-                    int bitrate = versionBits == 3
-                        ? mpeg1Layer3Bitrates[bitrateIndex - 1]
-                        : mpeg2Layer3Bitrates[bitrateIndex - 1];
-
-                    int sampleRate = versionBits == 3 ? mpeg1SampleRates[sampleRateIndex]
-                        : versionBits == 2 ? mpeg2SampleRates[sampleRateIndex]
-                        : mpeg25SampleRates[sampleRateIndex];
-
-                    int samplesPerFrame = versionBits == 3 ? 1152 : 576;
-                    int padding = (data[offset + 2] >> 1) & 0x01;
-
-                    // bytes per frame = samples × bitrate / sample rate (+ padding bit); the /8 is the
-                    // kilobit → byte conversion.
-                    int frameLength = (samplesPerFrame * bitrate * 1000) / (sampleRate * 8) + padding;
-
-                    if (frameLength < 4 || offset + frameLength > data.Length)
-                        break; // truncated/corrupt frame — stop here.
-
-                    offsets.Add(offset);
-                    ends.Add(offset + frameLength);
-                    durations.Add(samplesPerFrame * 1000.0 / sampleRate);
-
-                    offset += frameLength;
+                    if (offset >= 0)
+                        ResyncCount++;
                 }
 
                 FrameOffsets = offsets.ToArray();

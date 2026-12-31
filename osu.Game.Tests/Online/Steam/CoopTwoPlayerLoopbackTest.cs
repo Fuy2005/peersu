@@ -1670,6 +1670,41 @@ namespace osu.Game.Tests.Online.Steam
         /// the preview time, capped at the single-message budget (whole trailing frames dropped), and
         /// return null past the end of the audio (the host then serves the whole-file fallback).
         /// </summary>
+        /// <summary>
+        /// Junk between MP3 frames (embedded tags, a corrupt frame, joined edits) must not end the preview
+        /// stream early: the frame table resyncs past it so the slices still reach the real end of the audio,
+        /// and a trailing ID3v1 tag is excluded.
+        /// </summary>
+        [Test]
+        public void Test_FrameTableResyncsPastJunkSoPreviewReachesTheEndOfTheSong()
+        {
+            byte[] frames = BuildFakeMp3Frames(30, 128);
+            int frameLength = frames.Length / 30;
+
+            byte[] junk = new byte[37];
+            byte[] id3v1 = new byte[128];
+            id3v1[0] = (byte)'T';
+            id3v1[1] = (byte)'A';
+            id3v1[2] = (byte)'G';
+
+            byte[] mp3 = frames.Take(10 * frameLength)
+                               .Concat(junk)
+                               .Concat(frames.Skip(10 * frameLength))
+                               .Concat(id3v1)
+                               .ToArray();
+
+            var source = new PeersuAssetRelay.HostAudioSource(mp3);
+
+            Assert.That(source.FrameCount, Is.EqualTo(30), "every frame after the junk must still be parsed");
+            Assert.That(source.ResyncCount, Is.EqualTo(1));
+            Assert.That(source.ParsedEndOffset, Is.EqualTo(mp3.Length - id3v1.Length), "the trailing ID3v1 tag is not audio");
+
+            var slice = PeersuAssetRelay.extractSlice(source, 0, 0);
+
+            Assert.That(slice.IsLast, Is.True);
+            Assert.That(slice.DurationMs, Is.EqualTo((int)source.TotalDurationMs), "the stream must cover the whole song, not stop at the junk");
+        }
+
         [Test]
         public void Test_ExtractSliceIsDeterministicFrameAlignedAndBudgetCapped()
         {
