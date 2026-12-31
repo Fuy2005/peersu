@@ -58,6 +58,9 @@ namespace osu.Game.Beatmaps
         [Resolved]
         private BeatmapManager beatmapManager { get; set; } = null!;
 
+        [Resolved(CanBeNull = true)]
+        private RealmAccess? realm { get; set; }
+
         [Resolved]
         private Bindable<RulesetInfo> currentRuleset { get; set; } = null!;
 
@@ -183,10 +186,31 @@ namespace osu.Game.Beatmaps
             // against an empty beatmap and yield a meaningless 0.00*. Fall back to the beatmap's
             // existing (host-synced) star rating instead — same philosophy as the online-beatmap
             // fallback above.
-            if (localBeatmapInfo.Path == null)
+            if (!hasLocalBeatmapFile(localBeatmapInfo))
                 return Task.FromResult<StarDifficulty?>(new StarDifficulty(beatmapInfo.StarRating, (beatmapInfo as IBeatmapOnlineInfo)?.MaxCombo ?? 0));
 
             return GetAsync(new DifficultyCacheLookup(localBeatmapInfo, localRulesetInfo, mods), cancellationToken, computationDelay);
+        }
+
+        /// <summary>
+        /// peersu!: whether <paramref name="beatmapInfo"/> is backed by a beatmap file in the local database.
+        /// </summary>
+        /// <remarks>
+        /// <see cref="BeatmapInfo.Path"/> alone is not enough: detached beatmap sets (e.g. every song select carousel item)
+        /// omit <see cref="BeatmapSetInfo.Files"/> as an optimisation (see <c>RealmObjectExtensions.beatmap_set_mapper</c>),
+        /// so their path is always null even though the file exists. <see cref="BeatmapManager.GetWorkingBeatmap"/> re-fetches
+        /// such beatmaps from realm, so do the same here.
+        /// </remarks>
+        private bool hasLocalBeatmapFile(BeatmapInfo beatmapInfo)
+        {
+            if (beatmapInfo.Path != null)
+                return true;
+
+            if (realm == null)
+                return false;
+
+            Guid id = beatmapInfo.ID;
+            return realm.Run(r => r.Find<BeatmapInfo>(id)?.Path != null);
         }
 
         protected override Task<StarDifficulty?> ComputeValueAsync(DifficultyCacheLookup lookup, CancellationToken cancellationToken = default)
