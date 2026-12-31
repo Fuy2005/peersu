@@ -228,8 +228,8 @@ namespace osu.Game.Overlays
 
             var difficultyParts = new List<string> { currentState.DifficultyName };
 
-            if (currentState.StarRating > 0)
-                difficultyParts.Add($"★ {currentState.StarRating:0.00}");
+            if (currentState.DisplayedStarRating > 0)
+                difficultyParts.Add($"★ {currentState.DisplayedStarRating:0.00}");
 
             if (currentState.Mods?.Length > 0)
                 difficultyParts.Add(string.Join(" + ", currentState.Mods));

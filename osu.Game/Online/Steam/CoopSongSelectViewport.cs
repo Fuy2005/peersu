@@ -97,6 +97,13 @@ namespace osu.Game.Online.Steam
 
         /// <summary>Online ruleset ID, -1 when unknown.</summary>
         public int RulesetId { get; set; } = -1;
+
+        /// <summary>
+        /// The host's live difficulty-cache star rating for this card under its current ruleset and mods, -1 until
+        /// computed. Mirrors without the beatmap file cannot compute it themselves, so they display this instead of
+        /// <see cref="StarRating"/> whenever it is available.
+        /// </summary>
+        public double ModAdjustedStarRating { get; set; } = -1;
     }
 
     /// <summary>
@@ -225,6 +232,7 @@ namespace osu.Game.Online.Steam
                     writer.Write(card.BeatmapSetIdentity ?? string.Empty);
                     writer.Write(card.DrawHeight);
                     writer.Write(card.IsExpanded);
+                    writer.Write(card.ModAdjustedStarRating);
                 }
             }
 
@@ -333,6 +341,7 @@ namespace osu.Game.Online.Steam
                         card.BeatmapSetIdentity = reader.ReadString();
                         card.DrawHeight = reader.ReadSingle();
                         card.IsExpanded = reader.ReadBoolean();
+                        card.ModAdjustedStarRating = reader.ReadDouble();
 
                         if (float.IsNaN(card.DrawHeight) || float.IsInfinity(card.DrawHeight) || card.DrawHeight < 0)
                             return false;

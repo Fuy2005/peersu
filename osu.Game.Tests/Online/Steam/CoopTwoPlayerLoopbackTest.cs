@@ -2563,6 +2563,8 @@ namespace osu.Game.Tests.Online.Steam
                 Assert.That(got.Creator, Is.EqualTo("Mapper X"));
                 Assert.That(got.DifficultyName, Is.EqualTo("Co-op Insane"));
                 Assert.That(got.StarRating, Is.EqualTo(6.25));
+                Assert.That(got.AdjustedStarRating, Is.EqualTo(7.5));
+                Assert.That(got.DisplayedStarRating, Is.EqualTo(7.5), "the mirror must display the host's mod-adjusted rating");
                 Assert.That(got.CircleSize, Is.EqualTo(4f));
                 Assert.That(got.ApproachRate, Is.EqualTo(9.5f));
                 Assert.That(got.OverallDifficulty, Is.EqualTo(8.75f));
@@ -2689,6 +2691,7 @@ namespace osu.Game.Tests.Online.Steam
                 small.Cards.Add(BuildViewportCard(1));
                 small.Cards.Add(BuildViewportCard(2));
                 small.Cards[0].ItemType = CoopViewportItemType.BeatmapSet;
+                small.Cards[1].ModAdjustedStarRating = 7.25;
                 small.Cards[0].BeatmapSetIdentity = "set-0";
                 small.Cards[0].DrawHeight = PanelBeatmapSet.HEIGHT;
                 small.Cards[0].IsExpanded = true;
@@ -2721,6 +2724,8 @@ namespace osu.Game.Tests.Online.Steam
                 Assert.That(got.Cards[0].DrawHeight, Is.EqualTo(PanelBeatmapSet.HEIGHT));
                 Assert.That(got.Cards[0].IsExpanded, Is.True);
                 Assert.That(got.Cards[1].BeatmapSetIdentity, Is.EqualTo("set-0"));
+                Assert.That(got.Cards[0].ModAdjustedStarRating, Is.EqualTo(-1), "cards default to no host live rating");
+                Assert.That(got.Cards[1].ModAdjustedStarRating, Is.EqualTo(7.25));
 
                 // --- stale sequence ID is dropped without disturbing the latest view ---
                 var stale = new CoopSongSelectViewport { SequenceId = 4, SelectedIndex = 0 };
@@ -3084,6 +3089,7 @@ namespace osu.Game.Tests.Online.Steam
                 Creator = "Mapper X",
                 DifficultyName = "Co-op Insane",
                 StarRating = 6.25,
+                AdjustedStarRating = 7.5,
                 CircleSize = 4f,
                 ApproachRate = 9.5f,
                 OverallDifficulty = 8.75f,

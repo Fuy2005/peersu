@@ -36,6 +36,15 @@ namespace osu.Game.Online.Steam
 
         public double StarRating { get; set; }
 
+        /// <summary>
+        /// The host's live difficulty-cache star rating for the selected difficulty under its current ruleset and
+        /// mods, -1 until computed. A mirror without the beatmap file displays this instead of <see cref="StarRating"/>.
+        /// </summary>
+        public double AdjustedStarRating { get; set; } = -1;
+
+        /// <summary>The rating a mirror displays: <see cref="AdjustedStarRating"/> when available, else <see cref="StarRating"/>.</summary>
+        public double DisplayedStarRating => AdjustedStarRating >= 0 ? AdjustedStarRating : StarRating;
+
         public float CircleSize { get; set; }
         public float ApproachRate { get; set; }
         public float OverallDifficulty { get; set; }
@@ -190,6 +199,7 @@ namespace osu.Game.Online.Steam
                 writer.Write(state.MaxCombo);
                 writer.Write(state.PreviewTime);
                 writer.Write(state.RulesetId);
+                writer.Write(state.AdjustedStarRating);
             }
 
             return stream.ToArray();
@@ -250,6 +260,7 @@ namespace osu.Game.Online.Steam
                 state.MaxCombo = reader.ReadInt32();
                 state.PreviewTime = reader.ReadInt32();
                 state.RulesetId = reader.ReadInt32();
+                state.AdjustedStarRating = reader.ReadDouble();
 
                 return true;
             }

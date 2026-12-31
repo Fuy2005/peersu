@@ -930,6 +930,8 @@ namespace osu.Game.Screens.Select
         private int? lastPeersuSelectionIndex;
         private double lastPeersuContentHeight = double.NaN;
         private bool peersuViewportDirty;
+        private bool peersuLiveStarRatingTriggersBound;
+        private ModSettingChangeTracker? peersuModSettingTracker;
         private long peersuViewportSequenceId;
 
         private void startPeersuViewportStreaming()
@@ -940,6 +942,20 @@ namespace osu.Game.Screens.Select
             peersuViewportStreaming = true;
             FilterControl.CriteriaChanged += onPeersuFilterCriteriaChanged;
             peersuViewportDirty = true;
+
+            if (!peersuLiveStarRatingTriggersBound)
+            {
+                // Bindables on this screen are disposed together with it, so these are never unbound.
+                peersuLiveStarRatingTriggersBound = true;
+                Ruleset.BindValueChanged(_ => peersuViewportDirty = true);
+                Mods.BindValueChanged(mods =>
+                {
+                    peersuModSettingTracker?.Dispose();
+                    peersuModSettingTracker = new ModSettingChangeTracker(mods.NewValue);
+                    peersuModSettingTracker.SettingChanged += _ => peersuViewportDirty = true;
+                    peersuViewportDirty = true;
+                }, true);
+            }
         }
 
         private void stopPeersuViewportStreaming()
@@ -1159,6 +1175,55 @@ namespace osu.Game.Screens.Select
         [Resolved]
         private BeatmapDifficultyCache peersuDifficultyCache { get; set; } = null!;
 
+        /// <summary>
+        /// Last live rating sent per card md5. Kept across mods/ruleset changes so a card keeps its previous value
+        /// (instead of flashing back to the stored base rating) until the new computation lands.
+        /// </summary>
+        private readonly Dictionary<string, double> peersuLastLiveStarRatings = new Dictionary<string, double>();
+
+        private readonly HashSet<string> peersuLiveStarRatingsInFlight = new HashSet<string>();
+
+        /// <summary>
+        /// The live rating this host's own carousel shows for <paramref name="beatmap"/> under the current ruleset and mods,
+        /// for mirrors that cannot compute it. Cached lookups resolve synchronously; otherwise the previous value is returned
+        /// (-1 if none) and the viewport is re-pushed once the computation completes.
+        /// </summary>
+        private double resolvePeersuLiveStarRating(BeatmapInfo beatmap)
+        {
+            string md5 = beatmap.MD5Hash ?? string.Empty;
+
+            if (string.IsNullOrEmpty(md5))
+                return -1;
+
+            var task = peersuDifficultyCache.GetDifficultyAsync(beatmap, Ruleset.Value, Mods.Value);
+
+            if (task.IsCompletedSuccessfully)
+            {
+                if (task.GetResultSafely() is StarDifficulty difficulty)
+                {
+                    peersuLastLiveStarRatings[md5] = difficulty.Stars;
+
+                    while (peersuLastLiveStarRatings.Count > 512)
+                        peersuLastLiveStarRatings.Remove(peersuLastLiveStarRatings.Keys.First());
+
+                    return difficulty.Stars;
+                }
+            }
+            else if (peersuLiveStarRatingsInFlight.Add(md5))
+            {
+                task.ContinueWith(t => Schedule(() =>
+                {
+                    peersuLiveStarRatingsInFlight.Remove(md5);
+
+                    // Failed computations are not cached, so re-pushing on them would loop forever.
+                    if (t.IsCompletedSuccessfully && t.GetResultSafely() != null)
+                        peersuViewportDirty = true;
+                }), TaskScheduler.Default);
+            }
+
+            return peersuLastLiveStarRatings.TryGetValue(md5, out double last) ? last : -1;
+        }
+
         private CoopViewportCard buildPeersuCard(BeatmapInfo beatmap, CarouselItem item, int cardIndex, double contentTop)
         {
             var metadata = beatmap.Metadata;
@@ -1181,6 +1246,7 @@ namespace osu.Game.Screens.Select
                 Mapper = metadata?.Author?.Username ?? string.Empty,
                 DifficultyName = beatmap.DifficultyName ?? string.Empty,
                 StarRating = beatmap.StarRating,
+                ModAdjustedStarRating = resolvePeersuLiveStarRating(beatmap),
                 CircleSize = difficulty?.CircleSize ?? 0,
                 ApproachRate = difficulty?.ApproachRate ?? 0,
                 OverallDifficulty = difficulty?.OverallDifficulty ?? 0,
