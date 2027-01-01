@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup Label="Project">
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Description>A free-to-win rhythm game. Rhythm is just a *click* away!</Description>
+    <AssemblyName>osu!</AssemblyName>
+    <AssemblyTitle>peersu!</AssemblyTitle>
+    <Title>peersu!</Title>
+    <Product>peersu!</Product>
+    <ApplicationIcon>lazer.ico</ApplicationIcon>
+    <Version>0.0.0</Version>
+    <FileVersion>0.0.0</FileVersion>
+    <CETCompat>false</CETCompat>
+  </PropertyGroup>
+
+  <!-- Required for deployment. -->
+  <PropertyGroup Condition="'$(Configuration)'=='Release'">
+    <StartupHookSupport>false</StartupHookSupport>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <StartupObject>osu.Desktop.Program</StartupObject>
+  </PropertyGroup>
+  <ItemGroup Label="Project References">
+    <ProjectReference Include="..\osu.Game\osu.Game.csproj"/>
+    <ProjectReference Include="..\osu.Game.Rulesets.Osu\osu.Game.Rulesets.Osu.csproj"/>
+  </ItemGroup>
+  <ItemGroup Label="Package References">
+    <PackageReference Include="System.IO.Packaging" Version="10.0.12"/>
+    <PackageReference Include="Velopack" Version="1.2.0"/>
+  </ItemGroup>
+  <ItemGroup Label="Resources">
+    <EmbeddedResource Include="lazer.ico"/>
+  </ItemGroup>
+  <ItemGroup Label="Windows Icons">
+    <Content Include="*.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
+  </ItemGroup>
+  <ItemGroup Label="Steamworks Native">
+    <!-- Native steam_api64.dll required at runtime by Facepunch.Steamworks (the NuGet content/ folder does not flow through PackageReference). -->
+    <Content Include="steam_api64.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
+    <!-- steam_appid.txt (480 = SpaceWar, Steamworks test app) must sit next to the executable for SteamClient.Init. -->
+    <Content Include="..\steam_appid.txt" Link="steam_appid.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
+  </ItemGroup>
+  <ItemGroup Label="Reference Source Exclusion">
+    <!-- Clean upstream reference copy must never be compiled (see AGENTS.md). -->
+    <Compile Remove="..\reference-src\**"/>
+    <None Remove="..\reference-src\**"/>
+  </ItemGroup>
+</Project>

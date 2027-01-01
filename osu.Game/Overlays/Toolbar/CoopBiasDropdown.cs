@@ -1,0 +1,215 @@
+// Copyright (c) ppy Pty Ltd <contact@ppy.sh>. Licensed under the MIT Licence.
+// See the LICENCE file in the repository root for full licence text.
+
+#nullable disable
+
+using osu.Framework.Allocation;
+using osu.Framework.Graphics;
+using osu.Framework.Graphics.Containers;
+using osu.Framework.Graphics.UserInterface;
+using osu.Framework.Input.Events;
+using osu.Framework.Localisation;
+using osu.Game.Graphics.UserInterface;
+using osu.Game.Online.Steam;
+
+namespace osu.Game.Overlays.Toolbar
+{
+    /// <summary>
+    /// Peersu!'s top-bar quick-access latency-bias dropdown.
+    /// A single rounded dropdown button showing the currently selected latency bias mode with a ChevronDown
+    /// icon — no separate "Bias:" label, so it reads cleanly as [ (selected option) ▾ ]. While a co-op
+    /// session is active either player can click the dropdown to pick Aim-Biased / Tap-Biased / Balanced;
+    /// the choice goes through <see cref="SteamP2PSession.SetSyncBias"/> (MSG_SYNC_BIAS broadcast to the
+    /// peer) and stays in sync with <see cref="SteamP2PSession.SyncBias"/>. Defaults to Aim-Biased.
+    /// </summary>
+    public partial class CoopBiasDropdown : Container
+    {
+        private const float dropdown_height = 24;
+
+        // Capsule width only — fits "Aim-Biased" + chevron + padding.
+        private const float total_width = 108;
+
+        [Resolved(canBeNull: true)]
+        private SteamP2PSession session { get; set; }
+
+        private bool shown;
+        private BiasDropdown biasDropdown;
+
+        public CoopBiasDropdown()
+        {
+            // Start collapsed (Width 0 + Alpha 0) so the toolbar has no gap before a session exists —
+            // same width-based collapse + InvalidateParentAutoSize pattern as CoopRoleSwitch.
+            // Never use Show()/Hide() here (Hide expires the lifetime — run 2 regression).
+            Width = 0;
+            Height = dropdown_height;
+            Alpha = 0;
+            Margin = new MarginPadding { Top = (Toolbar.HEIGHT - dropdown_height) / 2 };
+
+            Children = new Drawable[]
+            {
+                biasDropdown = new BiasDropdown
+                {
+                    // Top-left anchored on purpose: the dropdown's height includes the (invisible but
+                    // present) menu below the header, so centring it would lift the header out of the
+                    // toolbar. Header fills the 24px row; the menu drops below when opened.
+                    Anchor = Anchor.TopLeft,
+                    Origin = Anchor.TopLeft,
+                    Width = total_width,
+                },
+            };
+        }
+
+        [BackgroundDependencyLoader]
+        private void load()
+        {
+            if (session == null)
+                return;
+
+            // Seed the pill with the session's current mode, then mirror every later change (a local pick
+            // via Current, or MSG_SYNC_BIAS from the peer via SyncBias) so the pill header, menu selection
+            // and the Settings dropdown all agree — same wiring as the PeersuConnectionSettings SyncBias
+            // dropdown. GOALS.md Part 1: the bias is editable by EITHER player, so the header is always
+            // clickable while the pill is visible; mirrored writes are echoed safely by the equality guard
+            // in onBiasChanged (the incoming value already equals SyncBias.Value when the mirror fires).
+            biasDropdown.Current.Value = session.SyncBias.Value;
+            biasDropdown.SetHeaderClickable(true);
+
+            biasDropdown.Current.ValueChanged += value => onBiasChanged(value.NewValue);
+            session.SyncBias.ValueChanged += value => biasDropdown.Current.Value = value.NewValue;
+
+            session.State.BindValueChanged(_ => updateVisibility(), false);
+
+            updateVisibility();
+        }
+
+        protected override void Update()
+        {
+            base.Update();
+
+            // Poll IsCoopSessionActive (plain bool, not bindable) so the
+            // pill hides the moment the session ends and returns when it starts.
+            updateVisibility();
+        }
+
+        private void onBiasChanged(CoopSyncBias newBias)
+        {
+            // Editable by either player (GOALS.md Part 1): a local pick stores the value and broadcasts
+            // MSG_SYNC_BIAS to the peer. Incoming peer picks arrive via the SyncBias mirror handler above
+            // and must never echo back — the equality guard below catches those (SyncBias.Value already
+            // equals the incoming value by the time the mirror fires).
+            if (session == null || !session.IsCoopSessionActive)
+                return;
+
+            // Already in sync (initial seeding or a mirrored update) — nothing to send.
+            if (newBias == session.SyncBias.Value)
+                return;
+
+            session.SetSyncBias(newBias);
+        }
+
+        private void updateVisibility()
+        {
+            bool shouldShow = session != null && session.IsCoopSessionActive;
+
+            if (shouldShow == shown)
+                return;
+
+            shown = shouldShow;
+
+            if (shouldShow)
+            {
+                Width = total_width;
+                InvalidateParentAutoSize();
+                this.FadeIn(150, Easing.OutQuint);
+            }
+            else
+            {
+                this.FadeOut(150, Easing.OutQuint);
+                Scheduler.AddDelayed(() =>
+                {
+                    if (!shown)
+                    {
+                        Width = 0;
+                        InvalidateParentAutoSize();
+                    }
+                }, 150);
+            }
+        }
+
+        /// <summary>
+        /// Notifies the toolbar's auto-sizing ancestors that this control's slot width changed —
+        /// Width alone only emits DrawSize invalidation, which auto-sizing containers ignore
+        /// (run 3's invisible-pill bug came from missing this).
+        /// </summary>
+        private void InvalidateParentAutoSize()
+        {
+            for (Drawable d = this; d != null; d = d.Parent)
+                d.Invalidate(Invalidation.RequiredParentSizeToFit);
+        }
+
+        private partial class BiasDropdown : OsuDropdown<CoopSyncBias>
+        {
+            private BiasDropdownHeader header;
+
+            public BiasDropdown()
+            {
+                Items = new[] { CoopSyncBias.AimBias, CoopSyncBias.TapBias, CoopSyncBias.Balanced };
+            }
+
+            /// <summary>
+            /// Feeds both the menu entries and the dropdown header text (the framework renders the header
+            /// label from the selected item's text) — e.g. CoopSyncBias.AimBias → "Aim-Biased".
+            /// </summary>
+            protected override LocalisableString GenerateItemText(CoopSyncBias item) => item switch
+            {
+                CoopSyncBias.Balanced => "Balanced",
+                CoopSyncBias.AimBias => "Aim-Biased",
+                CoopSyncBias.TapBias => "Tap-Biased",
+                _ => item.ToString(),
+            };
+
+            protected override DropdownHeader CreateHeader() => header = new BiasDropdownHeader();
+
+            public void SetHeaderClickable(bool clickable)
+            {
+                if (header != null)
+                    header.Clickable = clickable;
+            }
+
+            /// <summary>
+            /// Capsule styling on top of the base OsuDropdownHeader: a rounded 24px dropdown header with
+            /// the selected option's text on the left and the ChevronDown icon on the right (both
+            /// provided by the base class). <see cref="Clickable"/> can be flipped off so the menu stays closed.
+            /// </summary>
+            private partial class BiasDropdownHeader : OsuDropdownHeader
+            {
+                public BiasDropdownHeader()
+                {
+                    Height = dropdown_height;
+                    CornerRadius = dropdown_height / 2;
+                    Margin = new MarginPadding();
+                    Foreground.Padding = new MarginPadding { Left = 10, Right = 8 };
+
+                    // The base header's text/chevron grid is auto-sized; centre it vertically inside
+                    // the shorter capsule (the base relies on height 40 ≈ grid height for this).
+                    if (Foreground.Child is GridContainer grid)
+                    {
+                        grid.Anchor = Anchor.Centre;
+                        grid.Origin = Anchor.Centre;
+                    }
+                }
+
+                /// <summary>False when locked — clicks are swallowed, menu stays closed.</summary>
+                public bool Clickable { get; set; } = true;
+
+                protected override bool OnClick(ClickEvent e)
+                {
+                    if (!Clickable)
+                        return true;
+
+                    return base.OnClick(e);
+                }
+            }
+        }
+    }
+}
