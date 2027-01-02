@@ -121,7 +121,7 @@ namespace osu.Game.Online.Steam
         /// (pushed reliably through the built-in <see cref="CoopProtocol.MSG_SYNC_BIAS"/> message);
         /// both sides always hold the same value.
         /// </summary>
-        public readonly Bindable<CoopSyncBias> SyncBias = new Bindable<CoopSyncBias>(CoopSyncBias.AimBias);
+        public readonly Bindable<CoopSyncBias> SyncBias = new Bindable<CoopSyncBias>(CoopSyncBias.CoBias);
 
         /// <summary>
         /// This player's per-session song-select mode (GOALS.md Part 1). <see cref="CoopSongSelectMode.Free"/>
@@ -755,7 +755,7 @@ namespace osu.Game.Online.Steam
                     RoomCode.Value = string.Empty;
                     PeerCount.Value = 0;
                     State.Value = SteamSessionState.Idle;
-                    SyncBias.Value = CoopSyncBias.AimBias;
+                    SyncBias.Value = CoopSyncBias.CoBias;
                     resetSongSelectModes();
                     resetRttState();
                     return;
@@ -769,7 +769,7 @@ namespace osu.Game.Online.Steam
                     RoomCode.Value = string.Empty;
                     PeerCount.Value = 0;
                     State.Value = LanMode || SteamClient.IsValid ? SteamSessionState.Idle : SteamSessionState.Unavailable;
-                    SyncBias.Value = CoopSyncBias.AimBias;
+                    SyncBias.Value = CoopSyncBias.CoBias;
                     resetSongSelectModes();
                     resetRttState();
                     return;
@@ -2073,7 +2073,7 @@ namespace osu.Game.Online.Steam
 
             // a fresh session starts from the default bias (Balanced) with no stale RTT sample, and both
             // sides back in Free song-select mode (GOALS.md Part 1).
-            SyncBias.Value = CoopSyncBias.AimBias;
+            SyncBias.Value = CoopSyncBias.CoBias;
             resetSongSelectModes();
             resetRttState();
 

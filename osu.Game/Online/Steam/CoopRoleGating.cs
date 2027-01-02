@@ -60,7 +60,7 @@ namespace osu.Game.Online.Steam
                 var session = SteamP2PSession.Current;
                 return session != null
                        && session.IsCoopSessionActive
-                       && session.SyncBias.Value == CoopSyncBias.AimBias
+                       && session.SyncBias.Value is CoopSyncBias.AimBias or CoopSyncBias.CoBias
                        && session.LocalRole.Value == CoopRole.Tap;
             }
         }

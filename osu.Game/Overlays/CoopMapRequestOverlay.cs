@@ -537,11 +537,25 @@ namespace osu.Game.Overlays
             if (!updatingForAccept || latestOnlineSet == null || set?.OnlineID != latestOnlineSet.OnlineID)
                 return;
 
-            Schedule(() =>
+            Schedule(() => acceptWhenImportedQueryable(latestOnlineMd5, 0));
+        }
+
+        private void acceptWhenImportedQueryable(string md5Hash, int attempt)
+        {
+            if (!updatingForAccept)
+                return;
+
+            // Realm's read view on the update thread can lag slightly behind the import worker thread.
+            // Wait briefly for the imported beatmap to become queryable so adoptPeersuRequestedBeatmap
+            // picks up the local copy instead of installing a remote preview and re-downloading the .osz.
+            if (beatmaps != null && beatmaps.QueryBeatmap(b => b.MD5Hash == md5Hash) == null && attempt < 10)
             {
-                updatingForAccept = false;
-                acceptAtVersion(latestOnlineMd5);
-            });
+                Scheduler.AddDelayed(() => acceptWhenImportedQueryable(md5Hash, attempt + 1), 50);
+                return;
+            }
+
+            updatingForAccept = false;
+            acceptAtVersion(md5Hash);
         }
 
         private void onBeatmapUpdateFailed(int onlineSetId)

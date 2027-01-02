@@ -11,7 +11,7 @@ using osu.Game.Rulesets.Scoring;
 
 namespace osu.Game.Online.Steam
 {
-    internal static class CoopHitObjectOrder
+    public static class CoopHitObjectOrder
     {
         public static List<HitObject> Enumerate(IEnumerable<HitObject> hitObjects)
         {

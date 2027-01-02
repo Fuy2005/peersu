@@ -153,7 +153,7 @@ namespace osu.Game.Overlays.Toolbar
 
             public BiasDropdown()
             {
-                Items = new[] { CoopSyncBias.AimBias, CoopSyncBias.TapBias, CoopSyncBias.Balanced };
+                Items = new[] { CoopSyncBias.AimBias, CoopSyncBias.TapBias, CoopSyncBias.Balanced, CoopSyncBias.CoBias };
             }
 
             /// <summary>
@@ -165,6 +165,7 @@ namespace osu.Game.Overlays.Toolbar
                 CoopSyncBias.Balanced => "Balanced",
                 CoopSyncBias.AimBias => "Aim-Biased",
                 CoopSyncBias.TapBias => "Tap-Biased",
+                CoopSyncBias.CoBias => "Co-Bias",
                 _ => item.ToString(),
             };
 

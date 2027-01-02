@@ -485,9 +485,9 @@ namespace osu.Game.Overlays.Settings.Sections
                 oauthInstructionsRow.Add(oauthInstructions);
         }
 
-        private void onOsuAccountChanged(ValueChangedEvent<APIUser> _) => updateOsuAccountStatus();
+        private void onOsuAccountChanged(ValueChangedEvent<APIUser> _) => Schedule(updateOsuAccountStatus);
 
-        private void onAPIStateChanged(ValueChangedEvent<APIState> _) => updateOsuAccountStatus();
+        private void onAPIStateChanged(ValueChangedEvent<APIState> _) => Schedule(updateOsuAccountStatus);
 
         protected override void Dispose(bool isDisposing)
         {

@@ -899,21 +899,9 @@ namespace osu.Game.Screens.Play
             }
 
             // both players ready — release.
+            // Keep PlayerLoader's loading ready gate intact; RTT stagger now runs at the
+            // gameplay-start clock-ready gate inside Player.StartGameplay() so it isn't applied twice.
             releasePeersuHold();
-
-            double exitDelay = peersuGameplaySync.ClockStartStaggerMs;
-            Logger.Log($"Peersu!: bias-mode clock start uses {exitDelay:F0} ms stagger (raw RTT {peersuGameplaySync.LatestPingSampleMs:F0} ms, EMA {peersuGameplaySync.SmoothedRttMs:F0} ms, stable baseline {peersuGameplaySync.ClockStartRttMs:F0} ms).", level: LogLevel.Verbose);
-            if (exitDelay > 0)
-            {
-                peersuExitDelayPending = true;
-                Scheduler.AddDelayed(() =>
-                {
-                    peersuExitDelayPending = false;
-                    pushWhenLoaded();
-                }, exitDelay);
-                return true;
-            }
-
             return false;
         }
 

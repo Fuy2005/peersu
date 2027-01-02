@@ -148,9 +148,13 @@ namespace osu.Game.Screens.Play
 
         // Peersu! gameplay-sync state. All of these are touched on the update thread
         // (relay packets are marshalled onto it by SteamP2PSession).
-        // Note: the co-op ready hold lives in PlayerLoader (Run 3) — both players stay there until both
-        // confirm ready, so by the time Player is pushed the clock can start immediately.
+        // Note: PlayerLoader keeps its loading ready gate, and Player adds a second clock-ready gate
+        // inside StartGameplay() so both clocks start together after screen-transition / audio-init delays.
         private bool peersuClockStarted;
+        private bool peersuAwaitingClockReady;
+        private ScheduledDelegate peersuClockReadyTimeoutTask;
+        private ScheduledDelegate peersuClockStartDelayTask;
+        private const double PEERSU_CLOCK_READY_TIMEOUT = 3000;
         private bool peersuSuppressPlaybackBroadcast;
         private double lastPeersuScoreSendTime = -1000;
         private Action<ValueChangedEvent<long>> peersuOnTotalScoreChanged;
@@ -269,6 +273,7 @@ namespace osu.Game.Screens.Play
 
                 // Peersu! Part 5: judgement corrections and authoritative HUD snapshots.
                 peersuGameplaySync.JudgmentSyncReceived += onPeersuJudgmentSync;
+                peersuGameplaySync.CoBiasJudgmentEvaluated += onPeersuJudgmentSync;
                 peersuGameplaySync.HudSyncReceived += onPeersuHudSync;
 
                 // Peersu! Part 5: push an authoritative HUD snapshot immediately on every judgement
@@ -815,13 +820,18 @@ namespace osu.Game.Screens.Play
             // Peersu! QoL: host state was removed from gameplay — either player may trigger the intro
             // skip. The post-skip clock position is broadcast below regardless of which side pressed,
             // so the peer always seeks to the exact same time (stale targets are ignored on receipt).
+            double timeBefore = GameplayClockContainer?.CurrentTime ?? 0;
+
             PerformIntroSkip();
 
             // Peersu! Part 3: broadcast the post-skip clock position (MSG_PLAYBACK_CONTROL / SKIP) so the
             // peer seeks to the exact same time and both players resume in lockstep. MasterGameplayClock-
             // Container.Skip seeks synchronously, so CurrentTime is already the skip target here.
-            if (peersuGameplaySync != null && peersuGameplaySync.IsCoopSessionActive)
-                broadcastPeersuPlaybackControl(CoopProtocol.PLAYBACK_SKIP, GameplayClockContainer?.CurrentTime ?? 0);
+            // Ignore no-op or negligible skips (e.g. clicking skip right at the start of the map).
+            double timeAfter = GameplayClockContainer?.CurrentTime ?? 0;
+
+            if (peersuGameplaySync != null && peersuGameplaySync.IsCoopSessionActive && timeAfter > timeBefore + 10)
+                broadcastPeersuPlaybackControl(CoopProtocol.PLAYBACK_SKIP, timeAfter);
         }
 
         /// <summary>
@@ -1530,7 +1540,11 @@ namespace osu.Game.Screens.Play
         {
             if (peersuAwaitingPeerCompletion && !peersuGameplaySync.IsActive)
             {
-                Logger.Log("Peersu!: peer disconnected while waiting for results; showing results anyway.", level: LogLevel.Important);
+                if (peersuGameplaySync.IsCoopSessionActive)
+                    Logger.Log("Peersu!: peer exited gameplay while waiting for results; showing results anyway.", level: LogLevel.Verbose);
+                else
+                    Logger.Log("Peersu!: peer disconnected while waiting for results; showing results anyway.", level: LogLevel.Important);
+
                 showPendingResults();
             }
         }
@@ -1854,6 +1868,8 @@ namespace osu.Game.Screens.Play
 
             foreach (var (index, result) in missingJudgements)
             {
+                result.GameplayRate ??= GameplayClockContainer.GetTrueGameplayRate();
+
                 if (peersuGameplaySync.IsSimulationAuthority)
                     peersuGameplaySync.SendJudgmentSync(index, result.Type);
 
@@ -1970,10 +1986,76 @@ namespace osu.Game.Screens.Play
             if (GameplayClockContainer.IsRunning)
                 Logger.Error(new InvalidOperationException($"{nameof(StartGameplay)} should not be called when the gameplay clock is already running"), "Clock failure");
 
-            // Peersu! Run 3: no clock hold here — PlayerLoader keeps both players there until both sides
-            // confirm ready (and applies the bias-aware exit delay there), so the clock can start
-            // immediately and run 100% locally.
+            if (peersuGameplaySync != null && peersuGameplaySync.IsActive)
+            {
+                peersuGameplaySync.SendClockReady();
+
+                if (!peersuGameplaySync.BothClocksReady)
+                {
+                    peersuAwaitingClockReady = true;
+                    peersuGameplaySync.PeerClockReadyReceived += onPeersuPeerClockReady;
+                    peersuClockReadyTimeoutTask = Scheduler.AddDelayed(onPeersuClockReadyTimeout, PEERSU_CLOCK_READY_TIMEOUT);
+                    return;
+                }
+
+                schedulePeersuClockStart();
+                return;
+            }
+
             startHeldGameplayClock();
+        }
+
+        private void onPeersuPeerClockReady()
+        {
+            if (!peersuAwaitingClockReady || peersuGameplaySync == null || !peersuGameplaySync.BothClocksReady)
+                return;
+
+            cleanupPeersuClockReadyWait();
+            schedulePeersuClockStart();
+        }
+
+        private void onPeersuClockReadyTimeout()
+        {
+            if (!peersuAwaitingClockReady)
+                return;
+
+            Logger.Log("Peersu!: peer clock-ready confirmation timed out; starting gameplay clock anyway.", level: LogLevel.Important);
+            cleanupPeersuClockReadyWait();
+            startHeldGameplayClock();
+        }
+
+        private void cleanupPeersuClockReadyWait()
+        {
+            peersuAwaitingClockReady = false;
+            peersuClockReadyTimeoutTask?.Cancel();
+            peersuClockReadyTimeoutTask = null;
+
+            if (peersuGameplaySync != null)
+                peersuGameplaySync.PeerClockReadyReceived -= onPeersuPeerClockReady;
+        }
+
+        private void schedulePeersuClockStart()
+        {
+            if (peersuClockStarted || IsDisposed || !this.IsCurrentScreen())
+                return;
+
+            double stagger = peersuGameplaySync.ClockReadyStaggerMs;
+            Logger.Log($"Peersu!: bias-mode clock start uses {stagger:F0} ms stagger (raw RTT {peersuGameplaySync.LatestPingSampleMs:F0} ms, EMA {peersuGameplaySync.SmoothedRttMs:F0} ms, stable baseline {peersuGameplaySync.ClockStartRttMs:F0} ms).", level: LogLevel.Verbose);
+
+            if (stagger > 0)
+            {
+                peersuClockStartDelayTask = Scheduler.AddDelayed(() =>
+                {
+                    peersuClockStartDelayTask = null;
+
+                    if (!IsDisposed && this.IsCurrentScreen())
+                        startHeldGameplayClock();
+                }, stagger);
+            }
+            else
+            {
+                startHeldGameplayClock();
+            }
         }
 
         public override void OnSuspending(ScreenTransitionEvent e)
@@ -2003,6 +2085,10 @@ namespace osu.Game.Screens.Play
 
             // Peersu! M8b: unsubscribe from gameplay sync and report the final completion state to
             // the peer (completed / failed / exited). No-op if already reported via results screen.
+            cleanupPeersuClockReadyWait();
+            peersuClockStartDelayTask?.Cancel();
+            peersuClockStartDelayTask = null;
+
             if (peersuGameplaySync != null)
             {
                 peersuGameplaySync.StateChanged -= onPeersuGameplayStateChanged;
@@ -2014,6 +2100,7 @@ namespace osu.Game.Screens.Play
                 // handlers, and clear the correction state (pending fallbacks become no-ops).
                 peersuHudSyncActive = false;
                 peersuGameplaySync.JudgmentSyncReceived -= onPeersuJudgmentSync;
+                peersuGameplaySync.CoBiasJudgmentEvaluated -= onPeersuJudgmentSync;
                 peersuGameplaySync.HudSyncReceived -= onPeersuHudSync;
 
                 if (peersuOnNewJudgement != null)

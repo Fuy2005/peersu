@@ -41,6 +41,17 @@ namespace osu.Game.Online.Steam
         /// ultra-low-latency connections. The host still owns the HUD snapshot.
         /// </summary>
         Balanced,
+
+        /// <summary>
+        /// Co-Bias: both players start at the exact same time (0ms stagger) using the gameplay-start
+        /// clock-ready gate. Each player keeps their zero-latency local hit feedback (AimBias tapper
+        /// logic for the Tapper, TapBias aimer Relax-style prediction for the Aimer). The Tapper sends
+        /// map-clock-timestamped tap edges, the Aimer records a timestamped cursor history and evaluates
+        /// each click timestamp (plus every 1 ms while held) against where the cursor actually was at
+        /// that exact map-clock time, then sends the corrected result to both clients without replaying
+        /// hitsounds.
+        /// </summary>
+        CoBias,
     }
 
     /// <summary>
@@ -108,6 +119,13 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public const byte MSG_PONG = 0x19;
 
+        /// <summary>
+        /// Map-clock-timestamped tap press/release used in <see cref="CoopSyncBias.CoBias"/> so the Aimer
+        /// can evaluate the exact tap timestamp (and every 1 ms while held) against its cursor history.
+        /// Wire format: <c>[id][double songTimeMs][int actionCode][byte pressed]</c> (14 bytes exactly).
+        /// </summary>
+        public const byte MSG_TIMESTAMPED_TAP = 0x27;
+
         public static byte[] SyncBiasPayload(CoopSyncBias bias)
         {
             return new[] { MSG_SYNC_BIAS, (byte)bias };
@@ -120,10 +138,47 @@ namespace osu.Game.Online.Steam
             if (data == null || data.Length != 2 || data[0] != MSG_SYNC_BIAS)
                 return false;
 
-            if (data[1] < 0 || data[1] > 2)
+            if (data[1] > 3)
                 return false;
 
             bias = (CoopSyncBias)data[1];
+            return true;
+        }
+
+        public static byte[] TimestampedTapPayload(double songTimeMs, int actionCode, bool pressed)
+        {
+            using var stream = new MemoryStream(14);
+            using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
+            writer.Write(MSG_TIMESTAMPED_TAP);
+            writer.Write(songTimeMs);
+            writer.Write(actionCode);
+            writer.Write((byte)(pressed ? 1 : 0));
+            writer.Flush();
+
+            return stream.ToArray();
+        }
+
+        public static bool TryParseTimestampedTap(byte[] data, out double songTimeMs, out int actionCode, out bool pressed)
+        {
+            songTimeMs = 0;
+            actionCode = -1;
+            pressed = false;
+
+            if (data == null || data.Length != 14 || data[0] != MSG_TIMESTAMPED_TAP)
+                return false;
+
+            using var reader = new BinaryReader(new MemoryStream(data));
+            reader.ReadByte(); // id
+            double rawTime = reader.ReadDouble();
+            int rawAction = reader.ReadInt32();
+            byte rawPressed = reader.ReadByte();
+
+            if (double.IsNaN(rawTime) || double.IsInfinity(rawTime) || rawAction < 0 || rawPressed > 1)
+                return false;
+
+            songTimeMs = rawTime;
+            actionCode = rawAction;
+            pressed = rawPressed == 1;
             return true;
         }
 

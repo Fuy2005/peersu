@@ -59,6 +59,13 @@ namespace osu.Game.Online.Steam
         public const byte MSG_READY_REQUEST = 0x0C;
 
         /// <summary>
+        /// Confirms the sender has entered <see cref="Screens.Play.Player"/> and is ready to start
+        /// its gameplay clock immediately (eliminates post-load transition / audio-init drift).
+        /// Wire format: <c>[id]</c> (1 byte exactly).
+        /// </summary>
+        public const byte MSG_GAMEPLAY_CLOCK_READY = 0x25;
+
+        /// <summary>
         /// Break skip: the sender skipped the current beatmap break and both players should jump to the
         /// same target beatmap time so the break is skipped in lockstep.
         /// Wire format: <c>[id][double targetSongTimeMs]</c> (9 bytes exactly).
@@ -157,6 +164,16 @@ namespace osu.Game.Online.Steam
         public static bool TryParseReadyRequest(byte[] data)
         {
             return data != null && data.Length == 1 && data[0] == MSG_READY_REQUEST;
+        }
+
+        public static byte[] GameplayClockReadyPayload()
+        {
+            return new[] { MSG_GAMEPLAY_CLOCK_READY };
+        }
+
+        public static bool TryParseGameplayClockReady(byte[] data)
+        {
+            return data != null && data.Length == 1 && data[0] == MSG_GAMEPLAY_CLOCK_READY;
         }
 
         public static byte[] GameplayCompletePayload(byte outcome)
@@ -308,6 +325,9 @@ namespace osu.Game.Online.Steam
         /// <summary>Raised when the peer confirms its beatmap is loaded and ready.</summary>
         public event Action PeerReadyReceived;
 
+        /// <summary>Raised when the peer confirms it has entered Player and is ready to start its gameplay clock.</summary>
+        public event Action PeerClockReadyReceived;
+
         /// <summary>Raised when the peer reports its run finished. Argument: outcome code.</summary>
         public event Action<byte> GameplayCompleteReceived;
 
@@ -325,11 +345,23 @@ namespace osu.Game.Online.Steam
         public event Action LoadCancelReceived;
 
         /// <summary>
-        /// Raised when the authoritative player judges a hit object (AimBias / TapBias only).
+        /// Raised when the authoritative player judges a hit object (AimBias / TapBias / CoBias).
         /// Arguments: hit object index, authoritative judgment result. The local player applies
         /// it only when it differs from its own local prediction (diff-only correction).
         /// </summary>
         public event Action<int, HitResult> JudgmentSyncReceived;
+
+        /// <summary>
+        /// Raised locally on the Co-Bias evaluator when it computes a timestamp-evaluated judgment,
+        /// so the evaluator applies the exact same diff-only correction to itself as to the peer.
+        /// </summary>
+        public event Action<int, HitResult> CoBiasJudgmentEvaluated;
+
+        /// <summary>
+        /// Raised when a map-clock-timestamped tap edge arrives in Co-Bias.
+        /// Arguments: songTimeMs, actionCode, pressed.
+        /// </summary>
+        public event Action<double, int, bool> TimestampedTapReceived;
 
         /// <summary>
         /// Raised when an authoritative HUD snapshot arrives (~30Hz + on judgment / fail changes).
@@ -374,6 +406,18 @@ namespace osu.Game.Online.Steam
 
         /// <summary>True once both players have confirmed readiness; both gameplay clocks may start.</summary>
         public bool BothPlayersReady => LocalPlayerReady && PeerPlayerReady;
+
+        /// <summary>Whether the local player has entered Player and confirmed it is ready to start its gameplay clock.</summary>
+        public bool LocalClockReady { get; private set; }
+
+        /// <summary>Whether the peer has entered Player and confirmed it is ready to start its gameplay clock.</summary>
+        public bool PeerClockReady { get; private set; }
+
+        /// <summary>True once both players are inside Player and ready to start their gameplay clocks together.</summary>
+        public bool BothClocksReady => LocalClockReady && PeerClockReady;
+
+        /// <summary>Whether the peer's clock-ready packet arrived before this side sent its own clock-ready packet.</summary>
+        public bool PeerClockReadyArrivedFirst { get; private set; }
 
         /// <summary>Whether the local player has reported completion.</summary>
         public bool LocalPlayerCompleted { get; private set; }
@@ -432,29 +476,85 @@ namespace osu.Game.Online.Steam
         };
 
         /// <summary>
+        /// Whether the local player is the Co-Bias timestamp evaluator (the Aimer in CoBias, who holds
+        /// the exact cursor history and evaluates incoming timestamped taps + 1 ms hold sweeps).
+        /// </summary>
+        public bool IsCoBiasEvaluator => SyncBias == CoopSyncBias.CoBias
+                                         && session.LocalRole.Value == CoopRole.Aim;
+
+        /// <summary>
         /// Whether the local player broadcasts authoritative HUD snapshots (MSG_HUD_SYNC): the
-        /// simulation authority in AimBias / TapBias. Nobody in Balanced — both sides run their own
-        /// raw simulation (no host privilege).
+        /// simulation authority in AimBias / TapBias, or the Aimer in CoBias. Nobody in Balanced —
+        /// both sides run their own raw simulation (no host privilege).
         /// </summary>
         public bool IsHudAuthority => SyncBias switch
         {
             CoopSyncBias.Balanced => false,
+            CoopSyncBias.CoBias => session.LocalRole.Value == CoopRole.Aim,
             _ => IsSimulationAuthority,
         };
+
+        /// <summary>
+        /// Whether the peer's ready packet arrived before this side sent its own ready packet for the
+        /// current round/restart. Used by <see cref="ClockStartStaggerMs"/> to compensate for the
+        /// one-way latency asymmetry of the ready handshake.
+        /// </summary>
+        public bool PeerReadyArrivedFirst { get; private set; }
 
         /// <summary>
         /// Milliseconds the biased score-authority player — the Aimer in AimBias, the Tapper in
         /// TapBias — delays leaving PlayerLoader after both players are ready. The unbiased player's
         /// inputs then arrive at the biased player's matching beatmap time after one-way latency.
         /// Uses the recent low-water RTT so a single update-thread stall cannot create a large one-sided
-        /// start delay. 0 in Balanced or until three RTT samples exist.
+        /// start delay, and compensates for which side completed the ready handshake first (delaying
+        /// by full RTT when authority readies second, or 0 ms when authority readies first).
+        /// 0 in Balanced or until three RTT samples exist.
         /// </summary>
-        public double ClockStartStaggerMs => SyncBias switch
+        public double ClockStartStaggerMs
         {
-            CoopSyncBias.AimBias when session.LocalRole.Value == CoopRole.Aim => session.ClockStartRttMs / 2,
-            CoopSyncBias.TapBias when session.LocalRole.Value == CoopRole.Tap => session.ClockStartRttMs / 2,
-            _ => 0,
-        };
+            get
+            {
+                bool isAuthority = SyncBias switch
+                {
+                    CoopSyncBias.AimBias => session.LocalRole.Value == CoopRole.Aim,
+                    CoopSyncBias.TapBias => session.LocalRole.Value == CoopRole.Tap,
+                    _ => false,
+                };
+
+                if (!isAuthority)
+                    return 0;
+
+                // Account for ready-handshake asymmetry (L = RTT / 2):
+                // - If peer's READY arrived first, this side sends READY second: peer receives it at t0 + L
+                //   and starts then, so delay by full RTT (2L) to start at t0 + 2L (+L after peer).
+                // - If this side sent READY first, peer sends READY second and starts at t0; this side
+                //   receives it at t0 + L already — delay by 0 to keep the exact +L stagger.
+                return PeerReadyArrivedFirst ? session.ClockStartRttMs : 0;
+            }
+        }
+
+        /// <summary>
+        /// Milliseconds the biased score-authority player delays starting its gameplay clock inside
+        /// <see cref="Screens.Play.Player"/> after both players send <see cref="CoopProtocol.MSG_GAMEPLAY_CLOCK_READY"/>.
+        /// Mirrors <see cref="ClockStartStaggerMs"/> using the clock-ready handshake order.
+        /// </summary>
+        public double ClockReadyStaggerMs
+        {
+            get
+            {
+                bool isAuthority = SyncBias switch
+                {
+                    CoopSyncBias.AimBias => session.LocalRole.Value == CoopRole.Aim,
+                    CoopSyncBias.TapBias => session.LocalRole.Value == CoopRole.Tap,
+                    _ => false,
+                };
+
+                if (!isAuthority)
+                    return 0;
+
+                return PeerClockReadyArrivedFirst ? session.ClockStartRttMs : 0;
+            }
+        }
 
         /// <summary>
         /// Whether the local non-authoritative player predicts hits locally: only the Aimer in TapBias,
@@ -467,7 +567,7 @@ namespace osu.Game.Online.Steam
         /// Misses remain deferred until authority confirms them.
         /// </summary>
         public bool ShouldPredictLocalHits => session.IsCoopSessionActive
-                                              && SyncBias == CoopSyncBias.TapBias
+                                              && SyncBias is CoopSyncBias.TapBias or CoopSyncBias.CoBias
                                               && session.LocalRole.Value == CoopRole.Aim;
 
         /// <summary>
@@ -549,6 +649,22 @@ namespace osu.Game.Online.Steam
         }
 
         /// <summary>
+        /// Confirms the local player has entered <see cref="Screens.Play.Player"/> and is ready to start
+        /// its gameplay clock immediately. Sent reliable + no-nagle so both clocks start in tight lockstep.
+        /// </summary>
+        public void SendClockReady()
+        {
+            if (disposed || !IsActive || LocalClockReady)
+                return;
+
+            LocalClockReady = true;
+            StateChanged?.Invoke();
+
+            bool sent = session.SendMessage(CoopProtocol.GameplayClockReadyPayload(), SendType.Reliable | SendType.NoNagle);
+            Logger.Log($"Peersu!: clock-ready confirmed; packet {(sent ? "sent" : "SEND FAILED (no active connection)")}.");
+        }
+
+        /// <summary>
         /// Sends a ready-recovery request. The waiting side calls this periodically while it has not
         /// yet received the peer's ready confirmation; the peer, if it has already sent ready, resends it.
         /// This recovers from a lost ready packet instead of falling through to the timeout fallback.
@@ -597,7 +713,7 @@ namespace osu.Game.Online.Steam
             if (disposed || !IsActive)
                 return;
 
-            if (!LocalPlayerReady && !PeerPlayerReady)
+            if (!LocalPlayerReady && !PeerPlayerReady && !LocalClockReady && !PeerClockReady)
                 return;
 
             // Note: deliberately no StateChanged here — that event drives the completion gating in
@@ -605,6 +721,10 @@ namespace osu.Game.Online.Steam
             // fresh handshake is driven by the new ready packets instead.
             LocalPlayerReady = false;
             PeerPlayerReady = false;
+            PeerReadyArrivedFirst = false;
+            LocalClockReady = false;
+            PeerClockReady = false;
+            PeerClockReadyArrivedFirst = false;
         }
 
         /// <summary>
@@ -693,10 +813,36 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public void SendJudgmentSync(int hitObjectIndex, HitResult judgment)
         {
-            if (disposed || !IsActive || !IsSimulationAuthority || judgment == HitResult.None)
+            if (disposed || !IsActive || (!IsSimulationAuthority && !IsCoBiasEvaluator) || judgment == HitResult.None)
                 return;
 
             session.SendMessage(CoopProtocol.JudgmentSyncPayload(hitObjectIndex, judgment), SendType.Reliable | SendType.NoNagle);
+        }
+
+        /// <summary>
+        /// Co-Bias only: sends the timestamp-evaluated judgment to the Tapper and raises
+        /// <see cref="CoBiasJudgmentEvaluated"/> locally so both clients apply the exact same diff-only
+        /// correction without replaying hitsounds.
+        /// </summary>
+        public void SendCoBiasJudgment(int hitObjectIndex, HitResult judgment)
+        {
+            if (disposed || !IsActive || !IsCoBiasEvaluator || judgment == HitResult.None)
+                return;
+
+            session.SendMessage(CoopProtocol.JudgmentSyncPayload(hitObjectIndex, judgment), SendType.Reliable | SendType.NoNagle);
+            CoBiasJudgmentEvaluated?.Invoke(hitObjectIndex, judgment);
+        }
+
+        /// <summary>
+        /// Co-Bias only: sends a map-clock-timestamped tap press/release so the Aimer can evaluate
+        /// the click timestamp (and every 1 ms while held) against its cursor history.
+        /// </summary>
+        public void SendTimestampedTap(double songTimeMs, int actionCode, bool pressed)
+        {
+            if (disposed || !IsActive || SyncBias != CoopSyncBias.CoBias || session.LocalRole.Value != CoopRole.Tap)
+                return;
+
+            session.SendMessage(CoopProtocol.TimestampedTapPayload(songTimeMs, actionCode, pressed), SendType.Reliable | SendType.NoNagle);
         }
 
         /// <summary>
@@ -732,12 +878,27 @@ namespace osu.Game.Online.Steam
             {
                 if (!PeerPlayerReady)
                 {
+                    PeerReadyArrivedFirst = !LocalPlayerReady;
                     PeerPlayerReady = true;
                     Logger.Log("Peersu!: peer ready confirmation received.");
                     StateChanged?.Invoke();
                 }
 
                 PeerReadyReceived?.Invoke();
+                return;
+            }
+
+            if (CoopProtocol.TryParseGameplayClockReady(data))
+            {
+                if (!PeerClockReady)
+                {
+                    PeerClockReadyArrivedFirst = !LocalClockReady;
+                    PeerClockReady = true;
+                    Logger.Log("Peersu!: peer clock-ready confirmation received.", level: LogLevel.Verbose);
+                    StateChanged?.Invoke();
+                }
+
+                PeerClockReadyReceived?.Invoke();
                 return;
             }
 
@@ -801,6 +962,12 @@ namespace osu.Game.Online.Steam
                 return;
             }
 
+            if (CoopProtocol.TryParseTimestampedTap(data, out double tapSongTimeMs, out int tapActionCode, out bool tapPressed))
+            {
+                TimestampedTapReceived?.Invoke(tapSongTimeMs, tapActionCode, tapPressed);
+                return;
+            }
+
             if (CoopProtocol.TryParseJudgmentSync(data, out int judgmentObjectIndex, out HitResult judgment))
             {
                 JudgmentSyncReceived?.Invoke(judgmentObjectIndex, judgment);
@@ -835,6 +1002,10 @@ namespace osu.Game.Online.Steam
             IsActive = true;
             LocalPlayerReady = false;
             PeerPlayerReady = false;
+            PeerReadyArrivedFirst = false;
+            LocalClockReady = false;
+            PeerClockReady = false;
+            PeerClockReadyArrivedFirst = false;
             LocalPlayerCompleted = false;
             PeerPlayerCompleted = false;
             PeerTotalScore = 0;
@@ -892,6 +1063,10 @@ namespace osu.Game.Online.Steam
             IsActive = false;
             LocalPlayerReady = false;
             PeerPlayerReady = false;
+            PeerReadyArrivedFirst = false;
+            LocalClockReady = false;
+            PeerClockReady = false;
+            PeerClockReadyArrivedFirst = false;
             LocalPlayerCompleted = false;
             PeerPlayerCompleted = false;
             PeerTotalScore = 0;

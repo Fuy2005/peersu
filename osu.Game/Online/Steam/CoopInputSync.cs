@@ -323,7 +323,7 @@ namespace osu.Game.Online.Steam
             if (disposed || !IsTapSender)
                 return false;
 
-            return session.SendMessage(CoopProtocol.TapPayload(actionCode, pressed), SendType.Reliable);
+            return session.SendMessage(CoopProtocol.TapPayload(actionCode, pressed), SendType.Reliable | SendType.NoNagle);
         }
 
         /// <summary>

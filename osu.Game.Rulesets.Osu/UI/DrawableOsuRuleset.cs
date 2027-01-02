@@ -46,7 +46,7 @@ namespace osu.Game.Rulesets.Osu.UI
         {
             if (peersuInputSync != null)
                 KeyBindingInputManager.Add(new CoopInputBridge(KeyBindingInputManager, Playfield, peersuInputSync, peersuGameplaySync, FrameStableClock, Mods,
-                    peersuConfig?.GetBindable<float>(OsuSetting.PeersuAimBiasTapperCursorOpacity)));
+                    peersuConfig?.GetBindable<float>(OsuSetting.PeersuAimBiasTapperCursorOpacity), Beatmap.HitObjects));
 
             if (replayPlayer != null)
             {
