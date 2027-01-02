@@ -238,6 +238,9 @@ namespace osu.Game.Rulesets.Osu.Objects.Drawables
 
         public Drawable ProxiedLayer => ApproachCircle;
 
+        // Playfield-space radius of a CS4 circle (54.4 - 4.48 * 4 = 36.48, matching OsuHitObject.OBJECT_RADIUS * 0.57).
+        private const float cs4_playfield_radius = 36.48f;
+
         private bool canHitIgnoringCursor(Vector2 screenSpaceMousePosition)
         {
             if (!CoopRoleGating.TapJudgementIgnoresCursor)
@@ -246,9 +249,17 @@ namespace osu.Game.Rulesets.Osu.Objects.Drawables
             float radius = HitArea.ScreenSpaceDrawQuad.Width * 0.5f;
             float distSq = Vector2.DistanceSquared(screenSpaceMousePosition, HitArea.ScreenSpaceDrawQuad.Centre);
 
-            // Small cursor margin around the circle (1.35x radius): when the injected cursor is close,
-            // it's likely over the circle for the authoritative Aimer, so allow normal timing-window hits.
-            if (radius > 0 && distSq <= radius * radius * (1.35f * 1.35f))
+            // Base leeway uses CS4 radius (converted to screen-space via the hitobject's current radius)
+            // scaled by a simple RTT multiplier stepped every 10 ms.
+            float cs4Radius = radius > 0 && HitObject.Radius > 0
+                ? radius * (cs4_playfield_radius / (float)HitObject.Radius)
+                : radius;
+            double rttMs = SteamP2PSession.Current?.SmoothedRttMs ?? 0;
+            double rttStepped = Math.Floor(Math.Max(0, rttMs) / 10.0) * 10.0;
+            float multiplier = Math.Clamp(1.05f + 0.006f * (float)rttStepped, 1.05f, 2.2f);
+            float effectiveRadius = cs4Radius * multiplier;
+
+            if (effectiveRadius > 0 && distSq <= effectiveRadius * effectiveRadius)
                 return true;
 
             // Outside the margin (e.g. big jumps while the cursor is catching up over RTT):
