@@ -162,10 +162,10 @@ namespace osu.Game.Overlays.Toolbar
             /// </summary>
             protected override LocalisableString GenerateItemText(CoopSyncBias item) => item switch
             {
-                CoopSyncBias.Balanced => "Balanced",
+                CoopSyncBias.Balanced => "Unfiltered",
                 CoopSyncBias.AimBias => "Aim-Biased",
                 CoopSyncBias.TapBias => "Tap-Biased",
-                CoopSyncBias.CoBias => "Co-Bias",
+                CoopSyncBias.CoBias => "Balanced",
                 _ => item.ToString(),
             };
 

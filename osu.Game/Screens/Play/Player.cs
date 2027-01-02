@@ -2039,8 +2039,16 @@ namespace osu.Game.Screens.Play
             if (peersuClockStarted || IsDisposed || !this.IsCurrentScreen())
                 return;
 
+            string modeName = peersuGameplaySync.SyncBias switch
+            {
+                CoopSyncBias.Balanced => "Unfiltered",
+                CoopSyncBias.AimBias => "Aim-Biased",
+                CoopSyncBias.TapBias => "Tap-Biased",
+                CoopSyncBias.CoBias => "Balanced",
+                _ => peersuGameplaySync.SyncBias.ToString(),
+            };
             double stagger = peersuGameplaySync.ClockReadyStaggerMs;
-            Logger.Log($"Peersu!: bias-mode clock start uses {stagger:F0} ms stagger (raw RTT {peersuGameplaySync.LatestPingSampleMs:F0} ms, EMA {peersuGameplaySync.SmoothedRttMs:F0} ms, stable baseline {peersuGameplaySync.ClockStartRttMs:F0} ms).", level: LogLevel.Verbose);
+            Logger.Log($"Peersu!: {modeName} clock start uses {stagger:F0} ms stagger (raw RTT {peersuGameplaySync.LatestPingSampleMs:F0} ms, EMA {peersuGameplaySync.SmoothedRttMs:F0} ms, stable baseline {peersuGameplaySync.ClockStartRttMs:F0} ms).", level: LogLevel.Verbose);
 
             if (stagger > 0)
             {
