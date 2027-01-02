@@ -84,6 +84,7 @@ namespace osu.Game.Configuration
             SetDefault(OsuSetting.PeersuShowPingCounter, true);
             // Peersu!: AimBias Tap-role gameplay-cursor opacity (0–1, shown as a percentage slider). 1 = fully opaque.
             SetDefault(OsuSetting.PeersuAimBiasTapperCursorOpacity, 1f, 0f, 1f, 0.01f);
+            SetDefault(OsuSetting.PeersuLanMode, false);
 
             SetDefault(OsuSetting.AutomaticallyDownloadMissingBeatmaps, true);
 
@@ -397,6 +398,7 @@ namespace osu.Game.Configuration
         /// CoopInputBridge during co-op rounds and surfaced as a percentage slider in Peersu! settings.
         /// </summary>
         PeersuAimBiasTapperCursorOpacity,
+        PeersuLanMode,
         MenuCursorSize,
         GameplayCursorSize,
         AutoCursorSize,

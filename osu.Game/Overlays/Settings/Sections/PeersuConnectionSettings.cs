@@ -57,6 +57,7 @@ namespace osu.Game.Overlays.Settings.Sections
         private RoundedButton signInButton;
         private OsuSpriteText statusText;
         private OsuSpriteText steamIdentityText;
+        private SettingsCheckbox lanModeItem;
         private FillFlowContainer buttonFlow;
         private RoundedButton hostButton;
         private RoundedButton joinButton;
@@ -65,6 +66,8 @@ namespace osu.Game.Overlays.Settings.Sections
         private MaskedRoomCodeBox roomCodeBox;
         private ClickableContainer eyeToggle;
         private SpriteIcon eyeIcon;
+        private string steamIdentityTextValue;
+        private Bindable<bool> lanModeBindable;
 
         /// <summary>
         /// Set when the Host button is clicked, so the Connecting state can tell "generating a room code"
@@ -123,6 +126,13 @@ namespace osu.Game.Overlays.Settings.Sections
                 DisplayAsPercentage = true,
             }));
 
+            lanModeBindable = config.GetBindable<bool>(OsuSetting.PeersuLanMode);
+            AddInternal(lanModeItem = new SettingsCheckbox
+            {
+                LabelText = "Enable LAN connection",
+                Current = lanModeBindable,
+            });
+
             AddInternal(new Container { Height = 16 });
 
             // ── Connect ─────────────────────────────────────────────────────────────────────────
@@ -148,10 +158,12 @@ namespace osu.Game.Overlays.Settings.Sections
                     identity = "Steam unavailable";
                 }
 
+                steamIdentityTextValue = identity;
+
                 AddInternal(steamIdentityText = new OsuSpriteText
                 {
                     RelativeSizeAxes = Axes.X,
-                    Text = identity,
+                    Text = lanModeBindable.Value ? "LAN" : steamIdentityTextValue,
                 });
 
                 AddInternal(statusText = new OsuSpriteText
@@ -246,6 +258,13 @@ namespace osu.Game.Overlays.Settings.Sections
                 // No sync-bias setting here: every session starts from Balanced (the in-game toolbar pill
                 // is the only bias control). No host-only gating anywhere.
 
+                session.SetLanMode(lanModeBindable.Value);
+                lanModeBindable.BindValueChanged(e => Schedule(() =>
+                {
+                    session.SetLanMode(e.NewValue);
+                    updateVisibility();
+                }));
+
                 // State/RoomCode fire from Steam callback threads — marshal UI updates to the update thread.
                 session.State.BindValueChanged(_ => Schedule(updateVisibility), true);
                 session.RoomCode.BindValueChanged(_ => Schedule(updateVisibility), true);
@@ -331,16 +350,21 @@ namespace osu.Game.Overlays.Settings.Sections
             if (session == null)
                 return;
 
+            bool lanMode = session.LanMode;
             var state = session.State.Value;
             string roomCode = session.RoomCode.Value;
+
+            steamIdentityText.Text = lanMode ? "LAN" : steamIdentityTextValue;
+            roomCodeBox.PlaceholderText = lanMode ? "Enter IP address…" : "Enter room code…";
+            copyButton.Text = lanMode ? "Copy IP" : "Copy code";
 
             // Peersu!: exact status strings — no filler words.
             statusText.Text = state switch
             {
                 SteamSessionState.Unavailable => "Steam is unavailable — peer-to-peer co-op is disabled.",
                 SteamSessionState.Idle => string.Empty,
-                SteamSessionState.Connecting => hostCodeRequested ? "Generating code" : "Connecting...",
-                SteamSessionState.Hosting => string.IsNullOrEmpty(roomCode) ? "Generating code" : "Ready to connect",
+                SteamSessionState.Connecting => hostCodeRequested ? (lanMode ? "Starting listener" : "Generating code") : "Connecting...",
+                SteamSessionState.Hosting => string.IsNullOrEmpty(roomCode) ? (lanMode ? "Starting listener" : "Generating code") : "Ready to connect",
                 SteamSessionState.Connected => "Connected",
                 _ => string.Empty,
             };
@@ -362,7 +386,9 @@ namespace osu.Game.Overlays.Settings.Sections
             }
 
             bool idle = state == SteamSessionState.Idle;
+            bool canToggleLan = state is SteamSessionState.Idle or SteamSessionState.Unavailable;
 
+            lanModeBindable.Disabled = !canToggleLan;
             hostButton.Enabled.Value = idle;
             joinButton.Enabled.Value = idle;
             // the text box has no disabled state; dim it instead and rely on the state guard in Join().

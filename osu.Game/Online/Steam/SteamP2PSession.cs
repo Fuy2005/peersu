@@ -422,6 +422,25 @@ namespace osu.Game.Online.Steam
 
         private PeersuLoopbackChannel loopback;
         private bool loopbackConnected;
+
+        private PeersuLanChannel lanChannel;
+        private bool lanConnected;
+
+        /// <summary>Whether direct LAN mode is enabled (no Steam required for Host/Join).</summary>
+        public bool LanMode { get; private set; }
+
+        /// <summary>Enables or disables direct LAN mode while idle or unavailable.</summary>
+        public void SetLanMode(bool enabled)
+        {
+            if (disposed || LoopbackEnabled || LanMode == enabled)
+                return;
+
+            if (State.Value is not (SteamSessionState.Idle or SteamSessionState.Unavailable))
+                return;
+
+            LanMode = enabled;
+            State.Value = enabled || SteamClient.IsValid ? SteamSessionState.Idle : SteamSessionState.Unavailable;
+        }
         private bool disposed;
 
         /// <summary>
@@ -464,12 +483,11 @@ namespace osu.Game.Online.Steam
         /// </summary>
         public bool Initialise()
         {
-            if (LoopbackEnabled)
+            if (LoopbackEnabled || LanMode)
             {
-                // loopback autotest mode: no Steam networking involved; the peer is reached over a local
-                // channel (see PeersuLoopbackChannel). Steam presence is irrelevant here.
                 State.Value = SteamSessionState.Idle;
-                return true;
+                if (LoopbackEnabled || !SteamClient.IsValid)
+                    return true;
             }
 
             if (!SteamClient.IsValid)
@@ -505,6 +523,12 @@ namespace osu.Game.Online.Steam
             if (LoopbackEnabled)
             {
                 HostLoopback();
+                return;
+            }
+
+            if (LanMode)
+            {
+                HostLan();
                 return;
             }
 
@@ -568,6 +592,12 @@ namespace osu.Game.Online.Steam
             if (LoopbackEnabled)
             {
                 Logger.Log("Peersu!: lobby joining is unavailable in loopback autotest mode; use ConnectLoopback.");
+                return;
+            }
+
+            if (LanMode)
+            {
+                JoinLan(roomCode);
                 return;
             }
 
@@ -704,7 +734,7 @@ namespace osu.Game.Online.Steam
                 // Whitelist safety net: THIS side initiated the teardown — end any in-flight map request
                 // early and show the local "Disconnected" notice before the transport goes away. The peer's
                 // own side raises PeerConnectionLost(false) when it notices the drop.
-                bool wasConnected = LoopbackEnabled ? loopbackConnected : hasActiveConnection;
+                bool wasConnected = LoopbackEnabled ? loopbackConnected : LanMode ? lanConnected : hasActiveConnection;
                 bool hadActiveMapRequest = mapRequestActive || incomingMapRequestPending;
 
                 if (wasConnected)
@@ -725,6 +755,20 @@ namespace osu.Game.Online.Steam
                     RoomCode.Value = string.Empty;
                     PeerCount.Value = 0;
                     State.Value = SteamSessionState.Idle;
+                    SyncBias.Value = CoopSyncBias.AimBias;
+                    resetSongSelectModes();
+                    resetRttState();
+                    return;
+                }
+
+                if (lanChannel != null || LanMode)
+                {
+                    disposeLanChannel();
+                    lanConnected = false;
+                    setIsHost(false);
+                    RoomCode.Value = string.Empty;
+                    PeerCount.Value = 0;
+                    State.Value = LanMode || SteamClient.IsValid ? SteamSessionState.Idle : SteamSessionState.Unavailable;
                     SyncBias.Value = CoopSyncBias.AimBias;
                     resetSongSelectModes();
                     resetRttState();
@@ -761,6 +805,14 @@ namespace osu.Game.Online.Steam
                     return false;
 
                 return loopback.Send(data);
+            }
+
+            if (lanChannel != null)
+            {
+                if (!lanConnected)
+                    return false;
+
+                return lanChannel.Send(data);
             }
 
             if (!hasActiveConnection)
@@ -1879,6 +1931,138 @@ namespace osu.Game.Online.Steam
 
         #endregion
 
+        #region LAN entry points (invoked by the LAN channel worker thread — always marshalled)
+
+        private void HostLan()
+        {
+            disposeLanChannel();
+
+            try
+            {
+                lanChannel = PeersuLanChannel.CreateHost(PeersuLanChannel.DEFAULT_PORT);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"Peersu!: LAN host channel failed to start. {ex.Message}");
+                return;
+            }
+
+            lanChannel.OnConnected += onLanConnected;
+            lanChannel.OnDisconnected += onLanDisconnected;
+            lanChannel.OnMessage += HandleLanMessage;
+            lanChannel.OnConnectFailed += onLanConnectFailed;
+
+            setIsHost(true);
+            State.Value = SteamSessionState.Hosting;
+            RoomCode.Value = PeersuLanChannel.GetLocalLanIPAddress();
+
+            Logger.Log($"Peersu!: LAN host listening on {RoomCode.Value}:{lanChannel.Port}.");
+        }
+
+        private void JoinLan(string endpoint)
+        {
+            if (!PeersuLanChannel.TryParseEndpoint(endpoint, out var address, out int port))
+            {
+                Logger.Log($"Peersu!: \"{endpoint}\" is not a valid IP address.");
+                return;
+            }
+
+            disposeLanChannel();
+            State.Value = SteamSessionState.Connecting;
+            Logger.Log($"Peersu!: connecting to LAN host {address}:{port}.");
+
+            try
+            {
+                lanChannel = PeersuLanChannel.CreateClient(address, port);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"Peersu!: LAN client channel failed to start. {ex.Message}");
+                State.Value = SteamSessionState.Idle;
+                return;
+            }
+
+            lanChannel.OnConnected += onLanConnected;
+            lanChannel.OnDisconnected += onLanDisconnected;
+            lanChannel.OnMessage += HandleLanMessage;
+            lanChannel.OnConnectFailed += onLanConnectFailed;
+
+            if (lanChannel.IsConnected)
+                onLanConnected();
+        }
+
+        private void disposeLanChannel()
+        {
+            if (lanChannel == null)
+                return;
+
+            lanChannel.OnConnected -= onLanConnected;
+            lanChannel.OnDisconnected -= onLanDisconnected;
+            lanChannel.OnMessage -= HandleLanMessage;
+            lanChannel.OnConnectFailed -= onLanConnectFailed;
+            lanChannel.Dispose();
+            lanChannel = null;
+        }
+
+        private void onLanConnected() => RunOnUpdateThread(() =>
+        {
+            if (disposed || lanConnected)
+                return;
+
+            lanConnected = true;
+            assignDeterministicRoles();
+            resetRttState();
+            resetSongSelectModes();
+
+            State.Value = SteamSessionState.Connected;
+            PeerCount.Value = 1;
+            PeerConnected?.Invoke();
+
+            Logger.Log("Peersu!: LAN peer connected.");
+        });
+
+        private void onLanDisconnected() => RunOnUpdateThread(() =>
+        {
+            if (disposed || !lanConnected)
+                return;
+
+            lanConnected = false;
+            PeerCount.Value = 0;
+            bool hadActiveMapRequest = mapRequestActive || incomingMapRequestPending;
+            resetSongSelectModes();
+            State.Value = isHost ? SteamSessionState.Hosting : SteamSessionState.Idle;
+            PeerDisconnected?.Invoke();
+            Logger.Log("Peersu!: LAN peer disconnected — raising the disconnect notice.", LoggingTarget.Network);
+            PeerConnectionLost?.Invoke(false);
+
+            if (hadActiveMapRequest)
+                MapRequestDismissed?.Invoke();
+
+            Logger.Log("Peersu!: LAN peer disconnected.");
+        });
+
+        private void onLanConnectFailed(string error) => RunOnUpdateThread(() =>
+        {
+            if (disposed || lanConnected)
+                return;
+
+            Logger.Log($"Peersu!: LAN connect failed — {error}");
+            disposeLanChannel();
+            setIsHost(false);
+            PeerCount.Value = 0;
+            State.Value = LanMode || SteamClient.IsValid ? SteamSessionState.Idle : SteamSessionState.Unavailable;
+        });
+
+        internal void HandleLanMessage(byte[] buffer)
+        {
+            if (disposed || buffer == null || buffer.Length == 0)
+                return;
+
+            RunOnUpdateThread(() => DispatchReceivedPacket(buffer));
+        }
+
+        #endregion
+
         private bool IsCurrentLobby(Lobby lobby) =>
             hasLobby && lobby.Id.Value == currentLobby.Id.Value;
 
@@ -1974,6 +2158,7 @@ namespace osu.Game.Online.Steam
                 return;
 
             disposed = true;
+            disposeLanChannel();
 
             if (LoopbackEnabled)
             {
